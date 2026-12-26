@@ -1,0 +1,297 @@
+/// Port of the formatting half of etcd-io/raft v3.7.0 util.go. The output is
+/// compared byte for byte with etcd's recorded test output.
+namespace pact
+
+/// Go's `%q` for a byte string: a double-quoted Go string literal.
+///
+/// ASCII and invalid UTF-8 are exact. For other code points Go asks
+/// `unicode.IsPrint`; this port treats U+0080..U+00A0 and U+00AD as not
+/// printable and everything above as printable, which is right for the
+/// Latin-1 range and an approximation beyond it.
+pub fn quote(data: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 2)
+    out.push(34)
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b < 128 {
+            push_quoted_ascii(mut out, b)
+            i += 1
+            continue
+        }
+        let (cp, width) = decode_rune(data, i)
+        if width == 0 {
+            push_hex_escape(mut out, b)
+            i += 1
+            continue
+        }
+        if cp <= 160 || cp == 173 {
+            // Not printable: \u00XX.
+            out.push(92)
+            out.push(117)
+            push_hex_digits(mut out, cp, 4)
+        } else {
+            let j = i
+            while j < i + width {
+                out.push(data[j])
+                j += 1
+            }
+        }
+        i += width
+    }
+    out.push(34)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_quoted_ascii(mut out: Vec<u8>, b: u8) {
+    if b == 34 || b == 92 {
+        out.push(92)
+        out.push(b)
+    } else if b >= 32 && b < 127 {
+        out.push(b)
+    } else if b == 7 {
+        out.push(92)
+        out.push(97)
+    } else if b == 8 {
+        out.push(92)
+        out.push(98)
+    } else if b == 12 {
+        out.push(92)
+        out.push(102)
+    } else if b == 10 {
+        out.push(92)
+        out.push(110)
+    } else if b == 13 {
+        out.push(92)
+        out.push(114)
+    } else if b == 9 {
+        out.push(92)
+        out.push(116)
+    } else if b == 11 {
+        out.push(92)
+        out.push(118)
+    } else {
+        push_hex_escape(mut out, b)
+    }
+}
+
+priv fn push_hex_escape(mut out: Vec<u8>, b: u8) {
+    out.push(92)
+    out.push(120)
+    push_hex_digits(mut out, b.to_u64(), 2)
+}
+
+priv fn push_hex_digits(mut out: Vec<u8>, v: u64, width: u64) {
+    let i = width
+    while i > 0 {
+        i -= 1
+        out.push(std.enc.hex_digit_lower((v >> (i * 4)) % 16))
+    }
+}
+
+/// Decodes the UTF-8 sequence starting at `data[i]`, whose first byte is at
+/// least 0x80. Returns the code point and its width, or width zero when the
+/// bytes are not valid UTF-8.
+priv fn decode_rune(data: [u8], i: u64) -> (u64, u64) {
+    let b0 = data[i].to_u64()
+    let n = data.len()
+    let need: u64 = 0
+    let cp: u64 = 0
+    let min: u64 = 0
+    if b0 >= 194 && b0 < 224 {
+        need = 2
+        cp = b0 - 192
+        min = 128
+    } else if b0 >= 224 && b0 < 240 {
+        need = 3
+        cp = b0 - 224
+        min = 2048
+    } else if b0 >= 240 && b0 < 245 {
+        need = 4
+        cp = b0 - 240
+        min = 65536
+    } else {
+        return (0, 0)
+    }
+    if i + need > n { return (0, 0) }
+    let j: u64 = 1
+    while j < need {
+        let c = data[i + j].to_u64()
+        if c < 128 || c >= 192 { return (0, 0) }
+        cp = cp * 64 + (c - 128)
+        j += 1
+    }
+    if cp < min || cp > 1114111 || (cp >= 55296 && cp < 57344) { return (0, 0) }
+    (cp, need)
+}
+
+/// Go's `%v` for a slice of unsigned integers: `[1 2 3]`.
+pub fn u64s_str(xs: [u64]) -> str {
+    let out = "["
+    let first = true
+    for x in xs {
+        if !first { out.push(" ") }
+        first = false
+        out.push("$x")
+    }
+    out.push("]")
+    out
+}
+
+/// Go's `%v` for a byte slice inside a struct: `[104 105]`.
+priv fn bytes_dec_str(xs: [u8]) -> str {
+    let out = "["
+    let first = true
+    for x in xs {
+        if !first { out.push(" ") }
+        first = false
+        out.push("${x.to_u64()}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn describe_hard_state(hs: pb.HardState) -> str {
+    let out = "Term:${hs.term()}"
+    if hs.vote() != 0 { out.push(" Vote:${hs.vote()}") }
+    out.push(" Commit:${hs.commit()}")
+    out
+}
+
+pub fn describe_soft_state(ss: SoftState) -> str { "Lead:${ss.lead} State:${ss.raft_state.name()}" }
+
+pub fn describe_conf_state(state: pb.ConfState) -> str {
+    "Voters:${u64s_str(state.voters.view_of())} VotersOutgoing:${u64s_str(state.voters_outgoing.view_of())} Learners:${u64s_str(state.learners.view_of())} LearnersNext:${u64s_str(state.learners_next.view_of())} AutoLeave:${state.auto_leave()}"
+}
+
+pub fn describe_snapshot(snap: pb.Snapshot) -> str {
+    "Index:${snap.index()} Term:${snap.term()} ConfState:${describe_conf_state(snap.conf_state())}"
+}
+
+/// Describes a `Ready`. `f` formats the payload of a normal entry; pass
+/// `quote` for etcd's default.
+pub fn describe_ready(rd: Ready, f: [u8] -> str) -> str {
+    let buf = ""
+    if rd.soft_state is .Some(ss) {
+        buf.push(describe_soft_state(ss))
+        buf.push("\n")
+    }
+    if rd.hard_state is .Some(hs) {
+        if !is_empty_hard_state(hs) {
+            buf.push("HardState ${describe_hard_state(hs)}")
+            buf.push("\n")
+        }
+    }
+    if rd.read_states.len() > 0 {
+        buf.push("ReadStates [")
+        let first = true
+        for rs in rd.read_states {
+            if !first { buf.push(" ") }
+            first = false
+            buf.push("{${rs.index} ${bytes_dec_str(rs.request_ctx.view_of())}}")
+        }
+        buf.push("]\n")
+    }
+    if rd.entries.len() > 0 {
+        buf.push("Entries:\n")
+        buf.push(describe_entries(rd.entries.view_of(), f))
+    }
+    if rd.snapshot is .Some(s) {
+        if !s.is_empty() { buf.push("Snapshot ${describe_snapshot(s)}\n") }
+    }
+    if rd.committed_entries.len() > 0 {
+        buf.push("CommittedEntries:\n")
+        buf.push(describe_entries(rd.committed_entries.view_of(), f))
+    }
+    if rd.messages.len() > 0 {
+        buf.push("Messages:\n")
+        for msg in rd.messages {
+            buf.push(describe_message(msg, f))
+            buf.push("\n")
+        }
+    }
+    if !buf.is_empty() { return "Ready MustSync=${rd.must_sync}:\n$buf" }
+    "<empty Ready>"
+}
+
+/// Describes a message on one line, or several when it carries more than
+/// one entry, a snapshot, or responses.
+pub fn describe_message(m: pb.Message, f: [u8] -> str) -> str { describe_message_with_indent("", m, f) }
+
+priv fn describe_message_with_indent(indent: str, m: pb.Message, f: [u8] -> str) -> str {
+    let buf = "$indent${describe_target(m.from())}->${describe_target(m.to())} ${m.kind().name()} Term:${m.term()} Log:${m.log_term()}/${m.index()}"
+    if m.reject() { buf.push(" Rejected (Hint: ${m.reject_hint()})") }
+    if m.commit() != 0 { buf.push(" Commit:${m.commit()}") }
+    if m.vote() != 0 { buf.push(" Vote:${m.vote()}") }
+    let n = m.entries.len()
+    if n == 1 {
+        buf.push(" Entries:[${describe_entry(m.entries[0], f)}]")
+    } else if n > 1 {
+        buf.push(" Entries:[")
+        for e in m.entries {
+            buf.push("\n$indent  ")
+            buf.push(describe_entry(e, f))
+        }
+        buf.push("\n$indent]")
+    }
+    if m.snapshot is .Some(s) {
+        if !s.is_empty() { buf.push("\n$indent  Snapshot: ${describe_snapshot(s)}") }
+    }
+    if m.responses.len() > 0 {
+        buf.push(" Responses:[")
+        let deeper = "$indent  "
+        for r in m.responses {
+            buf.push("\n")
+            buf.push(describe_message_with_indent(deeper, r, f))
+        }
+        buf.push("\n$indent]")
+    }
+    buf
+}
+
+pub fn describe_target(id: u64) -> str {
+    if id == NONE { return "None" }
+    if id == LOCAL_APPEND_THREAD { return "AppendThread" }
+    if id == LOCAL_APPLY_THREAD { return "ApplyThread" }
+    hex(id)
+}
+
+/// Describes an entry as `term/index type payload`. `f` formats the payload
+/// of a normal entry.
+pub fn describe_entry(e: pb.Entry, f: [u8] -> str) -> str {
+    let formatted = match e.kind() {
+        .EntryNormal => f(e.data()),
+        .EntryConfChange => describe_conf_change_entry(e),
+        .EntryConfChangeV2 => describe_conf_change_entry(e),
+        _ => "",
+    }
+    if !formatted.is_empty() { formatted = " $formatted" }
+    "${e.term()}/${e.index()} ${e.kind().name()}$formatted"
+}
+
+priv fn describe_conf_change_entry(e: pb.Entry) -> str {
+    let r = try pb.ConfChangeI.from_entry(e)
+    match r {
+        .Ok(.Some(cc)) => pb.conf_changes_to_str(cc.as_v2().changes.view_of()),
+        .Ok(.None) => "",
+        .Err(err) => err.what.clone(),
+    }
+}
+
+pub fn describe_conf_change(cc: pb.ConfChangeI) -> str {
+    let v2 = cc.as_v2()
+    let b = "transition:${v2.transition().name()}"
+    for c in v2.changes { b.push(" changes:{type:${c.kind().name()} node_id:${c.node_id()}}") }
+    if v2.context().len() > 0 { b.push(" context:${quote(v2.context())}") }
+    b
+}
+
+pub fn describe_entries(ents: [pb.Entry], f: [u8] -> str) -> str {
+    let buf = ""
+    for e in ents {
+        buf.push(describe_entry(e, f))
+        buf.push("\n")
+    }
+    buf
+}

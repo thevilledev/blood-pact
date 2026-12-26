@@ -1,0 +1,62 @@
+namespace pact
+
+priv fn test_config(id: u64) -> Config {
+    Config { id, election_tick: 10, heartbeat_tick: 1, max_size_per_msg: NO_LIMIT, max_inflight_msgs: 256, log_level: .Debug }
+}
+
+priv fn log_text(lines: [LogLine]) -> str {
+    let out = ""
+    for l in lines { out.push("${l.level.name()} ${l.text}\n") }
+    out
+}
+
+test "single node bootstraps, wins its election and commits a proposal" {
+    let rn = RawNode.new(test_config(1), MemoryStorage.new())?
+    rn.bootstrap([Peer { id: 1 }])?
+    assert rn.has_ready()
+    let rd = rn.ready()
+    assert rd.must_sync
+    assert rd.entries.len() == 1
+    assert rd.committed_entries.len() == 1
+    assert describe_entries(rd.entries.view_of()) { d => quote(d) } == "1/1 EntryConfChange v1\n"
+    rn.raft.raft_log.storage.append(rd.entries.view_of())
+    rn.advance()
+
+    rn.campaign()?
+    assert rn.raft.state is .Candidate
+    let rd2 = rn.ready()
+    rn.raft.raft_log.storage.append(rd2.entries.view_of())
+    rn.advance()
+    assert rn.raft.state is .Leader
+    assert rn.raft.term == 2
+
+    rn.propose(.Some(std.bytes.of_str("hello")))?
+    let seen: Vec<str> = []
+    let rounds: u64 = 0
+    while rn.has_ready() && rounds < 10 {
+        let r = rn.ready()
+        rn.raft.raft_log.storage.append(r.entries.view_of())
+        for e in r.committed_entries { seen.push(describe_entry(e) { d => quote(d) }) }
+        rn.advance()
+        rounds += 1
+    }
+    assert seen.len() == 2
+    assert seen[0] == "2/2 EntryNormal \"\""
+    assert seen[1] == "2/3 EntryNormal \"hello\""
+    assert rn.status().to_str() == "{\"id\":\"1\",\"term\":2,\"vote\":\"1\",\"commit\":3,\"lead\":\"1\",\"raftState\":\"StateLeader\",\"applied\":3,\"progress\":{\"1\":{\"match\":3,\"next\":4,\"state\":\"StateReplicate\"}},\"leadtransferee\":\"0\"}"
+    let text = log_text(rn.raft.logger.drain().view_of())
+    assert std.text.contains(text, "INFO 1 became leader at term 2\n")
+}
+
+test "quote matches Go's %q" {
+    assert quote(b"") == "\"\""
+    assert quote(b"abc") == "\"abc\""
+    assert quote(b"a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert quote([0, 10, 255, 127]) == "\"\\x00\\n\\xff\\x7f\""
+}
+
+test "config validation reports etcd's errors" {
+    let r = try RawNode.new(Config { id: 0, election_tick: 10, heartbeat_tick: 1, max_inflight_msgs: 1 }, MemoryStorage.new())
+    assert r.is_err()
+    if r is .Err(e) { assert e.what == "cannot use none as id" }
+}

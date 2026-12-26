@@ -100,3 +100,49 @@ pub fn conf_changes_to_str(ccs: [ConfChangeSingle]) -> str {
     }
     out
 }
+
+/// Either form of a configuration change (Go's `ConfChangeI`).
+pub enum ConfChangeI {
+    V1(ConfChange)
+    V2(ConfChangeV2)
+}
+
+pub fn ConfChangeI.as_v2(c: ConfChangeI) -> ConfChangeV2 {
+    match c {
+        .V1(v1) => v1.as_v2(),
+        .V2(v2) => v2.clone(),
+    }
+}
+
+/// The entry type and payload that carry the change in the log. `.None`
+/// stands for Go's nil change: an empty V2 change with no payload at all,
+/// which is how a leader asks to leave a joint configuration.
+pub fn marshal_conf_change(c: Option<ConfChangeI>) -> (EntryType, Option<Vec<u8>>) {
+    match c {
+        .None => (.EntryConfChangeV2, .None),
+        .Some(.V1(v1)) => (.EntryConfChange, .Some(v1.encode())),
+        .Some(.V2(v2)) => (.EntryConfChangeV2, .Some(v2.encode())),
+    }
+}
+
+/// The configuration change an entry carries: `.None` for a normal entry.
+/// Fails when the payload does not decode.
+pub fn ConfChangeI.from_entry(e: Entry) -> Option<ConfChangeI> fails { ConfChangeParseError } {
+    match e.kind() {
+        .EntryConfChange => {
+            let r = try ConfChange.decode(e.data(), proto.Options.standard())
+            match r {
+                .Ok(cc) => .Some(.V1(cc)),
+                .Err(_) => fail ConfChangeParseError { what: "proto: cannot parse invalid wire-format data" },
+            }
+        },
+        .EntryConfChangeV2 => {
+            let r = try ConfChangeV2.decode(e.data(), proto.Options.standard())
+            match r {
+                .Ok(cc) => .Some(.V2(cc)),
+                .Err(_) => fail ConfChangeParseError { what: "proto: cannot parse invalid wire-format data" },
+            }
+        },
+        _ => .None,
+    }
+}

@@ -68,10 +68,7 @@ pub fn Logger.error(mut l: Logger, move text: str) { l.log(.Error, move text) }
 
 /// Removes and returns every line recorded so far.
 pub fn Logger.drain(mut l: Logger) -> Vec<LogLine> {
-    let out: Vec<LogLine> = []
-    out.append_move(move l.lines)
-    l.lines = []
-    out
+    std.mem.take(mut l.lines)
 }
 
 /// An invariant of the algorithm was violated. etcd panics here; the port
