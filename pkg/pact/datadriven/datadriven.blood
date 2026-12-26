@@ -1,0 +1,315 @@
+namespace pact.datadriven
+
+// A port of the file reader of github.com/cockroachdb/datadriven v1.0.2
+// (test_data_reader.go and line_parser.go). A file is a sequence of cases:
+//
+//     # comment
+//     cmd key=value list=(a,b,c) flag
+//     input lines
+//     ----
+//     expected output
+//
+// The expected output ends at the first blank line. When it must contain blank
+// lines it is wrapped in doubled separators instead:
+//
+//     ----
+//     ----
+//     expected, with
+//
+//     blank lines
+//     ----
+//     ----
+
+/// One argument of a directive line: `key`, `key=value` or `key=(a,b,c)`.
+pub struct CmdArg {
+    pub key: str
+    pub vals: Vec<str> = []
+}
+
+/// One case: a directive, its input and the output the file records.
+pub struct TestData {
+    /// `file:line` of the directive.
+    pub pos: str
+    pub cmd: str
+    pub cmd_args: Vec<CmdArg> = []
+    /// The lines between the directive and `----`, trimmed.
+    pub input: str = ""
+    /// The recorded output, each line ending in a newline.
+    pub expected: str = ""
+}
+
+/// A file or directive line that does not follow the format.
+@derive(Show)
+pub struct ParseError {
+    pub pos: str
+    pub what: str
+}
+
+/// A directive argument that is missing or is not what the caller asked for.
+@derive(Show)
+pub struct ArgError {
+    pub pos: str
+    pub what: str
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Splits like Go's `bufio.Scanner`: no final empty line after a trailing
+/// newline, and a trailing carriage return is dropped.
+priv fn scan_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\n' {
+            let end: u64 = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+/// Parses one directive line into its command and arguments.
+pub fn parse_line(pos: str, line: str) -> TestData fails { ParseError } {
+    let n = line.len()
+    let at: u64 = 0
+    while at < n && line.byte(at) != ' ' { at += 1 }
+    if at == 0 {
+        fail ParseError { pos: pos.clone(), what: "cannot parse directive at column 1: $line" }
+    }
+    let out = TestData { pos: pos.clone(), cmd: line[0..at].clone() }
+    while at < n && is_space(line.byte(at)) { at += 1 }
+    while at < n {
+        let key_start = at
+        while at < n && line.byte(at) != ' ' && line.byte(at) != '=' { at += 1 }
+        if at == key_start {
+            fail ParseError { pos: pos.clone(), what: "cannot parse directive at column ${at + 1}: $line" }
+        }
+        let arg = CmdArg { key: line[key_start..at].clone() }
+        if at < n && line.byte(at) == '=' {
+            at += 1
+            if at == n || line.byte(at) == ' ' {
+                arg.vals.push("")
+            } else if line.byte(at) != '(' {
+                let val_start = at
+                while at < n && line.byte(at) != ' ' { at += 1 }
+                arg.vals.push(line[val_start..at].clone())
+            } else {
+                let p: u64 = at + 1
+                let nest: u64 = 1
+                let last: u64 = p
+                while nest > 0 {
+                    if p == n {
+                        fail ParseError { pos: pos.clone(), what: "cannot parse directive at column ${at + 1}: $line" }
+                    }
+                    let c = line.byte(p)
+                    p += 1
+                    if c == ',' {
+                        if nest == 1 {
+                            arg.vals.push(line[last..p - 1].clone())
+                            while p < n && line.byte(p) == ' ' { p += 1 }
+                            last = p
+                        }
+                    } else if c == '(' {
+                        nest += 1
+                    } else if c == ')' {
+                        nest -= 1
+                    }
+                }
+                arg.vals.push(line[last..p - 1].clone())
+                at = p
+            }
+        }
+        out.cmd_args.push(move arg)
+        while at < n && is_space(line.byte(at)) { at += 1 }
+    }
+    out
+}
+
+/// Parses a whole file. `source` names it in positions.
+pub fn parse(source: str, text: str) -> Vec<TestData> fails { ParseError } {
+    let lines = scan_lines(text)
+    let total = lines.len()
+    let out: Vec<TestData> = []
+    let i: u64 = 0
+    while i < total {
+        let pos: str = "$source:${i + 1}"
+        let line: str = lines[i].trim()
+        i += 1
+        if line.starts_with("#") { continue }
+        while line.ends_with("\\") && i < total {
+            let head: str = line[0..line.len() - 1].clone()
+            line = "$head ${lines[i].trim()}"
+            i += 1
+        }
+        if line.is_empty() { continue }
+        let d = parse_line(pos, line)?
+        if d.cmd == "subtest" {
+            out.push(move d)
+            continue
+        }
+
+        let input: str = ""
+        let separator = false
+        while i < total {
+            let l: view str = lines[i]
+            i += 1
+            if l == "----" {
+                separator = true
+                break
+            }
+            input.push(l)
+            input.push("\n")
+        }
+        d.input = input.trim()
+
+        if separator {
+            let expected: str = ""
+            let first: str = ""
+            let have_first = false
+            if i < total {
+                first = lines[i].clone()
+                have_first = true
+                i += 1
+            }
+            if have_first && first == "----" {
+                // Doubled separators: the output may contain blank lines and
+                // ends at the next doubled separator.
+                while i < total {
+                    let l: view str = lines[i]
+                    i += 1
+                    if l == "----" && i < total {
+                        let l2: view str = lines[i]
+                        i += 1
+                        if l2 == "----" {
+                            if i < total {
+                                if !lines[i].is_empty() {
+                                    fail ParseError { pos: "$source:${i + 1}", what: "non-blank line after end of double ---- separator section" }
+                                }
+                                i += 1
+                            }
+                            break
+                        }
+                        expected.push(l)
+                        expected.push("\n")
+                        expected.push(l2)
+                        expected.push("\n")
+                        continue
+                    }
+                    expected.push(l)
+                    expected.push("\n")
+                }
+            } else if have_first {
+                let cur: str = first
+                loop {
+                    if cur.trim().is_empty() { break }
+                    expected.push(cur)
+                    expected.push("\n")
+                    if i >= total { break }
+                    cur = lines[i].clone()
+                    i += 1
+                }
+            }
+            d.expected = expected
+        }
+        out.push(move d)
+    }
+    out
+}
+
+// --- arguments -----------------------------------------------------------------
+
+/// Whether the directive has an argument named `key`.
+pub fn TestData.has_arg(d: TestData, key: str) -> bool {
+    for a in d.cmd_args {
+        if a.key == key { return true }
+    }
+    false
+}
+
+/// The values of the first argument named `key`, or `.None`.
+pub fn TestData.arg_vals(d: TestData, key: str) -> Option<Vec<str>> {
+    for a in d.cmd_args {
+        if a.key == key { return .Some(a.vals.clone()) }
+    }
+    .None
+}
+
+/// The single value of argument `key` as a decimal `u64`.
+pub fn TestData.scan_u64(d: TestData, key: str) -> u64 fails { ArgError } {
+    let vals = d.arg_vals(key) ?? []
+    if vals.len() != 1 {
+        fail ArgError { pos: d.pos.clone(), what: "argument $key needs exactly one value" }
+    }
+    parse_u64_arg(d.pos, key, vals[0])?
+}
+
+/// The single value of argument `key`.
+pub fn TestData.scan_str(d: TestData, key: str) -> str fails { ArgError } {
+    let vals = d.arg_vals(key) ?? []
+    if vals.len() != 1 {
+        fail ArgError { pos: d.pos.clone(), what: "argument $key needs exactly one value" }
+    }
+    vals[0].clone()
+}
+
+/// The single value of argument `key` as `true` or `false`.
+pub fn TestData.scan_bool(d: TestData, key: str) -> bool fails { ArgError } {
+    let v = d.scan_str(key)?
+    if v == "true" { return true }
+    if v == "false" { return false }
+    fail ArgError { pos: d.pos.clone(), what: "argument $key: $v is not a bool" }
+}
+
+/// Value `i` of this argument as a decimal `u64`, like datadriven's `Scan`.
+pub fn CmdArg.u64_at(a: CmdArg, pos: str, i: u64) -> u64 fails { ArgError } {
+    if i >= a.vals.len() {
+        fail ArgError { pos: pos.clone(), what: "argument ${a.key} has no value $i" }
+    }
+    parse_u64_arg(pos, a.key, a.vals[i])?
+}
+
+priv fn parse_u64_arg(pos: str, key: str, val: str) -> u64 fails { ArgError } {
+    try { std.num.parse_u64(val)? } catch {
+        _ => fail ArgError { pos: pos.clone(), what: "argument $key: $val is not a number" }
+    }
+}
+
+// --- checking --------------------------------------------------------------------
+
+/// Collects the cases of one file whose output differs from the recorded one.
+pub struct Report {
+    pub source: str
+    pub cases: u64 = 0
+    pub failed: u64 = 0
+    /// Position, expected and actual output of the first few failures.
+    pub detail: str = ""
+}
+
+pub fn Report.new(source: str) -> Report {
+    Report { source: source.clone() }
+}
+
+/// Compares `actual` with the output recorded for `d`, as datadriven does: a
+/// missing final newline is added first, then the texts must be identical.
+pub fn Report.check(mut r: Report, d: TestData, actual: str) {
+    let got: str = actual.clone()
+    if !got.is_empty() && !got.ends_with("\n") { got.push("\n") }
+    r.cases += 1
+    if got == d.expected { return }
+    r.failed += 1
+    if r.failed <= 3 {
+        r.detail.push("${d.pos}: ${d.cmd}\n--- expected\n${d.expected}--- actual\n$got---\n")
+    }
+}
+
+/// Whether every checked case matched.
+pub fn Report.ok(r: Report) -> bool { r.failed == 0 }

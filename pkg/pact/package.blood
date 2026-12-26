@@ -4,7 +4,11 @@ Package {
     name: "pact"
     version: "0.1.0"
     caps: []
-    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "pact.datadriven", caps: [] }
+    ]
     batches: [
         Batch { name: "pact", include: ["pkg/pact/*.blood"], exclude: ["pkg/pact/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/pact/*_tests.blood"] }

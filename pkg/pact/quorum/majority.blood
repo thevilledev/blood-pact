@@ -1,4 +1,182 @@
 namespace pact.quorum
 
-/// The smallest number of voters that forms a majority of `n`.
-pub fn majority_of(n: u64) -> u64 { n / 2 + 1 }
+// A port of etcd-io/raft v3.7.0 quorum/majority.go.
+
+/// A set of voter ids that decides by majority. Go keeps a map; this keeps the
+/// ids sorted and unique, which is also the order etcd prints them in.
+@derive(Eq)
+pub struct MajorityConfig {
+    priv ids: Vec<u64> = []
+}
+
+pub fn MajorityConfig.new() -> MajorityConfig { MajorityConfig {} }
+
+/// A config holding `ids`; duplicates collapse.
+pub fn MajorityConfig.of(ids: [u64]) -> MajorityConfig {
+    let c = MajorityConfig {}
+    for id in ids { c.insert(id) }
+    c
+}
+
+pub fn MajorityConfig.len(c: MajorityConfig) -> u64 { c.ids.len() }
+
+pub fn MajorityConfig.is_empty(c: MajorityConfig) -> bool { c.ids.is_empty() }
+
+pub fn MajorityConfig.contains(c: MajorityConfig, id: u64) -> bool {
+    c.position(id) is .Some(_)
+}
+
+/// The ids in ascending order, Go's `Slice()`.
+pub fn MajorityConfig.ids(c: MajorityConfig) -> [u64] { c.ids.view_of() }
+
+/// Adds `id`; a no-op when it is already there.
+pub fn MajorityConfig.insert(mut c: MajorityConfig, id: u64) {
+    let n = c.ids.len()
+    let at: u64 = 0
+    while at < n && c.ids[at] < id { at += 1 }
+    if at < n && c.ids[at] == id { return }
+    c.ids.push(id)
+    let i: u64 = n
+    while i > at {
+        c.ids[i] = c.ids[i - 1]
+        i -= 1
+    }
+    c.ids[at] = id
+}
+
+/// Removes `id`; a no-op when it is absent.
+pub fn MajorityConfig.remove(mut c: MajorityConfig, id: u64) {
+    let .Some(at) = c.position(id) else { return }
+    let n = c.ids.len()
+    let i: u64 = at
+    while i + 1 < n {
+        c.ids[i] = c.ids[i + 1]
+        i += 1
+    }
+    c.ids.truncate(n - 1)
+}
+
+priv fn MajorityConfig.position(c: MajorityConfig, id: u64) -> Option<u64> {
+    for i in 0..c.ids.len() {
+        if c.ids[i] == id { return .Some(i) }
+        if c.ids[i] > id { return .None }
+    }
+    .None
+}
+
+/// `(1 2 3)`: the ids in ascending order, in hex, as etcd prints a config.
+pub fn MajorityConfig.to_str(c: MajorityConfig) -> str {
+    let out: str = "("
+    for i in 0..c.ids.len() {
+        if i > 0 { out.push(" ") }
+        std.text.push_hex_u64(mut out, c.ids[i], 0)
+    }
+    out.push(")")
+    out
+}
+
+priv struct Tup {
+    id: u64
+    idx: u64
+    /// Whether the voter has an acknowledged index.
+    ok: bool
+    /// Length of the bar drawn for this voter.
+    bar: u64 = 0
+}
+
+/// A multi-line picture of the commit indexes in the config.
+pub fn MajorityConfig.describe(c: MajorityConfig, acked: u64 -> Option<u64>) -> str {
+    if c.ids.is_empty() { return "<empty majority quorum>" }
+    let n = c.ids.len()
+    let info: Vec<Tup> = []
+    for id in c.ids {
+        if acked(id) is .Some(idx) {
+            info.push(Tup { id, idx, ok: true })
+        } else {
+            info.push(Tup { id, idx: 0, ok: false })
+        }
+    }
+
+    // Sort by index, then id.
+    info.sort_by { a, b =>
+        if a.idx != b.idx { a.idx.cmp(b.idx) } else { a.id.cmp(b.id) }
+    }
+
+    // Each voter's bar is the number of voters with a smaller index.
+    for i in 1..n {
+        if info[i - 1].idx < info[i].idx {
+            info[i].bar = i
+        } else {
+            info[i].bar = info[i - 1].bar
+        }
+    }
+
+    // Back to id order for printing.
+    info.sort_by { a, b => a.id.cmp(b.id) }
+
+    let out: str = ""
+    out.push(std.text.repeat(" ", n))
+    out.push("    idx\n")
+    for t in info {
+        if !t.ok {
+            out.push("?")
+            out.push(std.text.repeat(" ", n))
+        } else {
+            out.push(std.text.repeat("x", t.bar))
+            out.push(">")
+            out.push(std.text.repeat(" ", n - t.bar))
+        }
+        out.push(" ")
+        std.text.push_u64_pad_start(mut out, t.idx, 5, std.text.Char(32))
+        out.push("    (id=")
+        std.text.push_hex_u64(mut out, t.id, 0)
+        out.push(")\n")
+    }
+    out
+}
+
+/// The largest index a majority has acknowledged. An empty config commits
+/// everything (the largest `u64`), so that a joint quorum with an empty half
+/// behaves like its other half.
+pub fn MajorityConfig.committed_index(c: MajorityConfig, acked: u64 -> Option<u64>) -> u64 {
+    let n = c.ids.len()
+    if n == 0 { return std.u64.MAX }
+
+    // Fill from the back; voters that have not reported stay at zero in front.
+    let srt: Vec<u64> = Vec.filled(n, 0)
+    let i: u64 = n
+    for id in c.ids {
+        if acked(id) is .Some(idx) {
+            i -= 1
+            srt[i] = idx
+        }
+    }
+    srt.sort()
+
+    // The smallest index that the n/2+1 largest values all reach.
+    srt[n - (n / 2 + 1)]
+}
+
+/// Whether the yes and no votes cast so far decide the election. A voter the
+/// closure answers `.None` for has not voted.
+pub fn MajorityConfig.vote_result(c: MajorityConfig, votes: u64 -> Option<bool>) -> VoteResult {
+    let n = c.ids.len()
+    // By convention an empty config wins, so that a joint quorum with an empty
+    // half behaves like its other half.
+    if n == 0 { return .VoteWon }
+
+    let voted: u64 = 0
+    let missing: u64 = 0
+    for id in c.ids {
+        if votes(id) is .Some(v) {
+            if v { voted += 1 }
+        } else {
+            missing += 1
+        }
+    }
+
+    let q = n / 2 + 1
+    if voted >= q { return .VoteWon }
+    if voted + missing >= q { return .VotePending }
+    .VoteLost
+}

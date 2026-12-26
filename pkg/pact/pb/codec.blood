@@ -69,8 +69,8 @@ pub fn Entry.encode(e: Entry) -> Vec<u8> {
     w.finish()
 }
 
-pub fn Entry.decode(data: [u8], opts: proto.Options) -> Entry fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn Entry.decode(data: [u8], options: proto.Options) -> Entry fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     Entry.merge_reader(Entry {}, mut r, data)?
 }
 
@@ -116,8 +116,8 @@ pub fn ConfState.encode(cs: ConfState) -> Vec<u8> {
     w.finish()
 }
 
-pub fn ConfState.decode(data: [u8], opts: proto.Options) -> ConfState fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn ConfState.decode(data: [u8], options: proto.Options) -> ConfState fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     ConfState.merge_reader(ConfState {}, mut r, data)?
 }
 
@@ -164,8 +164,8 @@ pub fn SnapshotMetadata.encode(m: SnapshotMetadata) -> Vec<u8> {
     w.finish()
 }
 
-pub fn SnapshotMetadata.decode(data: [u8], opts: proto.Options) -> SnapshotMetadata fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn SnapshotMetadata.decode(data: [u8], options: proto.Options) -> SnapshotMetadata fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     SnapshotMetadata.merge_reader(SnapshotMetadata {}, mut r, data)?
 }
 
@@ -212,8 +212,8 @@ pub fn Snapshot.encode(s: Snapshot) -> Vec<u8> {
     w.finish()
 }
 
-pub fn Snapshot.decode(data: [u8], opts: proto.Options) -> Snapshot fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn Snapshot.decode(data: [u8], options: proto.Options) -> Snapshot fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     Snapshot.merge_reader(Snapshot {}, mut r, data)?
 }
 
@@ -291,8 +291,8 @@ pub fn Message.encode(m: Message) -> Vec<u8> {
     w.finish()
 }
 
-pub fn Message.decode(data: [u8], opts: proto.Options) -> Message fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn Message.decode(data: [u8], options: proto.Options) -> Message fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     Message.merge_reader(Message {}, mut r, data)?
 }
 
@@ -350,8 +350,8 @@ pub fn HardState.encode(h: HardState) -> Vec<u8> {
     w.finish()
 }
 
-pub fn HardState.decode(data: [u8], opts: proto.Options) -> HardState fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn HardState.decode(data: [u8], options: proto.Options) -> HardState fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     let out = HardState {}
     while r.next(data)? is .Some(f) {
         match f.number() {
@@ -390,8 +390,8 @@ pub fn ConfChange.encode(c: ConfChange) -> Vec<u8> {
     w.finish()
 }
 
-pub fn ConfChange.decode(data: [u8], opts: proto.Options) -> ConfChange fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn ConfChange.decode(data: [u8], options: proto.Options) -> ConfChange fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     let out = ConfChange {}
     while r.next(data)? is .Some(f) {
         match f.number() {
@@ -427,8 +427,8 @@ pub fn ConfChangeSingle.encode(c: ConfChangeSingle) -> Vec<u8> {
     w.finish()
 }
 
-pub fn ConfChangeSingle.decode(data: [u8], opts: proto.Options) -> ConfChangeSingle fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn ConfChangeSingle.decode(data: [u8], options: proto.Options) -> ConfChangeSingle fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     ConfChangeSingle.merge_reader(ConfChangeSingle {}, mut r, data)?
 }
 
@@ -472,8 +472,8 @@ pub fn ConfChangeV2.encode(c: ConfChangeV2) -> Vec<u8> {
     w.finish()
 }
 
-pub fn ConfChangeV2.decode(data: [u8], opts: proto.Options) -> ConfChangeV2 fails { proto.Error } {
-    let r = proto.Reader.new(data, opts)?
+pub fn ConfChangeV2.decode(data: [u8], options: proto.Options) -> ConfChangeV2 fails { proto.Error } {
+    let r = proto.Reader.new(data, options)?
     let out = ConfChangeV2 {}
     while r.next(data)? is .Some(f) {
         match f.number() {

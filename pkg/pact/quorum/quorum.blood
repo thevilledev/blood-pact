@@ -1,0 +1,35 @@
+namespace pact.quorum
+
+// A port of etcd-io/raft v3.7.0 quorum/quorum.go.
+//
+// Go's `AckedIndexer` interface and vote maps are closures here: a function
+// from voter id to its acknowledged index, or to its vote, with `.None` for a
+// voter that has not reported.
+
+/// Formats a log index as etcd does: decimal, or `∞` for the largest value,
+/// which is what an empty config commits.
+pub fn index_str(i: u64) -> str {
+    if i == std.u64.MAX { return "∞" }
+    let out: str = ""
+    std.text.push_u64(mut out, i)
+    out
+}
+
+/// The outcome of a vote.
+@derive(Copy, Eq, Hash)
+pub enum VoteResult {
+    /// The outcome is not decided yet: more votes could go either way.
+    VotePending
+    /// A quorum has voted no.
+    VoteLost
+    /// A quorum has voted yes.
+    VoteWon
+}
+
+pub fn VoteResult.name(r: VoteResult) -> str {
+    match r {
+        .VotePending => "VotePending",
+        .VoteLost => "VoteLost",
+        .VoteWon => "VoteWon",
+    }
+}

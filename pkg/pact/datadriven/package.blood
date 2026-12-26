@@ -1,0 +1,9 @@
+/// `pact.datadriven`: reads and checks test files in the format of
+/// github.com/cockroachdb/datadriven, which etcd's raft test data uses.
+/// Pure Blood: no capabilities; the caller reads the file.
+Package {
+    name: "pact.datadriven"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

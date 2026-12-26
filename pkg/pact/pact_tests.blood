@@ -3,10 +3,3 @@ namespace pact
 test "none is zero" {
     assert NONE == 0
 }
-
-test "verify resolves" {
-    verify.property(seed: 1, trials: 50) { mut t =>
-        let x = t.draw<u64>()
-        x == x
-    }
-}
