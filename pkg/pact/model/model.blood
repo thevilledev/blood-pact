@@ -213,6 +213,9 @@ pub enum Mutant {
     StaleAck
     /// A candidate counts a vote response from an earlier term.
     StaleVote
+    /// A follower takes the leader's commit index as it is, instead of
+    /// stopping at the last entry the append carried.
+    CommitAhead
 }
 
 /// The bounds of the model, the network faults it allows, and the planted
@@ -614,7 +617,7 @@ priv fn handle_append(c: Config, mut s: State, i: u64, m: Msg) {
                 s.log[i] = log_splice(s.log[i], conflict - 1, log_from(m.entries, conflict - m.index))
             }
         }
-        let to_commit: u8 = if m.commit < last_new { m.commit } else { last_new }
+        let to_commit: u8 = if m.commit < last_new || c.mutant == Mutant.CommitAhead { m.commit } else { last_new }
         if to_commit > s.commit[i] { s.commit[i] = to_commit }
         send(mut s, Msg { kind: APP_RESP, from: id, to: m.from, term, index: last_new })
         return

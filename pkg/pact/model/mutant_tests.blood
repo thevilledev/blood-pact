@@ -1,0 +1,320 @@
+namespace pact.model
+
+// The mutation gate for the model: each planted bug must make exploration
+// report the invariant it breaks. A check that has never been seen to fail
+// proves nothing.
+//
+// Each mutant is run at the smallest bound found to catch it. Two of them
+// need a particular history, several elections deep, which a search from the
+// initial state does not reach in a test's time; for those the search starts
+// from a state reached by a scripted sequence of legal actions and covers
+// everything that can follow it.
+
+/// The model `cfg`, started from `start` instead of the initial state.
+pub struct After {
+    pub cfg: Config
+    pub start: State
+}
+
+impl verify.Model<State, Action> for After {
+    fn init(m: Self, mut out: Vec<State>) { out.push(m.start) }
+    fn actions(m: Self, s: State, mut out: Vec<Action>) { actions(m.cfg, s, mut out) }
+    fn step(m: Self, s: State, a: Action) -> Option<State> { step(m.cfg, s, a) }
+    fn check(m: Self, s: State, mut out: Vec<verify.FailureId>) { verify.Model.check(m.cfg, s, mut out) }
+}
+
+impl verify.Named<Action> for After {
+    fn action_name(m: Self, a: Action) -> str { verify.Named.action_name(m.cfg, a) }
+}
+
+/// One step of a script.
+@derive(Copy)
+pub enum Play {
+    /// This node times out.
+    T(u8)
+    /// A client proposes the next value at this node.
+    P(u8)
+    /// Deliver the message of this kind, sender, receiver and term. For an
+    /// append `index` is the index before its entries; for an append
+    /// response it is the index acknowledged or rejected; otherwise unused.
+    D { kind: u8, from: u8, to: u8, term: u8, index: u8 }
+}
+
+priv fn vote(from: u8, to: u8, term: u8) -> Play { Play.D { kind: VOTE, from, to, term, index: 0 } }
+
+priv fn vote_resp(from: u8, to: u8, term: u8) -> Play { Play.D { kind: VOTE_RESP, from, to, term, index: 0 } }
+
+priv fn app(from: u8, to: u8, term: u8, index: u8) -> Play { Play.D { kind: APP, from, to, term, index } }
+
+priv fn app_resp(from: u8, to: u8, term: u8, index: u8) -> Play { Play.D { kind: APP_RESP, from, to, term, index } }
+
+/// The action a script step stands for in `s`, if there is one.
+priv fn action_of(s: State, p: Play) -> Option<Action> {
+    match p {
+        Play.T(id) => .Some(Action.Timeout(id)),
+        Play.P(id) => .Some(Action.Propose { n: id, v: s.proposed + 1 }),
+        Play.D { kind, from, to, term, index } => {
+            for k in 0..BAG_CAP {
+                let w: u64 = s.bag[k]
+                if w == 0 { break }
+                let m: Msg = unpack(w)
+                let same_index: bool = (kind != APP && kind != APP_RESP) || m.index == index
+                if m.kind == kind && m.from == from && m.to == to && m.term == term && same_index { return .Some(Action.Deliver(w)) }
+            }
+            .None
+        },
+    }
+}
+
+/// The state after a script, every step of which must be legal.
+priv fn play(c: Config, steps: Vec<Play>) -> Result<State, str> {
+    let s: State = init()
+    let k: u64 = 1
+    for p in steps {
+        let a: Action = match action_of(s, p) {
+            .Some(a) => a,
+            .None => return .Err("script step ${k}: no such message in flight\n${describe_state(s)}"),
+        }
+        match step(c, s, a) {
+            .Some(n) => s = n,
+            .None => return .Err("script step ${k} (${describe_action(a)}) is not legal\n${describe_state(s)}"),
+        }
+        k += 1
+    }
+    .Ok(s)
+}
+
+/// The verdict of exploring `c`, with the trace of a violation printed.
+priv fn mutant_proof(label: str, c: Config) -> verify.Proof<Action> needs { std.sys.Stdio } {
+    let t0: u64 = std.perf.now_ns()
+    let found = verify.spec<Config, State, Action>(c).try_explore(.{ name: "raft" })
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    report(describe_verdict(label, found.verdict, found.space.states_len(), ms))
+    found.verdict
+}
+
+/// As `mutant_proof`, for every continuation of a script.
+priv fn mutant_proof_after(label: str, c: Config, script: Vec<Play>) -> verify.Proof<Action> needs { std.sys.Stdio } {
+    let start: State = match play(c, script) {
+        .Ok(s) => s,
+        .Err(why) => {
+            report(why)
+            return verify.Proof.Unknown { reason: verify.UnknownReason.Internal, detail: "${label}: the script does not run" }
+        },
+    }
+    let t0: u64 = std.perf.now_ns()
+    let found = verify.spec<After, State, Action>(After { cfg: c, start }).try_explore(.{ name: "raft" })
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    report(describe_verdict(label, found.verdict, found.space.states_len(), ms))
+    found.verdict
+}
+
+priv fn describe_verdict(label: str, proof: verify.Proof<Action>, visited: u64, ms: u64) -> str {
+    match proof {
+        verify.Proof.Violated { id, witness, .. } => {
+            let trace: str = ""
+            if witness is verify.Witness.Trace { steps, .. } { trace = describe_trace(steps) }
+            "mutant ${label}: violated ${id.text()} after ${visited} states, ${ms} ms\n${trace}"
+        },
+        verify.Proof.Proved { .. } => "mutant ${label}: survived, proved over ${visited} states, ${ms} ms",
+        _ => "mutant ${label}: survived, undecided after ${visited} states, ${ms} ms",
+    }
+}
+
+/// Requires `proof` to be a violation of the named invariant, and no other.
+priv fn caught_by(name: str, proof: verify.Proof<Action>, invariant: str) -> verify.BreakVerdict {
+    verify.breaks(name, proof, op: .Some("raft"), kind: .Some(verify.FailureKind.Custom(invariant.clone())))
+}
+
+// ---------------------------------------------------------------------------
+// The bound each mutant is caught at
+// ---------------------------------------------------------------------------
+
+/// Two timeouts, logs of one entry: two candidates of one term, and a voter
+/// that answers both.
+priv fn double_vote_bound() -> Config {
+    let c = two_timeouts_short_log()
+    c.mutant = Mutant.DoubleVote
+    c
+}
+
+/// Two timeouts, logs of two entries: a candidate with an empty log asks a
+/// voter that holds a committed entry.
+priv fn skip_log_check_bound() -> Config { Config { max_term: 2, max_log: 2, max_timeouts: 2, mutant: Mutant.SkipLogCheck } }
+
+/// Elections at nodes 1, 3, 1. Node 1 keeps its entry of term 1 where node
+/// 3's of term 2 belongs and acknowledges it; node 3 commits; node 1 is
+/// elected in term 3 without the committed entry.
+priv fn no_truncate_bound() -> Config {
+    let c = three_elections_by(1, 3, 1)
+    c.mutant = Mutant.NoTruncate
+    c
+}
+
+/// Elections at nodes 1, 3, 2. Node 1 keeps its entry of term 1; node 2,
+/// leading term 3 with node 3's entry of term 2 and its own, sends node 1
+/// both; node 1 keeps its first entry and appends the second after it.
+priv fn no_truncate_second_bound() -> Config {
+    let c = three_elections_by(1, 3, 2)
+    c.mutant = Mutant.NoTruncate
+    c
+}
+
+/// Node 1 leads, then node 2, one entry per append. Node 2 commits two
+/// entries with node 1 and then sends node 3 the first of them with a commit
+/// index of two.
+priv fn commit_ahead_bound() -> Config {
+    let c = one_entry_appends()
+    c.mutant = Mutant.CommitAhead
+    c
+}
+
+/// Timeouts at nodes 1, 3, 1 within two terms: node 1 asks for votes in
+/// term 1, times out again, and counts in term 2 a vote given for term 1,
+/// while node 3 wins term 2 properly.
+priv fn stale_vote_bound() -> Config { Config { max_term: 2, max_log: 1, mutant: Mutant.StaleVote }.with_schedule([1, 3, 1]) }
+
+/// Figure 8 of the Raft paper: elections at nodes 1, 3, 1, 3, one entry per
+/// append. Node 1, leading term 3, gives node 2 its entry of term 1 and
+/// commits it by counting; node 3 wins term 4 with node 2's vote and does not
+/// hold it.
+priv fn figure_8_bound() -> Config {
+    Config { max_term: 4, max_log: 2, entries_per_msg: 1, mutant: Mutant.CommitOldTerm }.with_schedule([1, 3, 1, 3])
+}
+
+/// The first two elections of Figure 8: node 1 leads term 1 with an entry
+/// only it holds, then node 3 leads term 2 with node 2's vote. Messages of
+/// term 1 that no longer matter have arrived.
+priv fn figure_8_script() -> Vec<Play> {
+    [
+        Play.T(1), vote(1, 2, 1), vote_resp(2, 1, 1), vote(1, 3, 1),
+        Play.T(3), vote(3, 2, 2), vote_resp(2, 3, 2),
+        vote_resp(3, 1, 1), app(1, 2, 1, 0), app(1, 3, 1, 0),
+    ]
+}
+
+/// Six elections alternating between nodes 1 and 3, one entry per append,
+/// one client value.
+priv fn stale_ack_bound() -> Config {
+    Config { max_term: 6, max_log: 3, max_values: 1, entries_per_msg: 1, mutant: Mutant.StaleAck }.with_schedule([1, 3, 1, 3, 1, 3])
+}
+
+/// The first four elections of the stale acknowledgement history. Node 1
+/// leads term 1 with two entries nobody else has; node 3 leads term 2 with a
+/// different first entry; node 1 leads term 3 and gives node 2 its two
+/// entries one at a time, and node 2's acknowledgement of the second stays
+/// in flight; node 3 leads term 4 and replaces node 1's entries with its
+/// own. What follows is left to the search: node 1 wins term 5 with node 2's
+/// vote, appends its empty entry at index 2, and takes the acknowledgement
+/// of term 3 for it.
+priv fn stale_ack_script() -> Vec<Play> {
+    [
+        // Term 1: node 1 leads and holds two entries nobody else has.
+        Play.T(1), vote(1, 2, 1), vote_resp(2, 1, 1), Play.P(1),
+        // Term 2: node 3 leads with a different first entry.
+        vote(1, 3, 1), Play.T(3), vote(3, 2, 2), vote_resp(2, 3, 2), vote(3, 1, 2),
+        // Term 3: node 1 leads again and gives node 2 its first two entries,
+        // one at a time. Node 2's acknowledgement of the second stays in
+        // flight.
+        Play.T(1), vote(1, 2, 3), vote_resp(2, 1, 3),
+        app(1, 2, 3, 2), app_resp(2, 1, 3, 2), app(1, 2, 3, 0), app_resp(2, 1, 3, 1), app(1, 2, 3, 1),
+        // Term 4: node 3 leads and replaces node 1's entries with its own.
+        vote(1, 3, 3), Play.T(3), vote(3, 2, 4), vote_resp(2, 3, 4),
+        app(3, 1, 4, 1), app_resp(1, 3, 4, 1), app(3, 1, 4, 0),
+        // Messages of earlier terms that no longer matter arrive and are
+        // ignored.
+        vote_resp(3, 1, 1), vote_resp(1, 3, 2), vote_resp(3, 1, 3),
+        app(1, 2, 1, 0), app(1, 3, 1, 0), app(3, 1, 2, 0), app(3, 2, 2, 0), app(1, 2, 3, 2), app(1, 3, 3, 2),
+    ]
+}
+
+test "mutant: the scripts are legal histories of the unmutated model" {
+    let fig8 = figure_8_bound()
+    fig8.mutant = Mutant.None
+    let ack = stale_ack_bound()
+    ack.mutant = Mutant.None
+    match play(fig8, figure_8_script()) {
+        .Ok(s) => {
+            assert broken(s) == 0
+            assert s.role[2] == LEADER && s.term[2] == 2
+            assert s.log[0] == entry(1, 0) && s.log[2] == entry(2, 0)
+        },
+        .Err(why) => {
+            provide { std.sys.Host } { report(why) }
+            assert false
+        },
+    }
+    match play(ack, stale_ack_script()) {
+        .Ok(s) => {
+            assert broken(s) == 0
+            // Node 1 has lost its two entries of term 1, node 2 holds them,
+            // and node 2's acknowledgement of the second is in flight.
+            assert s.log[0] == entry(2, 0)
+            assert s.log[1] == log_splice(entry(1, 0), 1, entry(1, 1))
+            assert bag_has(s, Msg { kind: APP_RESP, from: 2, to: 1, term: 3, index: 2 }.pack())
+            assert bag_len(s) == 4
+        },
+        .Err(why) => {
+            provide { std.sys.Host } { report(why) }
+            assert false
+        },
+    }
+}
+
+test "mutant: every planted bug breaks the invariant it should" {
+    provide { std.sys.Host } {
+        let checks: Vec<verify.BreakVerdict> = [
+            caught_by("double vote", mutant_proof("double vote", double_vote_bound()), "election-safety"),
+            caught_by("vote without the log check", mutant_proof("vote without the log check", skip_log_check_bound()), "leader-completeness"),
+            caught_by("no truncation", mutant_proof("no truncation", no_truncate_bound()), "leader-completeness"),
+            caught_by("no truncation, second bound", mutant_proof("no truncation, second bound", no_truncate_second_bound()), "log-matching"),
+            caught_by("stale vote counted", mutant_proof("stale vote counted", stale_vote_bound()), "election-safety"),
+            caught_by("commit index not capped", mutant_proof("commit index not capped", commit_ahead_bound()), "state-machine-safety"),
+            caught_by("commit of an earlier term by counting", mutant_proof_after("commit of an earlier term by counting, after two scripted elections", figure_8_bound(), figure_8_script()), "leader-completeness"),
+            caught_by("stale acknowledgement counted", mutant_proof_after("stale acknowledgement counted, after four scripted elections", stale_ack_bound(), stale_ack_script()), "leader-completeness"),
+        ]
+        for v in checks { report(v.render()) }
+        verify.assert_all_break(checks)
+    }
+}
+
+test "mutant: the bounds without a mutant are proved" {
+    // The same bounds find nothing when nothing is planted, so the
+    // violations above are the mutants' doing.
+    provide { std.sys.Host } {
+        let a = double_vote_bound()
+        a.mutant = Mutant.None
+        let b = skip_log_check_bound()
+        b.mutant = Mutant.None
+        let c = stale_vote_bound()
+        c.mutant = Mutant.None
+        assert mutant_proof("none, at the double vote bound", a) is verify.Proof.Proved { .. }
+        assert mutant_proof("none, at the log check bound", b) is verify.Proof.Proved { .. }
+        assert mutant_proof("none, at the stale vote bound", c) is verify.Proof.Proved { .. }
+    }
+}
+
+test "mutant: three of them survive two elections" {
+    // Why the bounds above are what they are: at two timeouts with logs of
+    // two entries these bugs do no harm the invariants can see.
+    provide { std.sys.Host } {
+        let base = Config { max_term: 2, max_log: 2, max_timeouts: 2 }
+        let a = base
+        a.mutant = Mutant.NoTruncate
+        let b = base
+        b.mutant = Mutant.StaleVote
+        let c = base
+        c.mutant = Mutant.CommitOldTerm
+        assert mutant_proof("no truncation, two timeouts", a) is verify.Proof.Proved { .. }
+        assert mutant_proof("stale vote counted, two timeouts", b) is verify.Proof.Proved { .. }
+        assert mutant_proof("commit of an earlier term by counting, two timeouts", c) is verify.Proof.Proved { .. }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "mutant: Figure 8 from the initial state" {
+    provide { std.sys.Host } {
+        caught_by("commit of an earlier term by counting", mutant_proof("commit of an earlier term by counting, four scheduled elections", figure_8_bound()), "leader-completeness").assert_caught()
+    }
+}
