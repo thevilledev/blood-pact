@@ -1,0 +1,14 @@
+/// `pact.testkit`: test support for the Raft core. Holds the port of etcd's
+/// `rafttest.InteractionEnv`, which replays etcd's interaction test data.
+Package {
+    name: "pact.testkit"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "pact", caps: [] }
+        Dep { name: "pact.pb", caps: [] }
+        Dep { name: "pact.datadriven", caps: [] }
+    ]
+}

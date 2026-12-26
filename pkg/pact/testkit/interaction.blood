@@ -1,0 +1,798 @@
+/// Port of etcd-io/raft v3.7.0 rafttest/interaction_env*.go: a small cluster
+/// of raw nodes driven by text commands, whose output is compared with what
+/// etcd recorded.
+namespace pact.testkit
+
+/// The storage of an interaction node. Snapshots come from the node's
+/// history of applied states instead of the store itself, as in etcd's
+/// `snapOverrideStorage`.
+pub struct EnvStorage {
+    pub mem: pact.MemoryStorage = pact.MemoryStorage.new()
+    /// One snapshot per applied entry, newest last. Never empty once the
+    /// node exists.
+    pub history: Vec<pact.pb.Snapshot> = []
+}
+
+impl pact.Storage for EnvStorage {
+    fn initial_state(s: Self) -> (pact.pb.HardState, pact.pb.ConfState) { s.mem.initial_state() }
+
+    fn entries(s: Self, lo: u64, hi: u64, max_size: u64) -> Vec<pact.pb.Entry> fails { pact.StorageError } {
+        s.mem.entries(lo, hi, max_size)?
+    }
+
+    fn term(s: Self, i: u64) -> u64 fails { pact.StorageError } { s.mem.term(i)? }
+
+    fn last_index(s: Self) -> u64 { s.mem.last_index() }
+
+    fn first_index(s: Self) -> u64 { s.mem.first_index() }
+
+    fn snapshot(s: Self) -> pact.pb.Snapshot fails { pact.StorageError } { s.history[s.history.len() - 1].clone() }
+}
+
+pub struct Node {
+    pub raw: pact.RawNode<EnvStorage>
+    pub config: pact.Config
+    /// `MsgStorageAppend` messages waiting for the append thread.
+    pub append_work: Vec<pact.pb.Message> = []
+    /// `MsgStorageApply` messages waiting for the apply thread.
+    pub apply_work: Vec<pact.pb.Message> = []
+}
+
+/// A command failed. The text is the command's output.
+pub struct EnvError {
+    pub what: str
+}
+
+pub struct InteractionEnv {
+    pub nodes: Vec<Node> = []
+    /// Messages in flight between nodes.
+    pub messages: Vec<pact.pb.Message> = []
+    priv out: str = ""
+    priv level: pact.LogLevel = .Debug
+}
+
+pub fn InteractionEnv.new() -> InteractionEnv { InteractionEnv {} }
+
+/// A destination for `deliver_msgs`: deliver its messages, or drop them.
+@derive(Copy)
+pub struct Recipient {
+    pub id: u64
+    pub drop: bool = false
+}
+
+priv fn quiet(env: InteractionEnv) -> bool { env.level is .Silent }
+
+priv fn write(mut env: InteractionEnv, s: str) {
+    if quiet(env) { return }
+    env.out.push(s)
+}
+
+/// Moves the log lines node `idx` produced into the output. Called after
+/// every call into a node, so that lines appear where etcd's shared logger
+/// would have written them.
+priv fn flush(mut env: InteractionEnv, idx: u64) {
+    let lines = env.nodes[idx].raw.raft.logger.drain()
+    for l in lines { env.out.push("${l.level.name()} ${l.text}\n") }
+}
+
+priv fn set_level(mut env: InteractionEnv, level: pact.LogLevel) {
+    env.level = level
+    let i: u64 = 0
+    while i < env.nodes.len() {
+        env.nodes[i].raw.raft.logger.level = level
+        i += 1
+    }
+}
+
+/// Starts collecting output separately, to be indented by `end_indent`.
+priv fn begin_indent(mut env: InteractionEnv) -> str { std.mem.take(mut env.out) }
+
+/// Appends what was written since `begin_indent` to `saved`, each line
+/// indented by two spaces and ended by a newline.
+priv fn end_indent(mut env: InteractionEnv, move saved: str) {
+    let inner = std.mem.take(mut env.out)
+    env.out = move saved
+    let n = inner.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if inner.byte(i) == '\n' {
+            env.out.push("  ")
+            env.out.push(inner[start..i].clone())
+            env.out.push("\n")
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        env.out.push("  ")
+        env.out.push(inner[start..n].clone())
+        env.out.push("\n")
+    }
+}
+
+priv fn fmt_bytes(d: [u8]) -> str { pact.quote(d) }
+
+/// Runs one command and returns its output: `ok` when it printed nothing.
+pub fn InteractionEnv.handle(mut env: InteractionEnv, d: pact.datadriven.TestData) -> str {
+    env.out = ""
+    let res = try dispatch(mut env, d)
+    if res is .Err(e) {
+        if quiet(env) { return e.what.clone() }
+        env.out.push(e.what)
+    }
+    if env.out.is_empty() { return "ok" }
+    env.out.clone()
+}
+
+priv fn dispatch(mut env: InteractionEnv, d: pact.datadriven.TestData) fails { EnvError } {
+    let c = d.cmd
+    if c == "_breakpoint" {
+        return
+    } else if c == "add-nodes" {
+        handle_add_nodes(mut env, d)?
+    } else if c == "campaign" {
+        let idx = first_as_node_idx(env, d)?
+        let r = try env.nodes[idx].raw.campaign()
+        flush(mut env, idx)
+        step_result(r)?
+    } else if c == "compact" {
+        let idx = first_as_node_idx(env, d)?
+        if d.cmd_args.len() < 2 { fail EnvError { what: "compact needs an index" } }
+        let new_first_index = parse_u64(d.cmd_args[1].key)?
+        match (try env.nodes[idx].raw.raft.raft_log.storage.mem.compact(new_first_index)) {
+            .Ok(_) => (),
+            .Err(e) => fail EnvError { what: e.message() },
+        }
+        raft_log(mut env, idx)?
+    } else if c == "deliver-msgs" {
+        handle_deliver_msgs(mut env, d)?
+    } else if c == "process-ready" {
+        let idxs = node_idxs(env, d)?
+        for idx in idxs {
+            if idxs.len() > 1 {
+                write(mut env, "> ${idx + 1} handling Ready\n")
+                let saved = begin_indent(mut env)
+                let r = try process_ready(mut env, idx)
+                end_indent(mut env, move saved)
+                r?
+            } else {
+                process_ready(mut env, idx)?
+            }
+        }
+    } else if c == "process-append-thread" {
+        let idxs = node_idxs(env, d)?
+        for idx in idxs {
+            if idxs.len() > 1 {
+                write(mut env, "> ${idx + 1} processing append thread\n")
+                let saved = begin_indent(mut env)
+                let r = try process_append_thread(mut env, idx)
+                end_indent(mut env, move saved)
+                r?
+            } else {
+                process_append_thread(mut env, idx)?
+            }
+        }
+    } else if c == "process-apply-thread" {
+        let idxs = node_idxs(env, d)?
+        for idx in idxs {
+            if idxs.len() > 1 {
+                write(mut env, "> ${idx + 1} processing apply thread\n")
+                let saved = begin_indent(mut env)
+                let r = try process_apply_thread(mut env, idx)
+                end_indent(mut env, move saved)
+                r?
+            } else {
+                process_apply_thread(mut env, idx)?
+            }
+        }
+    } else if c == "log-level" {
+        if d.cmd_args.len() < 1 { fail EnvError { what: "log-level needs a level" } }
+        log_level(mut env, d.cmd_args[0].key)?
+    } else if c == "raft-log" {
+        let idx = first_as_node_idx(env, d)?
+        raft_log(mut env, idx)?
+    } else if c == "raft-state" {
+        handle_raft_state(mut env)
+    } else if c == "set-randomized-election-timeout" {
+        let idx = first_as_node_idx(env, d)?
+        let timeout = scan_u64(d, "timeout")?
+        if timeout == 0 { fail EnvError { what: "timeout must not be zero" } }
+        env.nodes[idx].raw.raft.randomized_election_timeout = timeout
+    } else if c == "stabilize" {
+        handle_stabilize(mut env, d)?
+    } else if c == "status" {
+        let idx = first_as_node_idx(env, d)?
+        let st = env.nodes[idx].raw.status()
+        write(mut env, pact.tracker.progress_map_str(st.progress))
+    } else if c == "tick-election" {
+        let idx = first_as_node_idx(env, d)?
+        tick(mut env, idx, env.nodes[idx].config.election_tick)
+    } else if c == "tick-heartbeat" {
+        let idx = first_as_node_idx(env, d)?
+        tick(mut env, idx, env.nodes[idx].config.heartbeat_tick)
+    } else if c == "transfer-leadership" {
+        let from = scan_u64(d, "from")?
+        let to = scan_u64(d, "to")?
+        if from == 0 || from > env.nodes.len() { fail EnvError { what: "expected valid \"from\" argument" } }
+        if to == 0 || to > env.nodes.len() { fail EnvError { what: "expected valid \"to\" argument" } }
+        env.nodes[from - 1].raw.transfer_leader(to)
+        flush(mut env, from - 1)
+    } else if c == "forget-leader" {
+        let idx = first_as_node_idx(env, d)?
+        let _ = try env.nodes[idx].raw.forget_leader()
+        flush(mut env, idx)
+    } else if c == "send-snapshot" {
+        // etcd discards this handler's error.
+        let _ = try handle_send_snapshot(mut env, d)
+    } else if c == "propose" {
+        let idx = first_as_node_idx(env, d)?
+        if d.cmd_args.len() != 2 || d.cmd_args[1].vals.len() > 0 {
+            fail EnvError { what: "expected exactly one key with no vals" }
+        }
+        let r = try env.nodes[idx].raw.propose(.Some(std.bytes.of_str(d.cmd_args[1].key)))
+        flush(mut env, idx)
+        step_result(r)?
+    } else if c == "propose-conf-change" {
+        handle_propose_conf_change(mut env, d)?
+    } else if c == "report-unreachable" {
+        let sl = node_idxs(env, d)?
+        if sl.len() != 2 {
+            fail EnvError { what: "must specify exactly two node indexes: node on which to report, and reported node" }
+        }
+        let reported = env.nodes[sl[1]].config.id
+        env.nodes[sl[0]].raw.report_unreachable(reported)
+        flush(mut env, sl[0])
+    } else {
+        fail EnvError { what: "unknown command" }
+    }
+}
+
+priv fn step_result(r: Result<(), pact.StepError>) fails { EnvError } {
+    if r is .Err(e) { fail EnvError { what: e.message() } }
+}
+
+priv fn parse_u64(s: str) -> u64 fails { EnvError } {
+    try { std.num.parse_u64(s)? } catch {
+        _ => fail EnvError { what: "$s is not a number" }
+    }
+}
+
+priv fn scan_u64(d: pact.datadriven.TestData, key: str) -> u64 fails { EnvError } {
+    try { d.scan_u64(key)? } catch {
+        _ => fail EnvError { what: "missing or malformed argument $key" }
+    }
+}
+
+priv fn parse_bool(s: str) -> bool fails { EnvError } {
+    if s == "true" || s == "1" || s == "t" || s == "T" || s == "TRUE" || s == "True" { return true }
+    if s == "false" || s == "0" || s == "f" || s == "F" || s == "FALSE" || s == "False" { return false }
+    fail EnvError { what: "strconv.ParseBool: parsing ${pact.quote(std.bytes.of_str(s).view_of())}: invalid syntax" }
+}
+
+priv fn first_as_int(d: pact.datadriven.TestData) -> u64 fails { EnvError } {
+    if d.cmd_args.len() == 0 { fail EnvError { what: "missing node argument" } }
+    parse_u64(d.cmd_args[0].key)?
+}
+
+priv fn check_node(env: InteractionEnv, n: u64) -> u64 fails { EnvError } {
+    if n == 0 || n > env.nodes.len() { fail EnvError { what: "node $n does not exist" } }
+    n - 1
+}
+
+priv fn first_as_node_idx(env: InteractionEnv, d: pact.datadriven.TestData) -> u64 fails { EnvError } {
+    check_node(env, first_as_int(d)?)?
+}
+
+/// The node indexes named by the arguments without values.
+priv fn node_idxs(env: InteractionEnv, d: pact.datadriven.TestData) -> Vec<u64> fails { EnvError } {
+    let out: Vec<u64> = []
+    for a in d.cmd_args {
+        if a.vals.len() != 0 { continue }
+        out.push(check_node(env, parse_u64(a.key)?)?)
+    }
+    out
+}
+
+priv fn handle_add_nodes(mut env: InteractionEnv, d: pact.datadriven.TestData) fails { EnvError } {
+    let n = first_as_int(d)?
+    let cs = pact.pb.ConfState {}
+    let index: Option<u64> = .None
+    let content: Option<Vec<u8>> = .None
+    let cfg = pact.Config {
+        id: 0
+        election_tick: 3
+        heartbeat_tick: 1
+        max_size_per_msg: pact.NO_LIMIT
+        max_inflight_msgs: 2147483647
+    }
+    let ai: u64 = 1
+    while ai < d.cmd_args.len() {
+        let arg = d.cmd_args[ai]
+        ai += 1
+        for v in arg.vals {
+            let k = arg.key
+            if k == "voters" {
+                cs.voters.push(parse_u64(v)?)
+            } else if k == "learners" {
+                cs.learners.push(parse_u64(v)?)
+            } else if k == "inflight" {
+                cfg.max_inflight_msgs = parse_u64(v)?
+            } else if k == "index" {
+                let idx = parse_u64(v)?
+                index = .Some(idx)
+                cfg.applied = idx
+            } else if k == "content" {
+                content = .Some(std.bytes.of_str(v))
+            } else if k == "async-storage-writes" {
+                cfg.async_storage_writes = parse_bool(v)?
+            } else if k == "prevote" {
+                cfg.pre_vote = parse_bool(v)?
+            } else if k == "checkquorum" {
+                cfg.check_quorum = parse_bool(v)?
+            } else if k == "max-committed-size-per-ready" {
+                cfg.max_committed_size_per_ready = parse_u64(v)?
+            } else if k == "disable-conf-change-validation" {
+                cfg.disable_conf_change_validation = parse_bool(v)?
+            } else if k == "read-only" {
+                if v == "safe" {
+                    cfg.read_only_option = .Safe
+                } else if v == "lease-based" {
+                    cfg.read_only_option = .LeaseBased
+                } else {
+                    fail EnvError { what: "invalid read-only option ${pact.quote(std.bytes.of_str(v).view_of())}" }
+                }
+            } else if k == "step-down-on-removal" {
+                cfg.step_down_on_removal = parse_bool(v)?
+            }
+        }
+    }
+    // The nodes start from a snapshot when any of its parts was given.
+    let bootstrap = cs.voters.len() > 0 || cs.learners.len() > 0 || index is .Some(_) || content is .Some(_)
+    let snap = pact.pb.Snapshot {
+        data: move content
+        metadata: .Some(pact.pb.SnapshotMetadata { conf_state: .Some(move cs), index })
+    }
+    add_nodes(mut env, n, cfg, move snap, bootstrap)?
+}
+
+priv fn add_nodes(mut env: InteractionEnv, n: u64, cfg: pact.Config, move snapshot: pact.pb.Snapshot, bootstrap: bool) fails { EnvError } {
+    let snap = move snapshot
+    let i: u64 = 0
+    while i < n {
+        i += 1
+        let id = 1 + env.nodes.len()
+        let s = EnvStorage {}
+        if bootstrap {
+            // The snapshot must be at an index above 1, and etcd's tests
+            // start everything at term 1.
+            if snap.index() <= 1 { fail EnvError { what: "index must be specified as > 1 due to bootstrap" } }
+            let meta = snap.metadata.clone() ?? pact.pb.SnapshotMetadata {}
+            meta.term = .Some(1)
+            snap.metadata = .Some(move meta)
+            match (try s.mem.apply_snapshot(snap)) {
+                .Ok(_) => (),
+                .Err(e) => fail EnvError { what: e.message() },
+            }
+            let fi = s.mem.first_index()
+            let exp = snap.index() + 1
+            if fi != exp { fail EnvError { what: "failed to establish first index $exp; got $fi" } }
+        }
+        s.history.push(snap.clone())
+        let c = cfg.clone()
+        c.id = id
+        c.log_level = env.level
+        let rn = match (try pact.RawNode.new(c, move s)) {
+            .Ok(x) => x,
+            .Err(e) => fail EnvError { what: e.what.clone() },
+        }
+        env.nodes.push(Node { raw: move rn, config: move c })
+        flush(mut env, id - 1)
+    }
+}
+
+priv fn tick(mut env: InteractionEnv, idx: u64, num: u64) {
+    let i: u64 = 0
+    while i < num {
+        env.nodes[idx].raw.tick()
+        flush(mut env, idx)
+        i += 1
+    }
+}
+
+priv fn log_level(mut env: InteractionEnv, name: str) fails { EnvError } {
+    let upper = name.upper()
+    let levels: [pact.LogLevel; 6] = [.Debug, .Info, .Warn, .Error, .Fatal, .Silent]
+    for l in levels {
+        if l.name() == upper {
+            set_level(mut env, l)
+            return
+        }
+    }
+    fail EnvError { what: "log levels must be either of [DEBUG INFO WARN ERROR FATAL NONE]" }
+}
+
+priv fn raft_log(mut env: InteractionEnv, idx: u64) fails { EnvError } {
+    let fi = env.nodes[idx].raw.raft.raft_log.storage.mem.first_index()
+    let li = env.nodes[idx].raw.raft.raft_log.storage.mem.last_index()
+    if li < fi {
+        // An empty log: nothing beyond the snapshot.
+        write(mut env, "log is empty: first index=$fi, last index=$li")
+        return
+    }
+    let ents = match (try env.nodes[idx].raw.raft.raft_log.storage.mem.entries(fi, li + 1, pact.NO_LIMIT)) {
+        .Ok(v) => v,
+        .Err(e) => fail EnvError { what: e.message() },
+    }
+    write(mut env, pact.describe_entries(ents.view_of()) { b => fmt_bytes(b) })
+}
+
+priv fn handle_raft_state(mut env: InteractionEnv) {
+    let i: u64 = 0
+    while i < env.nodes.len() {
+        let st = env.nodes[i].raw.status()
+        let voter_status = if st.config.voters.ids().contains(st.basic.id) { "(Voter)" } else { "(Non-Voter)" }
+        write(mut env, "${st.basic.id}: ${st.basic.soft_state.raft_state.name()} $voter_status Term:${st.basic.hard_state.term()} Lead:${st.basic.soft_state.lead}\n")
+        i += 1
+    }
+}
+
+priv fn handle_send_snapshot(mut env: InteractionEnv, d: pact.datadriven.TestData) fails { EnvError } {
+    let idxs = node_idxs(env, d)?
+    if idxs.len() != 2 { fail EnvError { what: "send-snapshot needs two nodes" } }
+    let from_idx = idxs[0]
+    let to_idx = idxs[1]
+    let snap = match (try env.nodes[from_idx].raw.raft.raft_log.storage.snapshot()) {
+        .Ok(s) => s,
+        .Err(e) => fail EnvError { what: e.message() },
+    }
+    let term = env.nodes[from_idx].raw.basic_status().hard_state.term()
+    let msg = pact.pb.Message {
+        kind: .Some(.MsgSnap)
+        term: .Some(term)
+        from: .Some(from_idx + 1)
+        to: .Some(to_idx + 1)
+        snapshot: .Some(move snap)
+    }
+    write(mut env, pact.describe_message(msg) { b => fmt_bytes(b) })
+    env.messages.push(move msg)
+}
+
+priv fn handle_propose_conf_change(mut env: InteractionEnv, d: pact.datadriven.TestData) fails { EnvError } {
+    let idx = first_as_node_idx(env, d)?
+    let v1 = false
+    let transition: pact.pb.ConfChangeTransition = .ConfChangeTransitionAuto
+    let ai: u64 = 1
+    while ai < d.cmd_args.len() {
+        let arg = d.cmd_args[ai]
+        ai += 1
+        for val in arg.vals {
+            if arg.key == "v1" {
+                v1 = parse_bool(val)?
+            } else if arg.key == "transition" {
+                if val == "auto" {
+                    transition = .ConfChangeTransitionAuto
+                } else if val == "implicit" {
+                    transition = .ConfChangeTransitionJointImplicit
+                } else if val == "explicit" {
+                    transition = .ConfChangeTransitionJointExplicit
+                } else {
+                    fail EnvError { what: "unknown transition $val" }
+                }
+            } else {
+                fail EnvError { what: "unknown command ${arg.key}" }
+            }
+        }
+    }
+    let ccs: Vec<pact.pb.ConfChangeSingle> = match (try pact.pb.conf_changes_from_str(d.input)) {
+        .Ok(v) => v,
+        .Err(e) => fail EnvError { what: e.what.clone() },
+    }
+    let c: pact.pb.ConfChangeI = if v1 {
+        if ccs.len() != 1 || !(transition is .ConfChangeTransitionAuto) {
+            fail EnvError { what: "v1 conf change can only have one operation and no transition" }
+        }
+        .V1(pact.pb.ConfChange { kind: .Some(ccs[0].kind()), node_id: .Some(ccs[0].node_id()) })
+    } else {
+        .V2(pact.pb.ConfChangeV2 { transition: .Some(transition), changes: move ccs })
+    }
+    let r = try env.nodes[idx].raw.propose_conf_change(c)
+    flush(mut env, idx)
+    step_result(r)?
+}
+
+/// Takes one `Ready` from node `idx` and does what an application would:
+/// persist, apply, queue the messages, advance.
+priv fn process_ready(mut env: InteractionEnv, idx: u64) fails { EnvError } {
+    let rd = env.nodes[idx].raw.ready()
+    flush(mut env, idx)
+    write(mut env, pact.describe_ready(rd) { b => fmt_bytes(b) })
+    let async_writes = env.nodes[idx].config.async_storage_writes
+    if !async_writes {
+        process_append(mut env, idx, rd.hard_state, rd.entries.view_of(), rd.snapshot)?
+        process_apply(mut env, idx, rd.committed_entries.view_of())?
+    }
+    for m in rd.messages {
+        if pact.is_local_msg_target(m.to()) {
+            if !async_writes { fail EnvError { what: "unexpected local msg target" } }
+            match m.kind() {
+                .MsgStorageAppend => env.nodes[idx].append_work.push(m.clone()),
+                .MsgStorageApply => env.nodes[idx].apply_work.push(m.clone()),
+                _ => fail EnvError { what: "unexpected message type ${m.kind().name()}" },
+            }
+        } else {
+            env.messages.push(m.clone())
+        }
+    }
+    if !async_writes {
+        env.nodes[idx].raw.advance()
+        flush(mut env, idx)
+    }
+}
+
+priv fn process_append(mut env: InteractionEnv, idx: u64, st: Option<pact.pb.HardState>, ents: [pact.pb.Entry], snap: Option<pact.pb.Snapshot>) fails { EnvError } {
+    if st is .Some(hs) {
+        if !pact.is_empty_hard_state(hs) { env.nodes[idx].raw.raft.raft_log.storage.mem.set_hard_state(hs.clone()) }
+    }
+    if snap is .Some(s) {
+        if !s.is_empty() {
+            if ents.len() > 0 { fail EnvError { what: "can't apply snapshot and entries at the same time" } }
+            match (try env.nodes[idx].raw.raft.raft_log.storage.mem.apply_snapshot(s)) {
+                .Ok(_) => return,
+                .Err(e) => fail EnvError { what: e.message() },
+            }
+        }
+    }
+    env.nodes[idx].raw.raft.raft_log.storage.mem.append(ents)
+}
+
+/// Applies entries to the node's "state machine": the concatenation of all
+/// applied payloads, kept as one snapshot per entry.
+priv fn process_apply(mut env: InteractionEnv, idx: u64, ents: [pact.pb.Entry]) fails { EnvError } {
+    for ent in ents {
+        let update: Vec<u8> = []
+        let cs: Option<pact.pb.ConfState> = .None
+        let k = ent.kind()
+        if k is .EntryConfChange || k is .EntryConfChangeV2 {
+            let cc = match (try pact.pb.ConfChangeI.from_entry(ent)) {
+                .Ok(.Some(c)) => c,
+                .Ok(.None) => fail EnvError { what: "not a conf change" },
+                .Err(e) => fail EnvError { what: e.what.clone() },
+            }
+            update = match cc {
+                .V1(c) => c.context().to_vec(),
+                .V2(c) => c.context().to_vec(),
+            }
+            cs = .Some(env.nodes[idx].raw.apply_conf_change(cc))
+            flush(mut env, idx)
+        } else {
+            update = ent.data().to_vec()
+        }
+        let hlen = env.nodes[idx].raw.raft.raft_log.storage.history.len()
+        let last_snap = env.nodes[idx].raw.raft.raft_log.storage.history[hlen - 1].clone()
+        let data: Vec<u8> = last_snap.data().to_vec()
+        data.push_bytes(update.view_of())
+        let conf_state = match cs {
+            .Some(x) => x.clone(),
+            .None => last_snap.conf_state(),
+        }
+        let snap = pact.pb.Snapshot {
+            data: if data.len() > 0 { .Some(move data) } else { .None }
+            metadata: .Some(pact.pb.SnapshotMetadata {
+                conf_state: .Some(move conf_state)
+                index: .Some(ent.index())
+                term: .Some(ent.term())
+            })
+        }
+        env.nodes[idx].raw.raft.raft_log.storage.history.push(move snap)
+    }
+}
+
+priv fn process_append_thread(mut env: InteractionEnv, idx: u64) fails { EnvError } {
+    if env.nodes[idx].append_work.len() == 0 {
+        write(mut env, "no append work to perform")
+        return
+    }
+    let m = match (try env.nodes[idx].append_work.remove(0)) {
+        .Ok(x) => x,
+        .Err(_) => return,
+    }
+    let resps = std.mem.take(mut m.responses)
+    write(mut env, "Processing:\n")
+    write(mut env, pact.describe_message(m) { b => fmt_bytes(b) })
+    write(mut env, "\n")
+    let st = pact.pb.HardState { term: .Some(m.term()), vote: .Some(m.vote()), commit: .Some(m.commit()) }
+    process_append(mut env, idx, .Some(move st), m.entries.view_of(), m.snapshot)?
+    write(mut env, "Responses:\n")
+    for r in resps {
+        write(mut env, pact.describe_message(r) { b => fmt_bytes(b) })
+        write(mut env, "\n")
+    }
+    env.messages.append_move(move resps)
+}
+
+priv fn process_apply_thread(mut env: InteractionEnv, idx: u64) fails { EnvError } {
+    if env.nodes[idx].apply_work.len() == 0 {
+        write(mut env, "no apply work to perform")
+        return
+    }
+    let m = match (try env.nodes[idx].apply_work.remove(0)) {
+        .Ok(x) => x,
+        .Err(_) => return,
+    }
+    let resps = std.mem.take(mut m.responses)
+    write(mut env, "Processing:\n")
+    write(mut env, pact.describe_message(m) { b => fmt_bytes(b) })
+    write(mut env, "\n")
+    process_apply(mut env, idx, m.entries.view_of())?
+    write(mut env, "Responses:\n")
+    for r in resps {
+        write(mut env, pact.describe_message(r) { b => fmt_bytes(b) })
+        write(mut env, "\n")
+    }
+    env.messages.append_move(move resps)
+}
+
+priv fn handle_deliver_msgs(mut env: InteractionEnv, d: pact.datadriven.TestData) fails { EnvError } {
+    let typ: Option<pact.pb.MessageType> = .None
+    let rs: Vec<Recipient> = []
+    for arg in d.cmd_args {
+        if arg.vals.len() == 0 { rs.push(Recipient { id: parse_u64(arg.key)? }) }
+        for v in arg.vals {
+            if arg.key == "drop" {
+                let id = parse_u64(v)?
+                for r in rs {
+                    if r.id == id { fail EnvError { what: "can't both deliver and drop msgs to $id" } }
+                }
+                rs.push(Recipient { id, drop: true })
+            } else if arg.key == "type" {
+                let found: Option<pact.pb.MessageType> = .None
+                let n: i32 = 0
+                while n < pact.pb.MESSAGE_TYPE_COUNT.to_i32() {
+                    let t = pact.pb.MessageType.from_i32(n)
+                    if t.name() == v { found = .Some(t) }
+                    n += 1
+                }
+                if found is .None { fail EnvError { what: "unknown message type $v" } }
+                typ = found
+            }
+        }
+    }
+    if deliver_msgs(mut env, typ, rs.view_of()) == 0 { write(mut env, "no messages\n") }
+}
+
+/// Delivers, or drops, the in-flight messages addressed to each recipient,
+/// optionally only those of one type. Returns how many there were.
+priv fn deliver_msgs(mut env: InteractionEnv, typ: Option<pact.pb.MessageType>, rs: [Recipient]) -> u64 {
+    let n: u64 = 0
+    for r in rs {
+        let msgs = split_msgs(mut env, r.id, typ, r.drop)
+        n += msgs.len()
+        for msg in move msgs {
+            if r.drop { write(mut env, "dropped: ") }
+            write(mut env, pact.describe_message(msg) { b => fmt_bytes(b) })
+            write(mut env, "\n")
+            if r.drop { continue }
+            let to = msg.to()
+            if to == 0 || to > env.nodes.len() {
+                write(mut env, "node $to does not exist\n")
+                continue
+            }
+            let res = try env.nodes[to - 1].raw.step(move msg)
+            flush(mut env, to - 1)
+            if res is .Err(e) {
+                write(mut env, e.message())
+                write(mut env, "\n")
+            }
+        }
+    }
+    n
+}
+
+priv fn is_local_msg(msg: pact.pb.Message) -> bool {
+    msg.from() == msg.to() || pact.is_local_msg_target(msg.from()) || pact.is_local_msg_target(msg.to())
+}
+
+priv fn matches(msg: pact.pb.Message, to: u64, typ: Option<pact.pb.MessageType>, drop: bool) -> bool {
+    if msg.to() != to { return false }
+    if drop && is_local_msg(msg) { return false }
+    match typ {
+        .Some(t) => msg.kind() == t,
+        .None => true,
+    }
+}
+
+/// Removes and returns the in-flight messages for `to`. When dropping,
+/// local messages are left alone: only the network loses messages.
+priv fn split_msgs(mut env: InteractionEnv, to: u64, typ: Option<pact.pb.MessageType>, drop: bool) -> Vec<pact.pb.Message> {
+    let to_msgs: Vec<pact.pb.Message> = []
+    let rmdr: Vec<pact.pb.Message> = []
+    for msg in move std.mem.take(mut env.messages) {
+        if matches(msg, to, typ, drop) { to_msgs.push(move msg) } else { rmdr.push(move msg) }
+    }
+    env.messages = move rmdr
+    to_msgs
+}
+
+priv fn has_msgs_for(env: InteractionEnv, to: u64) -> bool {
+    for msg in env.messages {
+        if matches(msg, to, .None, false) { return true }
+    }
+    false
+}
+
+priv fn handle_stabilize(mut env: InteractionEnv, d: pact.datadriven.TestData) fails { EnvError } {
+    let idxs = node_idxs(env, d)?
+    let old = env.level
+    for arg in d.cmd_args {
+        for v in arg.vals {
+            if arg.key == "log-level" { log_level(mut env, v)? }
+        }
+    }
+    let r = try stabilize(mut env, idxs.view_of())
+    set_level(mut env, old)
+    r?
+}
+
+/// Runs the given nodes (all of them when none are given) until nothing is
+/// left to do: handle Ready, deliver messages, run the storage threads.
+priv fn stabilize(mut env: InteractionEnv, idxs: [u64]) fails { EnvError } {
+    let nodes: Vec<u64> = []
+    if idxs.len() != 0 {
+        for i in idxs { nodes.push(i) }
+    } else {
+        let i: u64 = 0
+        while i < env.nodes.len() {
+            nodes.push(i)
+            i += 1
+        }
+    }
+    loop {
+        let done = true
+        for idx in nodes {
+            if env.nodes[idx].raw.has_ready() {
+                write(mut env, "> ${idx + 1} handling Ready\n")
+                let saved = begin_indent(mut env)
+                let r = try process_ready(mut env, idx)
+                end_indent(mut env, move saved)
+                r?
+                done = false
+            }
+        }
+        for idx in nodes {
+            let id = idx + 1
+            if has_msgs_for(env, id) {
+                write(mut env, "> $id receiving messages\n")
+                let saved = begin_indent(mut env)
+                let _ = deliver_msgs(mut env, .None, [Recipient { id }])
+                end_indent(mut env, move saved)
+                done = false
+            }
+        }
+        for idx in nodes {
+            if env.nodes[idx].append_work.len() > 0 {
+                write(mut env, "> ${idx + 1} processing append thread\n")
+                while env.nodes[idx].append_work.len() > 0 {
+                    let saved = begin_indent(mut env)
+                    let r = try process_append_thread(mut env, idx)
+                    end_indent(mut env, move saved)
+                    r?
+                }
+                done = false
+            }
+        }
+        for idx in nodes {
+            if env.nodes[idx].apply_work.len() > 0 {
+                write(mut env, "> ${idx + 1} processing apply thread\n")
+                while env.nodes[idx].apply_work.len() > 0 {
+                    let saved = begin_indent(mut env)
+                    let r = try process_apply_thread(mut env, idx)
+                    end_indent(mut env, move saved)
+                    let _ = r
+                }
+                done = false
+            }
+        }
+        if done { return }
+    }
+}
