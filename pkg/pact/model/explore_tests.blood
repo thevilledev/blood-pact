@@ -1,0 +1,70 @@
+namespace pact.model
+
+// The model as `verify` sees it, and the exploration tests: every reachable
+// state within the bounds satisfies the four safety invariants.
+
+impl verify.Model<State, Action> for Config {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(init()) }
+    fn actions(m: Self, s: State, mut out: Vec<Action>) { actions(m, s, mut out) }
+    fn step(m: Self, s: State, a: Action) -> Option<State> { step(m, s, a) }
+    fn check(_m: Self, s: State, mut out: Vec<verify.FailureId>) {
+        let b: u8 = broken(s)
+        if b == 0 { return }
+        let bit: u8 = 1
+        while bit <= BROKEN_OUTSIDE_MODEL {
+            if (b & bit) != 0 { out.push(verify.FailureId.invariant("raft", verify.FailureKind.Custom(broken_name(bit)))) }
+            bit = bit * 2
+        }
+    }
+}
+
+/// Kind-only names: they become the operation of a failure id, so a payload
+/// here would make every message its own failure.
+impl verify.Named<Action> for Config {
+    fn action_name(_m: Self, a: Action) -> str {
+        match a {
+            Action.Timeout(_) => "timeout",
+            Action.Deliver(_) => "deliver",
+            Action.Propose { .. } => "propose",
+            Action.Drop(_) => "drop",
+            Action.Duplicate(_) => "duplicate",
+        }
+    }
+}
+
+/// What an exhaustive exploration found.
+pub struct Explored {
+    pub proved: bool
+    pub states: u64
+    pub edges: u64
+    pub depth: u64
+    pub ms: u64
+    pub text: str
+}
+
+/// Explores `c` exhaustively and reports the verdict in one line.
+priv fn explore_stats(label: str, c: Config) -> Explored {
+    let t0: u64 = std.perf.now_ns()
+    let found = verify.spec<Config, State, Action>(c).try_explore(.{ name: "raft" })
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            Explored { proved: true, states, edges, depth: depth.to_u64(), ms, text: "explore ${label}: proved states=${states} edges=${edges} depth=${depth} ms=${ms}" }
+        },
+        verify.Proof.Violated { id, witness, .. } => {
+            let trace: str = ""
+            if witness is verify.Witness.Trace { steps, .. } { trace = describe_trace(steps) }
+            Explored { proved: false, states: 0, edges: 0, depth: 0, ms, text: "explore ${label}: VIOLATED ${id.text()} ms=${ms}\n${trace}" }
+        },
+        verify.Proof.Bounded { .. } => Explored { proved: false, states: 0, edges: 0, depth: 0, ms, text: "explore ${label}: bounded, not a proof" },
+        verify.Proof.Unknown { detail, .. } => Explored { proved: false, states: 0, edges: 0, depth: 0, ms, text: "explore ${label}: unknown: ${detail}" },
+        _ => Explored { proved: false, states: 0, edges: 0, depth: 0, ms, text: "explore ${label}: unexpected verdict" },
+    }
+}
+
+test "explore: one timeout, no proposals" {
+    let r = explore_stats("1 timeout", Config { max_term: 1, max_log: 1, max_timeouts: 1 })
+    let _ = dbg(r.text.clone())
+    assert r.proved
+    assert r.states > 10
+}

@@ -1,0 +1,98 @@
+/// Text for traces and for states, so that a counterexample or a
+/// disagreement between the model and the core can be read.
+namespace pact.model
+
+priv fn role_name(r: u8) -> str {
+    if r == LEADER { return "leader" }
+    if r == CANDIDATE { return "candidate" }
+    "follower"
+}
+
+/// A packed log as `[term:value ...]`, with `-` for the empty entry.
+pub fn describe_log(l: u32) -> str {
+    let out: str = "["
+    let n: u8 = log_len(l)
+    let k: u8 = 1
+    while k <= n {
+        let e: u32 = log_at(l, k)
+        if k > 1 { out.push(" ") }
+        out.push("${entry_term(e)}:")
+        if entry_val(e) == 0 { out.push("-") } else { out.push("${entry_val(e)}") }
+        k += 1
+    }
+    out.push("]")
+    out
+}
+
+/// One message, in the spirit of etcd's `DescribeMessage`.
+pub fn describe_msg(w: u64) -> str {
+    let m: Msg = unpack(w)
+    let head: str = "${m.from}->${m.to}"
+    if m.kind == VOTE { return "${head} MsgVote term=${m.term} last=${m.index}/${m.log_term}" }
+    if m.kind == VOTE_RESP {
+        if m.reject { return "${head} MsgVoteResp term=${m.term} rejected" }
+        return "${head} MsgVoteResp term=${m.term}"
+    }
+    if m.kind == APP {
+        return "${head} MsgApp term=${m.term} prev=${m.index}/${m.log_term} commit=${m.commit} entries=${describe_log(m.entries)}"
+    }
+    if m.reject { return "${head} MsgAppResp term=${m.term} rejected index=${m.index} hint=${m.hint}/${m.log_term}" }
+    "${head} MsgAppResp term=${m.term} index=${m.index}"
+}
+
+pub fn describe_action(a: Action) -> str {
+    match a {
+        Action.Timeout(id) => "timeout ${id}",
+        Action.Deliver(w) => "deliver ${describe_msg(w)}",
+        Action.Propose { n, v } => "propose ${v} at ${n}",
+        Action.Drop(w) => "drop ${describe_msg(w)}",
+        Action.Duplicate(w) => "duplicate ${describe_msg(w)}",
+    }
+}
+
+/// One action per line.
+pub fn describe_trace(steps: Vec<Action>) -> str {
+    let out: str = ""
+    let k: u64 = 1
+    for a in steps {
+        out.push("  ${k}. ${describe_action(a)}\n")
+        k += 1
+    }
+    out
+}
+
+/// The whole state, one node per line, then the messages in flight and the
+/// history.
+pub fn describe_state(s: State) -> str {
+    let out: str = ""
+    for i in 0..NODES {
+        out.push("  node ${i + 1}: ${role_name(s.role[i])} term=${s.term[i]} vote=${s.vote[i]} lead=${s.lead[i]} commit=${s.commit[i]} log=${describe_log(s.log[i])}")
+        if s.role[i] == CANDIDATE {
+            out.push(" votes=")
+            for p in 0..NODES {
+                let v: u8 = (s.votes[i] >> (p.to_u8() * 2)) & 3
+                if v == 1 { out.push("+${p + 1}") }
+                if v == 2 { out.push("-${p + 1}") }
+            }
+        }
+        if s.role[i] == LEADER {
+            for p in 0..NODES {
+                if p != i {
+                    let pr: Prog = unpack_prog(s.prog[i * 3 + p])
+                    let st: str = if pr.replicate { "replicate" } else { "probe" }
+                    out.push(" ${p + 1}:{${st} match=${pr.matched} next=${pr.next} sent_commit=${pr.sent_commit}")
+                    if pr.paused { out.push(" paused") }
+                    out.push("}")
+                }
+            }
+        }
+        out.push("\n")
+    }
+    for k in 0..BAG_CAP {
+        if s.bag[k] == 0 { break }
+        out.push("  in flight: ${describe_msg(s.bag[k])}\n")
+    }
+    out.push("  budgets used: timeouts=${s.timeouts} values=${s.proposed} drops=${s.drops} dups=${s.dups}\n")
+    out.push("  history: chosen=${describe_log(s.chosen)} chosen_term=${s.chosen_term} leaders=${s.leaders} fault=${s.fault}\n")
+    out
+}
