@@ -215,7 +215,10 @@ pub fn Raft.new<S: Storage>(config: Config, move storage: S) -> Raft<S> fails { 
         disable_proposal_forwarding: c.disable_proposal_forwarding
         disable_conf_change_validation: c.disable_conf_change_validation
         step_down_on_removal: c.step_down_on_removal
-        rng: c.seed ^ c.id.wrapping_mul(0x9E3779B97F4A7C15)
+        // The id is hashed in, not just added: the generator's state advances
+        // by a fixed step, so states that differ by a few steps would give
+        // two nodes the same timeouts, one a few draws behind the other.
+        rng: mix64(c.seed ^ c.id.wrapping_mul(0x9E3779B97F4A7C15))
     }
 
     let last_id = r.raft_log.last_entry_id()
@@ -1409,11 +1412,16 @@ pub fn Raft.past_election_timeout<S: Storage>(r: Raft<S>) -> bool {
 priv fn Raft.reset_randomized_election_timeout<S: Storage>(mut r: Raft<S>) {
     // SplitMix64.
     r.rng = r.rng.wrapping_add(0x9E3779B97F4A7C15)
-    let z = r.rng
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
-    z = z ^ (z >> 31)
+    let z = mix64(r.rng)
     r.randomized_election_timeout = r.election_timeout + z % r.election_timeout
+}
+
+/// SplitMix64's output function: a bijection that spreads every input bit
+/// over the whole word.
+priv fn mix64(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
 }
 
 priv fn Raft.send_timeout_now<S: Storage>(mut r: Raft<S>, to: u64) {
