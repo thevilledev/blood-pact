@@ -26,3 +26,12 @@ test "enum numbers round-trip and unknown values survive" {
     assert ConfChangeType.from_i32(3).name() == "ConfChangeAddLearnerNode"
     assert ConfChangeTransition.from_i32(1).name() == "ConfChangeTransitionJointImplicit"
 }
+
+test "conf state text format matches Go's %v" {
+    // Expected strings are from etcd v3.7.0's log output, recorded by the Go
+    // oracle (interop/go/oracle).
+    assert (ConfState { voters: [2, 3], learners: [1], auto_leave: .Some(false) }).text() == "voters:2 voters:3 learners:1 auto_leave:false"
+    assert (ConfState { voters: [2, 3], voters_outgoing: [1, 3], auto_leave: .Some(false) }).text() == "voters:2 voters:3 voters_outgoing:1 voters_outgoing:3 auto_leave:false"
+    assert (ConfState { voters: [1], learners_next: [4], auto_leave: .Some(true) }).text() == "voters:1 learners_next:4 auto_leave:true"
+    assert (ConfState {}).text() == ""
+}

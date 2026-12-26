@@ -1282,7 +1282,7 @@ pub fn Raft.restore<S: Storage>(mut r: Raft<S>, s: pb.Snapshot) -> bool {
     // the two sets above, so this is not strictly necessary.
     for id in cs.voters_outgoing { if id == r.id { found = true } }
     if !found {
-        r.logger.warning("${hex(r.id)} attempted to restore snapshot but it is not in the ConfState ${describe_conf_state(cs)}; should never happen")
+        r.logger.warning("${hex(r.id)} attempted to restore snapshot but it is not in the ConfState ${cs.text()}; should never happen")
         return false
     }
 
