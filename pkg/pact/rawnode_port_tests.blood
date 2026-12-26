@@ -1,0 +1,811 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 rawnode_test.go, one test per Go `Test*`
+// function, in the order of the Go file.
+//
+// Not ported: `BenchmarkStatus` and `BenchmarkRawNode`, and `rawNodeAdapter`,
+// which only makes the Go compiler check that `RawNode` covers the `Node`
+// interface. No Go test here expects a panic or reads the storage's call
+// counters, so no row or assertion is left out.
+//
+// How the Blood form differs from Go throughout:
+//   - The storage is moved into the node, so where Go keeps `s` and calls
+//     `s.Append(rd.Entries)`, the test reaches it at
+//     `rn.raft.raft_log.storage`.
+//   - `advance()` takes no `Ready`.
+//   - Go's nil pointer or nil slice is `.None`; `new(x)` and `.Enum()` are
+//     `.Some(x)`.
+//   - Where Go compares protobuf structs with `require.Equal` or
+//     `proto.Equal`, the derived `==` is used: it compares every field,
+//     presence included.
+
+/// Go's `newTestConfig(id, election, heartbeat, storage)` (raft_test.go).
+/// The storage is passed to `RawNode.new` instead.
+priv fn rn_test_config(id: u64, election: u64, heartbeat: u64) -> Config {
+    Config { id, election_tick: election, heartbeat_tick: heartbeat, max_size_per_msg: NO_LIMIT, max_inflight_msgs: 256 }
+}
+
+/// Go's `newTestMemoryStorage(withPeers(peers...))` (raft_test.go): an empty
+/// store whose snapshot names `peers` as the voters.
+priv fn rn_storage_with_peers(peers: [u64]) -> MemoryStorage {
+    let ms = MemoryStorage.new()
+    let meta = ms.snapshot.metadata.clone() ?? pb.SnapshotMetadata {}
+    let cs = meta.conf_state.clone() ?? pb.ConfState {}
+    cs.voters = peers.to_vec()
+    meta.conf_state = .Some(move cs)
+    ms.snapshot.metadata = .Some(move meta)
+    ms
+}
+
+/// Go's `rd.SoftState.Lead`, which panics when the Ready has no SoftState.
+priv fn rn_ready_lead(rd: Ready) -> u64 {
+    assert rd.soft_state.is_some()
+    if rd.soft_state is .Some(ss) { ss.lead } else { NONE }
+}
+
+/// Go's `requireEqualReady` (raft_test.go) and `assert.Equal(want, rd)` on a
+/// whole `Ready`: the name of the first field that differs, or "" when the
+/// two are equal.
+priv fn rn_ready_diff(want: Ready, got: Ready) -> str {
+    if got.entries != want.entries { return "Entries" }
+    if got.committed_entries != want.committed_entries { return "CommittedEntries" }
+    if got.messages != want.messages { return "Messages" }
+    if got.soft_state != want.soft_state { return "SoftState" }
+    if got.hard_state != want.hard_state { return "HardState" }
+    if got.read_states != want.read_states { return "ReadStates" }
+    if got.snapshot != want.snapshot { return "Snapshot" }
+    if got.must_sync != want.must_sync { return "MustSync" }
+    ""
+}
+
+/// Go's `m[id]` on a progress map: a copy of the entry, or `.None`.
+priv fn rn_progress_of(m: tracker.IdMap<tracker.Progress>, id: u64) -> Option<tracker.Progress> {
+    if m.position(id) is .Some(i) { return .Some(m.vals[i].clone()) }
+    .None
+}
+
+// TestRawNodeStep ensures that RawNode.Step ignore local message.
+test "TestRawNodeStep" {
+    // Go ranges over `pb.MessageType_name`: every message type.
+    for i in 0..pb.MESSAGE_TYPE_COUNT {
+        let s = MemoryStorage.new()
+        s.set_hard_state(pb.HardState { term: .Some(1), commit: .Some(1) })
+        s.append([pb.Entry { term: .Some(1), index: .Some(1) }])
+        let applied = try s.apply_snapshot(pb.Snapshot {
+            metadata: .Some(pb.SnapshotMetadata {
+                conf_state: .Some(pb.ConfState { voters: [1] })
+                index: .Some(1)
+                term: .Some(1)
+            })
+        })
+        assert applied.is_ok()
+        // Append an empty entry to make sure the non-local messages (like
+        // vote requests) are ignored and don't trigger assertions.
+        let rn = RawNode.new(rn_test_config(1, 10, 1), move s)?
+        let msgt = pb.MessageType.from_i32(i.to_i32())
+        let err = try rn.step(pb.Message { kind: .Some(msgt) })
+        // LocalMsg should be ignored.
+        if is_local_msg(msgt) { assert err is .Err(.StepLocalMsg) }
+    }
+}
+
+// TestNodeStepUnblock from node_test.go has no equivalent in rawNode because there is
+// no goroutine in RawNode.
+
+priv struct RnProposeAndConfChangeCase {
+    cc: pb.ConfChangeI
+    exp: pb.ConfState
+    exp2: Option<pb.ConfState> = .None
+}
+
+priv fn rn_single(kind: pb.ConfChangeType, node_id: u64) -> pb.ConfChangeSingle {
+    pb.ConfChangeSingle { kind: .Some(kind), node_id: .Some(node_id) }
+}
+
+// TestRawNodeProposeAndConfChange tests the configuration change mechanism. Each
+// test case sends a configuration change which is either simple or joint, verifies
+// that it applies and that the resulting ConfState matches expectations, and for
+// joint configurations makes sure that they are exited successfully.
+test "TestRawNodeProposeAndConfChange" {
+    let test_cases: Vec<RnProposeAndConfChangeCase> = [
+        // V1 config change.
+        RnProposeAndConfChangeCase {
+            cc: .V1(pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(2) })
+            exp: pb.ConfState { voters: [1, 2] }
+        },
+        // Proposing the same as a V2 change works just the same, without entering
+        // a joint config.
+        RnProposeAndConfChangeCase {
+            cc: .V2(pb.ConfChangeV2 { changes: [rn_single(.ConfChangeAddNode, 2)] })
+            exp: pb.ConfState { voters: [1, 2] }
+        },
+        // Ditto if we add it as a learner instead.
+        RnProposeAndConfChangeCase {
+            cc: .V2(pb.ConfChangeV2 { changes: [rn_single(.ConfChangeAddLearnerNode, 2)] })
+            exp: pb.ConfState { voters: [1], learners: [2] }
+        },
+        // We can ask explicitly for joint consensus if we want it.
+        RnProposeAndConfChangeCase {
+            cc: .V2(pb.ConfChangeV2 {
+                changes: [rn_single(.ConfChangeAddLearnerNode, 2)]
+                transition: .Some(.ConfChangeTransitionJointExplicit)
+            })
+            exp: pb.ConfState { voters: [1], voters_outgoing: [1], learners: [2] }
+            exp2: .Some(pb.ConfState { voters: [1], learners: [2] })
+        },
+        // Ditto, but with implicit transition (the harness checks this).
+        RnProposeAndConfChangeCase {
+            cc: .V2(pb.ConfChangeV2 {
+                changes: [rn_single(.ConfChangeAddLearnerNode, 2)]
+                transition: .Some(.ConfChangeTransitionJointImplicit)
+            })
+            exp: pb.ConfState { voters: [1], voters_outgoing: [1], learners: [2], auto_leave: .Some(true) }
+            exp2: .Some(pb.ConfState { voters: [1], learners: [2] })
+        },
+        // Add a new node and demote n1. This exercises the interesting case in
+        // which we really need joint config changes and also need LearnersNext.
+        RnProposeAndConfChangeCase {
+            cc: .V2(pb.ConfChangeV2 {
+                changes: [
+                    rn_single(.ConfChangeAddNode, 2),
+                    rn_single(.ConfChangeAddLearnerNode, 1),
+                    rn_single(.ConfChangeAddLearnerNode, 3),
+                ]
+            })
+            exp: pb.ConfState { voters: [2], voters_outgoing: [1], learners: [3], learners_next: [1], auto_leave: .Some(true) }
+            exp2: .Some(pb.ConfState { voters: [2], learners: [1, 3] })
+        },
+        // Ditto explicit.
+        RnProposeAndConfChangeCase {
+            cc: .V2(pb.ConfChangeV2 {
+                changes: [
+                    rn_single(.ConfChangeAddNode, 2),
+                    rn_single(.ConfChangeAddLearnerNode, 1),
+                    rn_single(.ConfChangeAddLearnerNode, 3),
+                ]
+                transition: .Some(.ConfChangeTransitionJointExplicit)
+            })
+            exp: pb.ConfState { voters: [2], voters_outgoing: [1], learners: [3], learners_next: [1] }
+            exp2: .Some(pb.ConfState { voters: [2], learners: [1, 3] })
+        },
+        // Ditto implicit.
+        RnProposeAndConfChangeCase {
+            cc: .V2(pb.ConfChangeV2 {
+                changes: [
+                    rn_single(.ConfChangeAddNode, 2),
+                    rn_single(.ConfChangeAddLearnerNode, 1),
+                    rn_single(.ConfChangeAddLearnerNode, 3),
+                ]
+                transition: .Some(.ConfChangeTransitionJointImplicit)
+            })
+            exp: pb.ConfState { voters: [2], voters_outgoing: [1], learners: [3], learners_next: [1], auto_leave: .Some(true) }
+            exp2: .Some(pb.ConfState { voters: [2], learners: [1, 3] })
+        },
+    ]
+
+    for tc in test_cases {
+        // Go's `pb.EnsureConfState(tc.exp)` and `pb.EnsureConfState(tc.exp2)`.
+        let exp = pb.ensure_conf_state(tc.exp.clone())
+        let exp2: Option<pb.ConfState> = .None
+        if tc.exp2 is .Some(e2) { exp2 = .Some(pb.ensure_conf_state(e2.clone())) }
+        let is_v1 = tc.cc is .V1(_)
+
+        let rn = RawNode.new(rn_test_config(1, 10, 1), rn_storage_with_peers([1]))?
+
+        let _ = try rn.campaign()
+        let proposed = false
+        let ccdata: Vec<u8> = []
+        // Propose the ConfChange, wait until it applies, save the resulting
+        // ConfState.
+        let cs: Option<pb.ConfState> = .None
+        while cs is .None {
+            let rd = rn.ready()
+            rn.raft.raft_log.storage.append(rd.entries)
+            for ent in rd.committed_entries {
+                // `from_entry` decodes a `ConfChange` from an EntryConfChange
+                // and a `ConfChangeV2` from an EntryConfChangeV2, and answers
+                // `.None` for any other entry, as the Go branches do.
+                let cc = pb.ConfChangeI.from_entry(ent)?
+                if cc is .Some(c) { cs = .Some(rn.apply_conf_change(c)) }
+            }
+            rn.advance()
+            // Once we are the leader, propose a command and a ConfChange.
+            if !proposed && rn_ready_lead(rd) == rn.raft.id {
+                assert (try rn.propose(.Some(std.bytes.of_str("somedata")))).is_ok()
+                match tc.cc {
+                    .V1(ccv1) => {
+                        ccdata = ccv1.encode()
+                        let _ = try rn.propose_conf_change(.V1(ccv1.clone()))
+                    },
+                    .V2(_) => {
+                        let ccv2 = tc.cc.as_v2()
+                        ccdata = ccv2.encode()
+                        let _ = try rn.propose_conf_change(.V2(move ccv2))
+                    },
+                }
+                proposed = true
+            }
+        }
+
+        // Check that the last index is exactly the conf change we put in,
+        // down to the bits. Note that this comes from the Storage, which
+        // will not reflect any unstable entries that we'll only be presented
+        // with in the next Ready.
+        let last_index = rn.raft.raft_log.storage.last_index()
+
+        let got = try rn.raft.raft_log.storage.entries(last_index - 1, last_index + 1, NO_LIMIT)
+        assert got.is_ok()
+        let entries: Vec<pb.Entry> = got.ok() ?? []
+        assert entries.len() == 2
+        assert entries[0].data().to_vec() == std.bytes.of_str("somedata")
+
+        let typ: pb.EntryType = if is_v1 { .EntryConfChange } else { .EntryConfChangeV2 }
+        assert entries[1].kind() == typ
+        assert entries[1].data().to_vec() == ccdata
+
+        assert cs == .Some(exp.clone())
+
+        let maybe_plus_one: u64 = 0
+        let (auto_leave, ok) = tc.cc.as_v2().enter_joint()
+        if ok && auto_leave {
+            // If this is an auto-leaving joint conf change, it will have
+            // appended the entry that auto-leaves, so add one to the last
+            // index that forms the basis of our expectations on
+            // pendingConfIndex. (Recall that lastIndex was taken from stable
+            // storage, but this auto-leaving entry isn't on stable storage
+            // yet).
+            maybe_plus_one = 1
+        }
+        assert rn.raft.pending_conf_index == last_index + maybe_plus_one
+
+        // Move the RawNode along. If the ConfChange was simple, nothing else
+        // should happen. Otherwise, we're in a joint state, which is either
+        // left automatically or not. If not, we add the proposal that leaves
+        // it manually.
+        let rd = rn.ready()
+        let context: Option<Vec<u8>> = .None
+        if !exp.auto_leave() {
+            assert rd.entries.len() == 0
+            rn.advance()
+            // Go returns from the subtest here.
+            if exp2 is .None { continue }
+            context = .Some(std.bytes.of_str("manual"))
+            // leaving joint state manually
+            assert (try rn.propose_conf_change(.V2(pb.ConfChangeV2 { context: context.clone() }))).is_ok()
+            rd = rn.ready()
+        }
+
+        // Check that the right ConfChange comes out.
+        assert rd.entries.len() == 1
+        assert rd.entries[0].kind() == pb.EntryType.EntryConfChangeV2
+        let decoded = pb.ConfChangeI.from_entry(rd.entries[0])?
+        let .Some(.V2(cc)) = decoded else {
+            assert false
+            continue
+        }
+        assert cc == pb.ConfChangeV2 { context: context.clone() }
+
+        // Lie and pretend the ConfChange applied. It won't do so because now
+        // we require the joint quorum and we're only running one node.
+        let cs2 = rn.apply_conf_change(.V2(move cc))
+        assert exp2 == .Some(cs2)
+
+        rn.advance()
+    }
+}
+
+// TestRawNodeJointAutoLeave tests the configuration change auto leave even leader
+// lost leadership.
+test "TestRawNodeJointAutoLeave" {
+    let test_cc = pb.ConfChangeV2 {
+        changes: [rn_single(.ConfChangeAddLearnerNode, 2)]
+        transition: .Some(.ConfChangeTransitionJointImplicit)
+    }
+    let exp_cs = pb.ConfState { voters: [1], voters_outgoing: [1], learners: [2], auto_leave: .Some(true) }
+    let exp2_cs = pb.ConfState { voters: [1], learners: [2], auto_leave: .Some(false) }
+
+    let rn = RawNode.new(rn_test_config(1, 10, 1), rn_storage_with_peers([1]))?
+
+    let _ = try rn.campaign()
+    let proposed = false
+    let ccdata: Vec<u8> = []
+    // Propose the ConfChange, wait until it applies, save the resulting
+    // ConfState.
+    let cs: Option<pb.ConfState> = .None
+    while cs is .None {
+        let rd = rn.ready()
+        rn.raft.raft_log.storage.append(rd.entries)
+        for ent in rd.committed_entries {
+            let cc: Option<pb.ConfChangeI> = .None
+            if ent.kind() == pb.EntryType.EntryConfChangeV2 { cc = pb.ConfChangeI.from_entry(ent)? }
+            if cc is .Some(c) {
+                // Force it step down.
+                let _ = try rn.step(pb.Message { kind: .Some(.MsgHeartbeatResp), from: .Some(1), term: .Some(rn.raft.term + 1) })
+                cs = .Some(rn.apply_conf_change(c))
+            }
+        }
+        rn.advance()
+        // Once we are the leader, propose a command and a ConfChange.
+        if !proposed && rn_ready_lead(rd) == rn.raft.id {
+            assert (try rn.propose(.Some(std.bytes.of_str("somedata")))).is_ok()
+            ccdata = test_cc.encode()
+            let _ = try rn.propose_conf_change(.V2(test_cc.clone()))
+            proposed = true
+        }
+    }
+
+    // Check that the last index is exactly the conf change we put in,
+    // down to the bits. Note that this comes from the Storage, which
+    // will not reflect any unstable entries that we'll only be presented
+    // with in the next Ready.
+    let last_index = rn.raft.raft_log.storage.last_index()
+
+    let got = try rn.raft.raft_log.storage.entries(last_index - 1, last_index + 1, NO_LIMIT)
+    assert got.is_ok()
+    let entries: Vec<pb.Entry> = got.ok() ?? []
+    assert entries.len() == 2
+    assert entries[0].data().to_vec() == std.bytes.of_str("somedata")
+    assert entries[1].kind() == pb.EntryType.EntryConfChangeV2
+    assert entries[1].data().to_vec() == ccdata
+
+    assert cs == .Some(exp_cs.clone())
+
+    assert rn.raft.pending_conf_index == 0
+
+    // Move the RawNode along. It should not leave joint because it's follower.
+    let rd = rn.ready_without_accept()
+    // Check that the right ConfChange comes out.
+    assert rd.entries.len() == 0
+
+    // Make it leader again. It should leave joint automatically after moving apply index.
+    // (Go also logs `DescribeReady(rd, nil)` after each Ready below.)
+    let _ = try rn.campaign()
+    rd = rn.ready()
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+    rd = rn.ready()
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+    rd = rn.ready()
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+    rd = rn.ready()
+    rn.raft.raft_log.storage.append(rd.entries)
+    // Check that the right ConfChange comes out.
+    assert rd.entries.len() == 1
+    assert rd.entries[0].kind() == pb.EntryType.EntryConfChangeV2
+    let decoded = pb.ConfChangeI.from_entry(rd.entries[0])?
+    let .Some(.V2(cc)) = decoded else {
+        assert false
+        return
+    }
+    assert cc == pb.ConfChangeV2 {}
+    // Lie and pretend the ConfChange applied. It won't do so because now
+    // we require the joint quorum and we're only running one node.
+    let cs2 = rn.apply_conf_change(.V2(move cc))
+    assert cs2 == exp2_cs
+}
+
+/// Go's `proposeConfChangeAndApply` closure in
+/// TestRawNodeProposeAddDuplicateNode.
+priv fn rn_propose_conf_change_and_apply(mut rn: RawNode<MemoryStorage>, cc: pb.ConfChange) {
+    let _ = try rn.propose_conf_change(.V1(cc.clone()))
+    let rd = rn.ready()
+    rn.raft.raft_log.storage.append(rd.entries)
+    for entry in rd.committed_entries {
+        if entry.kind() == pb.EntryType.EntryConfChange {
+            let decoded = try pb.ConfChangeI.from_entry(entry)
+            if decoded is .Ok(.Some(c)) { let _ = rn.apply_conf_change(c) }
+        }
+    }
+    rn.advance()
+}
+
+// TestRawNodeProposeAddDuplicateNode ensures that two proposes to add the same node should
+// not affect the later propose to add new node.
+test "TestRawNodeProposeAddDuplicateNode" {
+    let rn = RawNode.new(rn_test_config(1, 10, 1), rn_storage_with_peers([1]))?
+
+    let rd = rn.ready()
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+
+    let _ = try rn.campaign()
+    loop {
+        rd = rn.ready()
+        rn.raft.raft_log.storage.append(rd.entries)
+        if rn_ready_lead(rd) == rn.raft.id {
+            rn.advance()
+            break
+        }
+        rn.advance()
+    }
+
+    let cc1 = pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(1) }
+    let ccdata1 = cc1.encode()
+    rn_propose_conf_change_and_apply(mut rn, cc1)
+
+    // try to add the same node again
+    rn_propose_conf_change_and_apply(mut rn, cc1)
+
+    // the new node join should be ok
+    let cc2 = pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(2) }
+    let ccdata2 = cc2.encode()
+    rn_propose_conf_change_and_apply(mut rn, cc2)
+
+    let last_index = rn.raft.raft_log.storage.last_index()
+
+    // the last three entries should be: ConfChange cc1, cc1, cc2
+    let got = try rn.raft.raft_log.storage.entries(last_index - 2, last_index + 1, NO_LIMIT)
+    assert got.is_ok()
+    let entries: Vec<pb.Entry> = got.ok() ?? []
+    assert entries.len() == 3
+    assert entries[0].data().to_vec() == ccdata1
+    assert entries[2].data().to_vec() == ccdata2
+}
+
+// TestRawNodeReadIndex ensures that Rawnode.ReadIndex sends the MsgReadIndex message
+// to the underlying raft. It also ensures that ReadState can be read out.
+test "TestRawNodeReadIndex" {
+    let wrs: Vec<ReadState> = [ReadState { index: 1, request_ctx: std.bytes.of_str("somedata") }]
+
+    let rn = RawNode.new(rn_test_config(1, 10, 1), rn_storage_with_peers([1]))?
+
+    rn.raft.read_states = wrs.clone()
+    // ensure the ReadStates can be read out
+    assert rn.has_ready()
+    let rd = rn.ready()
+    assert rd.read_states == wrs
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+    // ensure raft.readStates is reset after advance
+    assert rn.raft.read_states.len() == 0
+
+    let wrequest_ctx = std.bytes.of_str("somedata2")
+    let _ = try rn.campaign()
+    loop {
+        rd = rn.ready()
+        rn.raft.raft_log.storage.append(rd.entries)
+
+        if rn_ready_lead(rd) == rn.raft.id {
+            rn.advance()
+
+            // Once we are the leader, issue a ReadIndex request
+            rn.read_index(.Some(wrequest_ctx.clone()))
+            break
+        }
+        rn.advance()
+    }
+    // ensure that MsgReadIndex message is sent to the underlying raft
+    //
+    // Go swaps `raft.step` for a function that records the message. The
+    // port's step is not a replaceable field, so the test checks what the
+    // real step does with a MsgReadIndex carrying this context instead: the
+    // leader of a single-voter group answers it at once with a ReadState at
+    // its commit index.
+    assert rn.raft.read_states.len() == 1
+    assert rn.raft.read_states[0].request_ctx == wrequest_ctx
+    assert rn.raft.read_states[0].index == rn.raft.raft_log.committed
+}
+
+// TestBlockProposal from node_test.go has no equivalent in rawNode because there is
+// no leader check in RawNode.
+
+// TestNodeTick from node_test.go has no equivalent in rawNode because
+// it reaches into the raft object which is not exposed.
+
+// TestNodeStop from node_test.go has no equivalent in rawNode because there is
+// no goroutine in RawNode.
+
+// TestRawNodeStart ensures that a node can be started correctly. Note that RawNode
+// requires the application to bootstrap the state, i.e. it does not accept peers
+// and will not create faux configuration change entries.
+test "TestRawNodeStart" {
+    let entries: Vec<pb.Entry> = [
+        pb.Entry { term: .Some(1), index: .Some(2), data: .None },                          // empty entry
+        pb.Entry { term: .Some(1), index: .Some(3), data: .Some(std.bytes.of_str("foo")) }, // non-empty entry
+    ]
+    let want = Ready {
+        soft_state: .Some(SoftState { lead: 1, raft_state: .Leader })
+        hard_state: .Some(pb.HardState { term: .Some(1), commit: .Some(3), vote: .Some(1) })
+        entries: [] // emitted & checked in intermediate Ready cycle
+        committed_entries: entries.clone()
+        must_sync: false // since we're only applying, not appending
+    }
+
+    let storage = MemoryStorage.new()
+    storage.ents[0].index = .Some(1)
+
+    // Go's `bootstrap(storage, &pb.ConfState{Voters: []uint64{1}})` closure,
+    // written out. See the Go test for why bootstrapping looks like this.
+    let cs = pb.ConfState { voters: [1] }
+    assert cs.voters.len() != 0
+    let fi = storage.first_index()
+    assert fi >= 2
+
+    // should not have been able to load first index
+    assert (try storage.entries(fi, fi, std.u64.MAX)).is_err()
+
+    let li = storage.last_index()
+
+    // should not have been able to load last index
+    assert (try storage.entries(li, li, std.u64.MAX)).is_err()
+
+    let (hs, ics) = storage.initial_state()
+    assert is_empty_hard_state(hs)
+    assert ics.voters.len() == 0
+
+    let snap = pb.Snapshot { metadata: .Some(pb.SnapshotMetadata { index: .Some(1), term: .Some(0), conf_state: .Some(move cs) }) }
+    assert (try storage.apply_snapshot(snap)).is_ok()
+
+    let rn = RawNode.new(rn_test_config(1, 10, 1), move storage)?
+    assert !rn.has_ready()
+
+    let _ = try rn.campaign()
+    let rd = rn.ready()
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+    let _ = try rn.propose(.Some(std.bytes.of_str("foo")))
+    assert rn.has_ready()
+
+    rd = rn.ready()
+    assert rd.entries == entries
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+
+    assert rn.has_ready()
+    rd = rn.ready()
+    assert rd.entries.len() == 0
+    assert !rd.must_sync
+    rn.advance()
+
+    rd.soft_state = .None
+    want.soft_state = .None
+
+    assert rn_ready_diff(want, rd) == ""
+    assert !rn.has_ready()
+}
+
+test "TestRawNodeRestart" {
+    let entries: Vec<pb.Entry> = [
+        pb.Entry { term: .Some(1), index: .Some(1) },
+        pb.Entry { term: .Some(1), index: .Some(2), data: .Some(std.bytes.of_str("foo")) },
+    ]
+    let st = pb.HardState { term: .Some(1), commit: .Some(1) }
+
+    let want = Ready {
+        hard_state: .None
+        // commit up to commit index in st
+        committed_entries: entries.slice(0, st.commit())
+        must_sync: false
+    }
+
+    let storage = rn_storage_with_peers([1])
+    storage.set_hard_state(move st)
+    storage.append(entries)
+    let rn = RawNode.new(rn_test_config(1, 10, 1), move storage)?
+    let rd = rn.ready()
+    assert rn_ready_diff(want, rd) == ""
+    rn.advance()
+    assert !rn.has_ready()
+}
+
+test "TestRawNodeRestartFromSnapshot" {
+    let snap = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            conf_state: .Some(pb.ConfState { voters: [1, 2] })
+            index: .Some(2)
+            term: .Some(1)
+        })
+    }
+    let entries: Vec<pb.Entry> = [
+        pb.Entry { term: .Some(1), index: .Some(3), data: .Some(std.bytes.of_str("foo")) },
+    ]
+    let st = pb.HardState { term: .Some(1), commit: .Some(3) }
+
+    let want = Ready {
+        hard_state: .None
+        // commit up to commit index in st
+        committed_entries: entries.clone()
+        must_sync: false
+    }
+
+    let s = MemoryStorage.new()
+    s.set_hard_state(move st)
+    let _ = try s.apply_snapshot(snap)
+    s.append(entries)
+    let rn = RawNode.new(rn_test_config(1, 10, 1), move s)?
+    let rd = rn.ready()
+    let diff = rn_ready_diff(want, rd)
+    assert diff == ""
+    if diff == "" { rn.advance() }
+    assert !rn.has_ready()
+}
+
+// TestNodeAdvance from node_test.go has no equivalent in rawNode because there is
+// no dependency check between Ready() and Advance()
+test "TestRawNodeStatus" {
+    let rn = RawNode.new(rn_test_config(1, 10, 1), rn_storage_with_peers([1]))?
+    assert rn.status().progress.is_empty()
+    assert (try rn.campaign()).is_ok()
+
+    let rd = rn.ready()
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+    let status = rn.status()
+    assert status.basic.soft_state.lead == 1
+    assert status.basic.soft_state.raft_state == StateType.Leader
+    let want_pr = rn_progress_of(rn.raft.trk.progress, 1)
+    assert want_pr.is_some()
+    assert rn_progress_of(status.progress, 1) == want_pr
+
+    let exp_cfg = tracker.Config { voters: quorum.JointConfig { incoming: quorum.MajorityConfig.of([1]) } }
+    assert status.config == exp_cfg
+}
+
+/// Go's `ignoreSizeHintMemStorage` (node_test.go): a `MemoryStorage` whose
+/// `entries` ignores the size limit.
+priv struct RnIgnoreSizeHintMemStorage {
+    mem: MemoryStorage
+}
+
+impl Storage for RnIgnoreSizeHintMemStorage {
+    fn initial_state(s: Self) -> (pact.pb.HardState, pact.pb.ConfState) { s.mem.initial_state() }
+
+    fn entries(s: Self, lo: u64, hi: u64, max_size: u64) -> Vec<pact.pb.Entry> fails { StorageError } {
+        let _ = max_size
+        s.mem.entries(lo, hi, std.u64.MAX)?
+    }
+
+    fn term(s: Self, i: u64) -> u64 fails { StorageError } { s.mem.term(i)? }
+
+    fn last_index(s: Self) -> u64 { s.mem.last_index() }
+
+    fn first_index(s: Self) -> u64 { s.mem.first_index() }
+
+    fn snapshot(s: Self) -> pact.pb.Snapshot fails { StorageError } { s.mem.snapshot()? }
+}
+
+// TestRawNodeCommitPaginationAfterRestart is the RawNode version of
+// TestNodeCommitPaginationAfterRestart. The anomaly here was even worse as the
+// Raft group would forget to apply entries:
+//
+//   - node learns that index 11 is committed
+//   - nextCommittedEnts returns index 1..10 in CommittedEntries (but index 10
+//     already exceeds maxBytes), which isn't noticed internally by Raft
+//   - Commit index gets bumped to 10
+//   - the node persists the HardState, but crashes before applying the entries
+//   - upon restart, the storage returns the same entries, but `slice` takes a
+//     different code path and removes the last entry.
+//   - Raft does not emit a HardState, but when the app calls Advance(), it bumps
+//     its internal applied index cursor to 10 (when it should be 9)
+//   - the next Ready asks the app to apply index 11 (omitting index 10), losing a
+//     write.
+test "TestRawNodeCommitPaginationAfterRestart" {
+    let s = RnIgnoreSizeHintMemStorage { mem: rn_storage_with_peers([1]) }
+    let persisted_hard_state = pb.HardState { term: .Some(1), vote: .Some(1), commit: .Some(10) }
+
+    s.mem.hard_state = move persisted_hard_state
+    s.mem.ents = []
+    let size: u64 = 0
+    for i in 0..10 {
+        let ent = pb.Entry { term: .Some(1), index: .Some(i + 1), kind: .Some(.EntryNormal), data: .Some(std.bytes.of_str("a")) }
+
+        size += ent.size()
+        s.mem.ents.push(move ent)
+    }
+
+    let cfg = rn_test_config(1, 10, 1)
+    // Set a MaxSizePerMsg that would suggest to Raft that the last committed entry should
+    // not be included in the initial rd.CommittedEntries. However, our storage will ignore
+    // this and *will* return it (which is how the Commit index ended up being 10 initially).
+    cfg.max_size_per_msg = size - s.mem.ents[s.mem.ents.len() - 1].size() - 1
+
+    s.mem.ents.push(pb.Entry { term: .Some(1), index: .Some(11), kind: .Some(.EntryNormal), data: .Some(std.bytes.of_str("boom")) })
+
+    let rn = RawNode.new(cfg, move s)?
+
+    let highest_applied: u64 = 0
+    while highest_applied != 11 {
+        let rd = rn.ready()
+        let n = rd.committed_entries.len()
+        // stopped applying entries at index highest_applied
+        assert n != 0
+        // Go's `require` stops the test here; without it the loop would not end.
+        if n == 0 { break }
+        let next = rd.committed_entries[0].index()
+        // attempting to apply index next after index highest_applied, leaving a gap
+        assert !(highest_applied != 0 && highest_applied + 1 != next)
+
+        highest_applied = rd.committed_entries[n - 1].index()
+        rn.advance()
+        let _ = try rn.step(pb.Message {
+            kind: .Some(.MsgHeartbeat)
+            to: .Some(1)
+            from: .Some(2) // illegal, but we get away with it
+            term: .Some(1)
+            commit: .Some(11)
+        })
+    }
+}
+
+// TestRawNodeBoundedLogGrowthWithPartition tests a scenario where a leader is
+// partitioned from a quorum of nodes. It verifies that the leader's log is
+// protected from unbounded growth even as new entries continue to be proposed.
+// This protection is provided by the MaxUncommittedEntriesSize configuration.
+test "TestRawNodeBoundedLogGrowthWithPartition" {
+    let max_entries: u64 = 16
+    let data = std.bytes.of_str("testdata")
+    let test_entry = pb.Entry { data: .Some(data.clone()) }
+    let max_entry_size = max_entries * payload_size(test_entry)
+
+    let cfg = rn_test_config(1, 10, 1)
+    cfg.max_uncommitted_entries_size = max_entry_size
+    let rn = RawNode.new(cfg, rn_storage_with_peers([1]))?
+
+    // Become the leader and apply empty entry.
+    let _ = try rn.campaign()
+    loop {
+        let rd = rn.ready()
+        rn.raft.raft_log.storage.append(rd.entries)
+        rn.advance()
+        if rd.committed_entries.len() > 0 { break }
+    }
+
+    // Simulate a network partition while we make our proposals by never
+    // committing anything. These proposals should not cause the leader's
+    // log to grow indefinitely.
+    for _ in 0..1024 {
+        let _ = try rn.propose(.Some(data.clone()))
+    }
+
+    // Check the size of leader's uncommitted log tail. It should not exceed the
+    // MaxUncommittedEntriesSize limit. (Go's `checkUncommitted` closure.)
+    assert rn.raft.uncommitted_size == max_entry_size
+
+    // Recover from the partition. The uncommitted tail of the Raft log should
+    // disappear as entries are committed.
+    let rd = rn.ready()
+    assert rd.entries.len() == max_entries
+    rn.raft.raft_log.storage.append(rd.entries)
+    rn.advance()
+
+    // Entries are appended, but not applied.
+    assert rn.raft.uncommitted_size == max_entry_size
+
+    rd = rn.ready()
+    assert rd.entries.len() == 0
+    assert rd.committed_entries.len() == max_entries
+    rn.advance()
+
+    assert rn.raft.uncommitted_size == 0
+}
+
+test "TestRawNodeConsumeReady" {
+    // Check that readyWithoutAccept() does not call acceptReady (which resets
+    // the messages) but Ready() does.
+    let rn = RawNode.new(rn_test_config(1, 3, 1), rn_storage_with_peers([1]))?
+    let m1 = pb.Message { context: .Some(std.bytes.of_str("foo")) }
+    let m2 = pb.Message { context: .Some(std.bytes.of_str("bar")) }
+
+    // Inject first message, make sure it's visible via readyWithoutAccept.
+    rn.raft.msgs.push(m1.clone())
+    let rd = rn.ready_without_accept()
+    assert rd.messages.len() == 1
+    assert rd.messages[0] == m1
+    assert rn.raft.msgs.len() == 1
+    assert rn.raft.msgs[0] == m1
+
+    // Now call Ready() which should move the message into the Ready (as opposed
+    // to leaving it in both places).
+    rd = rn.ready()
+    assert rn.raft.msgs.len() == 0
+    assert rd.messages.len() == 1
+    assert rd.messages[0] == m1
+
+    // Add a message to raft to make sure that Advance() doesn't drop it.
+    rn.raft.msgs.push(m2.clone())
+    rn.advance()
+    assert rn.raft.msgs.len() == 1
+    assert rn.raft.msgs[0] == m2
+}
