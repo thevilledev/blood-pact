@@ -125,6 +125,13 @@ pub fn Unstable.slice(u: Unstable, lo: u64, hi: u64) -> Vec<pact.pb.Entry> {
     ents_range(u.entries.view_of(), lo - u.offset, hi - u.offset)
 }
 
+/// Copies entries `[lo, hi)` up to `max_size` encoded bytes, but always at
+/// least one. The same as `limit_size` over `slice`, in one copy.
+pub fn Unstable.slice_limited(u: Unstable, lo: u64, hi: u64, max_size: u64) -> Vec<pact.pb.Entry> {
+    u.must_check_out_of_bounds(lo, hi)
+    limit_size(u.entries[lo - u.offset..hi - u.offset], max_size)
+}
+
 priv fn Unstable.must_check_out_of_bounds(u: Unstable, lo: u64, hi: u64) {
     if lo > hi { fatal("invalid unstable.slice $lo > $hi") }
     let upper = u.offset + u.entries.len()

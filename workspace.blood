@@ -1,5 +1,5 @@
 /// Blood Pact: an etcd-raft-compatible Raft for Blood.
 Workspace {
-    members: ["pkg/**", "apps/*"]
+    members: ["pkg/**", "apps/*", "tools/*"]
     toolchain: "0.0.24"
 }

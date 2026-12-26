@@ -326,8 +326,7 @@ pub fn RaftLog.slice<S: Storage>(l: RaftLog<S>, lo: u64, hi: u64, max_size: u64)
     l.must_check_out_of_bounds(lo, hi)?
     if lo == hi { return [] }
     if lo >= l.unstable.offset {
-        let u = l.unstable.slice(lo, hi)
-        return limit_size(u.view_of(), max_size)
+        return l.unstable.slice_limited(lo, hi, max_size)
     }
 
     let cut = std.num.min(hi, l.unstable.offset)
@@ -352,8 +351,7 @@ pub fn RaftLog.slice<S: Storage>(l: RaftLog<S>, lo: u64, hi: u64, max_size: u64)
     let size = ents_size(ents.view_of())
     if size >= max_size { return ents }
 
-    let all = l.unstable.slice(l.unstable.offset, hi)
-    let unstable = limit_size(all.view_of(), max_size - size)
+    let unstable = l.unstable.slice_limited(l.unstable.offset, hi, max_size - size)
     // limit_size always returns at least one entry; drop it if it does not
     // fit.
     if unstable.len() == 1 && size + ents_size(unstable.view_of()) > max_size { return ents }

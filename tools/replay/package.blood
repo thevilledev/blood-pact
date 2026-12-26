@@ -1,0 +1,14 @@
+/// `replay`: runs data-driven interaction scripts through the Blood Raft
+/// core and compares the output with what the script file records. Used to
+/// check the core against output recorded by etcd's Go implementation.
+Package {
+    name: "pact.replay"
+    version: "0.1.0"
+    src: "."
+    entry: "pact.replay.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "pact.testkit", caps: [] }
+        Dep { name: "pact.datadriven", caps: [] }
+    ]
+}
