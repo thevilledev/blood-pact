@@ -349,10 +349,10 @@ priv fn handle_add_nodes(mut env: InteractionEnv, d: pact.datadriven.TestData) f
     }
     // The nodes start from a snapshot when any of its parts was given.
     let bootstrap = cs.voters.len() > 0 || cs.learners.len() > 0 || index is .Some(_) || content is .Some(_)
-    let snap = pact.pb.Snapshot {
+    let snap = pact.pb.ensure_snapshot(pact.pb.Snapshot {
         data: move content
         metadata: .Some(pact.pb.SnapshotMetadata { conf_state: .Some(move cs), index })
-    }
+    })
     add_nodes(mut env, n, cfg, move snap, bootstrap)?
 }
 
@@ -574,7 +574,7 @@ priv fn process_apply(mut env: InteractionEnv, idx: u64, ents: [pact.pb.Entry]) 
         data.push_bytes(update.view_of())
         let conf_state = match cs {
             .Some(x) => x.clone(),
-            .None => last_snap.conf_state(),
+            .None => pact.pb.ensure_conf_state(last_snap.conf_state()),
         }
         let snap = pact.pb.Snapshot {
             data: if data.len() > 0 { .Some(move data) } else { .None }

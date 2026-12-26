@@ -1,0 +1,21 @@
+/// Port of etcd-io/raft v3.7.0 raftpb/util.go.
+namespace pact.pb
+
+/// `cs` with `auto_leave` present, as etcd's `EnsureConfState` leaves it.
+pub fn ensure_conf_state(move cs: ConfState) -> ConfState {
+    if cs.auto_leave is .None { cs.auto_leave = .Some(false) }
+    cs
+}
+
+/// A copy of `snap` whose metadata, index, term and conf state are all
+/// present, as etcd's `EnsureSnapshot` leaves them. The presence shows in the
+/// encoded bytes.
+pub fn ensure_snapshot(snap: Snapshot) -> Snapshot {
+    let out = snap.clone()
+    let meta = out.metadata.clone() ?? SnapshotMetadata {}
+    meta.conf_state = .Some(ensure_conf_state(meta.conf_state.clone() ?? ConfState {}))
+    if meta.index is .None { meta.index = .Some(0) }
+    if meta.term is .None { meta.term = .Some(0) }
+    out.metadata = .Some(move meta)
+    out
+}

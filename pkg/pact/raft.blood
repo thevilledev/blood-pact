@@ -1245,7 +1245,7 @@ priv fn Raft.handle_heartbeat<S: Storage>(mut r: Raft<S>, m: pb.Message) {
 priv fn Raft.handle_snapshot<S: Storage>(mut r: Raft<S>, m: pb.Message) {
     // MsgSnap messages should always carry a snapshot; tolerate one that
     // does not.
-    let s: pb.Snapshot = if m.snapshot is .Some(x) { x.clone() } else { pb.Snapshot {} }
+    let s: pb.Snapshot = pb.ensure_snapshot(if m.snapshot is .Some(x) { x.clone() } else { pb.Snapshot {} })
     let sindex = s.index()
     let sterm = s.term()
     if r.restore(s) {
@@ -1271,7 +1271,7 @@ pub fn Raft.restore<S: Storage>(mut r: Raft<S>, s: pb.Snapshot) -> bool {
 
     // More defence in depth: a node never applies a snapshot that removes
     // it. Raft never produces one; this guards against callers that do.
-    let cs = s.conf_state()
+    let cs = pb.ensure_conf_state(s.conf_state())
     let found = false
     for id in cs.voters { if id == r.id { found = true } }
     for id in cs.learners { if id == r.id { found = true } }
