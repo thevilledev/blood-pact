@@ -45,7 +45,9 @@ pub trait Storage {
 /// term of the last compacted entry.
 pub struct MemoryStorage {
     priv hard_state: pact.pb.HardState = pact.pb.HardState {}
-    priv snapshot: pact.pb.Snapshot = pact.pb.Snapshot { metadata: .Some(pact.pb.SnapshotMetadata { conf_state: .Some(pact.pb.ConfState {}) }) }
+    /// Starts as etcd's `EnsureSnapshot(nil)`: every optional field present
+    /// and zero.
+    priv snapshot: pact.pb.Snapshot = pact.pb.Snapshot { metadata: .Some(pact.pb.SnapshotMetadata { conf_state: .Some(pact.pb.ConfState { auto_leave: .Some(false) }), index: .Some(0), term: .Some(0) }) }
     priv ents: Vec<pact.pb.Entry> = [pact.pb.Entry {}]
 }
 
@@ -53,7 +55,7 @@ pub fn MemoryStorage.new() -> MemoryStorage { MemoryStorage {} }
 
 impl Storage for MemoryStorage {
     fn initial_state(s: Self) -> (pact.pb.HardState, pact.pb.ConfState) {
-        (s.hard_state.clone(), s.snapshot.conf_state())
+        (s.hard_state.clone(), ensure_conf_state(s.snapshot.conf_state()))
     }
 
     fn entries(s: Self, lo: u64, hi: u64, max_size: u64) -> Vec<pact.pb.Entry> fails { StorageError } {
@@ -78,7 +80,7 @@ impl Storage for MemoryStorage {
 
     fn first_index(s: Self) -> u64 { s.first() }
 
-    fn snapshot(s: Self) -> pact.pb.Snapshot fails { StorageError } { s.snapshot.clone() }
+    fn snapshot(s: Self) -> pact.pb.Snapshot fails { StorageError } { ensure_snapshot(s.snapshot) }
 }
 
 priv fn MemoryStorage.last(s: MemoryStorage) -> u64 { s.ents[0].index() + s.ents.len() - 1 }
@@ -109,6 +111,7 @@ pub fn MemoryStorage.create_snapshot(mut s: MemoryStorage, i: u64, cs: Option<pa
     if i > s.last() {
         fatal("snapshot $i is out of bound lastindex(${s.last()})")
     }
+    s.snapshot = ensure_snapshot(s.snapshot)
     let meta = s.snapshot.metadata.clone() ?? pact.pb.SnapshotMetadata {}
     meta.index = .Some(i)
     meta.term = .Some(s.ents[i - offset].term())
@@ -160,12 +163,23 @@ pub fn MemoryStorage.append(mut s: MemoryStorage, entries: [pact.pb.Entry]) {
     }
 }
 
-/// A copy of `snap` whose metadata and conf state are present, as etcd's
-/// `EnsureSnapshot` guarantees.
+/// A copy of `snap` with every optional field of its metadata present, as
+/// etcd's `EnsureSnapshot` (raftpb/util.go) leaves it: the metadata, its
+/// index and term (zero when they were absent), and the conf state with its
+/// `auto_leave`. Presence shows on the wire and in `size()`.
 priv fn ensure_snapshot(snap: pact.pb.Snapshot) -> pact.pb.Snapshot {
     let out = snap.clone()
     let meta = out.metadata.clone() ?? pact.pb.SnapshotMetadata {}
-    if meta.conf_state is .None { meta.conf_state = .Some(pact.pb.ConfState {}) }
+    meta.conf_state = .Some(ensure_conf_state(meta.conf_state.clone() ?? pact.pb.ConfState {}))
+    if meta.index is .None { meta.index = .Some(0) }
+    if meta.term is .None { meta.term = .Some(0) }
     out.metadata = .Some(move meta)
     out
+}
+
+/// `cs` with `auto_leave` present, as etcd's `EnsureConfState`
+/// (raftpb/util.go) leaves it.
+priv fn ensure_conf_state(move cs: pact.pb.ConfState) -> pact.pb.ConfState {
+    if cs.auto_leave is .None { cs.auto_leave = .Some(false) }
+    cs
 }

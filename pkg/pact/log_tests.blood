@@ -871,3 +871,17 @@ test "TestScan paging over slice" {
         at += ents.len()
     }
 }
+
+// Not in log_test.go. Go computes `i+1 < firstIndex` with wrap-around, so the
+// largest index, which a peer can put in a message, is reported compacted
+// rather than overflowing. The expected values are what etcd-io/raft v3.7.0
+// returns for the same calls.
+test "term of the largest index is compacted, as in Go" {
+    let l = log_with(index_terms(1, [1, 2, 3]))
+    let r = try l.term(std.u64.MAX)
+    assert err_of(r) == .Some(StorageError.Compacted)
+    assert !l.match_term(EntryId { term: 1, index: std.u64.MAX })
+    let got = l.find_conflict_by_term(std.u64.MAX, 5)
+    assert got.0 == std.u64.MAX
+    assert got.1 == 0
+}

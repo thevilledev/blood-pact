@@ -223,3 +223,45 @@ test "TestStorageApplySnapshot snapshot out of date" {
 test "TestStorageApplySnapshot bootstrap with confState" {
     assert apply_all([snap_with_conf(.None, .None)]) is .None
 }
+
+priv fn snap_hex(s: pact.pb.Snapshot) -> str { std.enc.hex_str(s.encode()) }
+
+// Not in storage_test.go. etcd's MemoryStorage passes every snapshot it keeps
+// or returns through `EnsureSnapshot`, and `InitialState` passes the conf
+// state through `EnsureConfState`, which make the metadata's index and term
+// and the conf state's `auto_leave` present. Go's tests compare with
+// `proto.Equal` only where every field is set, so they do not see this, but
+// the encoded bytes do. The expected bytes are what `proto.Marshal` gives for
+// the same calls on etcd-io/raft v3.7.0's MemoryStorage.
+test "MemoryStorage snapshots encode as Go's EnsureSnapshot leaves them" {
+    // A new store.
+    let s = MemoryStorage.new()
+    assert snap_hex(s.snapshot()?) == "12080a02280010001800"
+    assert std.enc.hex_str(s.initial_state().1.encode()) == "2800"
+
+    // ApplySnapshot of a snapshot that sets only the index.
+    let s2 = MemoryStorage.new()
+    s2.apply_snapshot(snap_index(5))?
+    assert snap_hex(s2.snapshot()?) == "12080a02280010051800"
+
+    // ApplySnapshot of a snapshot without metadata.
+    let s3 = MemoryStorage.new()
+    let d: Vec<u8> = b"d"
+    s3.apply_snapshot(pact.pb.Snapshot { data: .Some(move d) })?
+    assert snap_hex(s3.snapshot()?) == "0a016412080a02280010001800"
+
+    // CreateSnapshot without a conf state keeps the stored, ensured one.
+    let s4 = MemoryStorage.new()
+    s4.append(index_terms(1, [1, 2, 3]))
+    assert snap_hex(s4.create_snapshot(2, .None, .None)?) == "12080a02280010021802"
+    // With one, it returns the caller's conf state as given, and empty data
+    // is present.
+    assert snap_hex(s4.create_snapshot(3, .Some(pact.pb.ConfState { voters: [1] }), .Some([]))?) == "0a0012080a02080110031803"
+    // Reading it back ensures it.
+    assert std.enc.hex_str(s4.initial_state().1.encode()) == "08012800"
+    assert snap_hex(s4.snapshot()?) == "0a00120a0a040801280010031803"
+
+    // Go's `&MemoryStorage{ents: ...}` has no snapshot until one is made.
+    let s5 = mem_with(index_terms(3, [3, 4, 5]))
+    assert snap_hex(s5.create_snapshot(4, .None, .None)?) == "12080a02280010041804"
+}

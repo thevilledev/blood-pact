@@ -248,8 +248,9 @@ pub fn RaftLog.term<S: Storage>(l: RaftLog<S>, i: u64) -> u64 fails { StorageErr
     // Check the unstable log first, before any storage call.
     if l.unstable.maybe_term(i) is .Some(t) { return t }
     // The valid range is [first_index-1, last_index]: the term of the entry
-    // before the first is kept for matching.
-    if i + 1 < l.first_index() { fail StorageError.Compacted }
+    // before the first is kept for matching. Go's `i+1` wraps for the
+    // largest index, which a peer can send, and so reports it compacted.
+    if i.wrapping_add(1) < l.first_index() { fail StorageError.Compacted }
     if i > l.last_index() { fail StorageError.Unavailable }
     let r = try l.storage.term(i)
     match r {
