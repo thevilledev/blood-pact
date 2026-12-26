@@ -1,0 +1,873 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 log_test.go.
+//
+// Rows where Go expects a panic are left out: the port traps there and a test
+// cannot catch a trap. Each such row is named where it would have been.
+
+/// Go's `index(i).terms(terms...)`: entries at `[index, index+len(terms))`
+/// with the given terms.
+priv fn index_terms(index: u64, terms: [u64]) -> Vec<pact.pb.Entry> {
+    let out: Vec<pact.pb.Entry> = []
+    let i = index
+    for t in terms {
+        out.push(pact.pb.Entry { term: .Some(t), index: .Some(i) })
+        i += 1
+    }
+    out
+}
+
+/// Go's `index(i).termRange(from, to)`: `to-from` entries at consecutive
+/// indices from `index`, with terms `[from, to)` and an explicit normal type.
+priv fn index_term_range(index: u64, from: u64, to: u64) -> Vec<pact.pb.Entry> {
+    let out: Vec<pact.pb.Entry> = []
+    let i = index
+    for term in from..to {
+        out.push(pact.pb.Entry { term: .Some(term), index: .Some(i), kind: .Some(.EntryNormal) })
+        i += 1
+    }
+    out
+}
+
+/// A snapshot whose metadata sets both index and term.
+priv fn snap_at(index: u64, term: u64) -> pact.pb.Snapshot {
+    pact.pb.Snapshot { metadata: .Some(pact.pb.SnapshotMetadata { index: .Some(index), term: .Some(term) }) }
+}
+
+/// A snapshot whose metadata sets only the index.
+priv fn snap_index(index: u64) -> pact.pb.Snapshot {
+    pact.pb.Snapshot { metadata: .Some(pact.pb.SnapshotMetadata { index: .Some(index) }) }
+}
+
+/// Go's `newLog(NewMemoryStorage(), raftLogger)` followed by `append(ents...)`.
+priv fn log_with(ents: [pact.pb.Entry]) -> RaftLog<MemoryStorage> {
+    let lg = Logger {}
+    let l = RaftLog.new(MemoryStorage.new())
+    let _ = l.append(mut lg, ents)
+    l
+}
+
+priv struct FindConflictCase {
+    ents: Vec<pact.pb.Entry>
+    wconflict: u64
+}
+
+test "TestFindConflict" {
+    let previous_ents = index_terms(1, [1, 2, 3])
+    let tests: Vec<FindConflictCase> = [
+        // no conflict, empty ent
+        FindConflictCase { ents: [], wconflict: 0 },
+        // no conflict
+        FindConflictCase { ents: index_terms(1, [1, 2, 3]), wconflict: 0 },
+        FindConflictCase { ents: index_terms(2, [2, 3]), wconflict: 0 },
+        FindConflictCase { ents: index_terms(3, [3]), wconflict: 0 },
+        // no conflict, but has new entries
+        FindConflictCase { ents: index_terms(1, [1, 2, 3, 4, 4]), wconflict: 4 },
+        FindConflictCase { ents: index_terms(2, [2, 3, 4, 5]), wconflict: 4 },
+        FindConflictCase { ents: index_terms(3, [3, 4, 4]), wconflict: 4 },
+        FindConflictCase { ents: index_terms(4, [4, 4]), wconflict: 4 },
+        // conflicts with existing entries
+        FindConflictCase { ents: index_terms(1, [4, 4]), wconflict: 1 },
+        FindConflictCase { ents: index_terms(2, [1, 4, 4]), wconflict: 2 },
+        FindConflictCase { ents: index_terms(3, [1, 2, 4, 4]), wconflict: 3 },
+    ]
+    for tt in tests {
+        let lg = Logger {}
+        let l = log_with(previous_ents)
+        assert l.find_conflict(mut lg, tt.ents) == tt.wconflict
+    }
+}
+
+priv struct FindConflictByTermCase {
+    /// `ents[0]` holds the (index, term) of the snapshot.
+    ents: Vec<pact.pb.Entry>
+    index: u64
+    term: u64
+    want: u64
+}
+
+test "TestFindConflictByTerm" {
+    // Log starts from index 1.
+    let a = index_terms(0, [0, 2, 2, 5, 5, 5])
+    // Log with compacted entries.
+    let b = index_terms(10, [3, 3, 3, 4, 4, 4])
+    let tests: Vec<FindConflictByTermCase> = [
+        // ErrUnavailable
+        FindConflictByTermCase { ents: a.clone(), index: 100, term: 2, want: 100 },
+        FindConflictByTermCase { ents: a.clone(), index: 5, term: 6, want: 5 },
+        FindConflictByTermCase { ents: a.clone(), index: 5, term: 5, want: 5 },
+        FindConflictByTermCase { ents: a.clone(), index: 5, term: 4, want: 2 },
+        FindConflictByTermCase { ents: a.clone(), index: 5, term: 2, want: 2 },
+        FindConflictByTermCase { ents: a.clone(), index: 5, term: 1, want: 0 },
+        FindConflictByTermCase { ents: a.clone(), index: 1, term: 2, want: 1 },
+        FindConflictByTermCase { ents: a.clone(), index: 1, term: 1, want: 0 },
+        FindConflictByTermCase { ents: a.clone(), index: 0, term: 0, want: 0 },
+        // ErrUnavailable
+        FindConflictByTermCase { ents: b.clone(), index: 30, term: 3, want: 30 },
+        FindConflictByTermCase { ents: b.clone(), index: 14, term: 9, want: 14 },
+        FindConflictByTermCase { ents: b.clone(), index: 14, term: 4, want: 14 },
+        FindConflictByTermCase { ents: b.clone(), index: 14, term: 3, want: 12 },
+        FindConflictByTermCase { ents: b.clone(), index: 14, term: 2, want: 9 },
+        FindConflictByTermCase { ents: b.clone(), index: 11, term: 5, want: 11 },
+        FindConflictByTermCase { ents: b.clone(), index: 10, term: 5, want: 10 },
+        FindConflictByTermCase { ents: b.clone(), index: 10, term: 3, want: 10 },
+        FindConflictByTermCase { ents: b.clone(), index: 10, term: 2, want: 9 },
+        // ErrCompacted
+        FindConflictByTermCase { ents: b.clone(), index: 9, term: 2, want: 9 },
+        FindConflictByTermCase { ents: b.clone(), index: 4, term: 2, want: 4 },
+        FindConflictByTermCase { ents: b.clone(), index: 0, term: 0, want: 0 },
+    ]
+    for tt in tests {
+        let lg = Logger {}
+        let st = MemoryStorage.new()
+        assert tt.ents.len() != 0
+        // Go ignores this error; none is expected.
+        st.apply_snapshot(snap_at(tt.ents[0].index(), tt.ents[0].term()))?
+        let l = RaftLog.new(move st)
+        let _ = l.append(mut lg, tt.ents.view_of()[1..])
+
+        let got = l.find_conflict_by_term(tt.index, tt.term)
+        assert got.0 == tt.want
+        assert got.1 == l.term_or_zero(got.0)
+    }
+}
+
+@derive(Copy)
+priv struct IsUpToDateCase {
+    last_index: u64
+    term: u64
+    w_up_to_date: bool
+}
+
+test "TestIsUpToDate" {
+    let l = log_with(index_terms(1, [1, 2, 3]))
+    let last = l.last_index()
+    let tests: Vec<IsUpToDateCase> = [
+        // greater term, ignore lastIndex
+        IsUpToDateCase { last_index: last - 1, term: 4, w_up_to_date: true },
+        IsUpToDateCase { last_index: last, term: 4, w_up_to_date: true },
+        IsUpToDateCase { last_index: last + 1, term: 4, w_up_to_date: true },
+        // smaller term, ignore lastIndex
+        IsUpToDateCase { last_index: last - 1, term: 2, w_up_to_date: false },
+        IsUpToDateCase { last_index: last, term: 2, w_up_to_date: false },
+        IsUpToDateCase { last_index: last + 1, term: 2, w_up_to_date: false },
+        // equal term, equal or lager lastIndex wins
+        IsUpToDateCase { last_index: last - 1, term: 3, w_up_to_date: false },
+        IsUpToDateCase { last_index: last, term: 3, w_up_to_date: true },
+        IsUpToDateCase { last_index: last + 1, term: 3, w_up_to_date: true },
+    ]
+    for tt in tests {
+        assert l.is_up_to_date(EntryId { term: tt.term, index: tt.last_index }) == tt.w_up_to_date
+    }
+}
+
+priv struct LogAppendCase {
+    ents: Vec<pact.pb.Entry>
+    windex: u64
+    wents: Vec<pact.pb.Entry>
+    wunstable: u64
+}
+
+test "TestAppend" {
+    let previous_ents = index_terms(1, [1, 2])
+    let tests: Vec<LogAppendCase> = [
+        LogAppendCase { ents: [], windex: 2, wents: index_terms(1, [1, 2]), wunstable: 3 },
+        LogAppendCase { ents: index_terms(3, [2]), windex: 3, wents: index_terms(1, [1, 2, 2]), wunstable: 3 },
+        // conflicts with index 1
+        LogAppendCase { ents: index_terms(1, [2]), windex: 1, wents: index_terms(1, [2]), wunstable: 1 },
+        // conflicts with index 2
+        LogAppendCase { ents: index_terms(2, [3, 3]), windex: 3, wents: index_terms(1, [1, 3, 3]), wunstable: 2 },
+    ]
+    for tt in tests {
+        let lg = Logger {}
+        let storage = MemoryStorage.new()
+        storage.append(previous_ents)
+        let l = RaftLog.new(move storage)
+        assert l.append(mut lg, tt.ents) == tt.windex
+        let g = l.entries(1, NO_LIMIT)?
+        assert g == tt.wents
+        assert l.unstable.offset == tt.wunstable
+    }
+}
+
+priv struct MaybeAppendCase {
+    prev: EntryId
+    committed: u64
+    ents: Vec<pact.pb.Entry>
+    wlasti: u64
+    wappend: bool
+    wcommit: u64
+}
+
+// TestLogMaybeAppend ensures:
+// If the given (index, term) matches with the existing log:
+//  1. If an existing entry conflicts with a new one (same index
+//     but different terms), delete the existing entry and all that
+//     follow it
+//  2. Append any new entries not already in the log
+//
+// If the given (index, term) does not match with the existing log:
+//
+//	return false
+test "TestLogMaybeAppend" {
+    let previous_ents = index_terms(1, [1, 2, 3])
+    let lastindex: u64 = 3
+    let lastterm: u64 = 3
+    let commit: u64 = 1
+    let last = EntryId { term: lastterm, index: lastindex }
+
+    let tests: Vec<MaybeAppendCase> = [
+        // not match: term is different
+        MaybeAppendCase { prev: EntryId { term: lastterm - 1, index: lastindex }, committed: lastindex, ents: index_terms(lastindex + 1, [4]), wlasti: 0, wappend: false, wcommit: commit },
+        // not match: index out of bound
+        MaybeAppendCase { prev: EntryId { term: lastterm, index: lastindex + 1 }, committed: lastindex, ents: index_terms(lastindex + 2, [4]), wlasti: 0, wappend: false, wcommit: commit },
+        // match with the last existing entry
+        MaybeAppendCase { prev: last, committed: lastindex, ents: [], wlasti: lastindex, wappend: true, wcommit: lastindex },
+        // do not increase commit higher than lastnewi
+        MaybeAppendCase { prev: last, committed: lastindex + 1, ents: [], wlasti: lastindex, wappend: true, wcommit: lastindex },
+        // commit up to the commit in the message
+        MaybeAppendCase { prev: last, committed: lastindex - 1, ents: [], wlasti: lastindex, wappend: true, wcommit: lastindex - 1 },
+        // commit do not decrease
+        MaybeAppendCase { prev: last, committed: 0, ents: [], wlasti: lastindex, wappend: true, wcommit: commit },
+        // commit do not decrease
+        MaybeAppendCase { prev: EntryId {}, committed: lastindex, ents: [], wlasti: 0, wappend: true, wcommit: commit },
+        MaybeAppendCase { prev: last, committed: lastindex, ents: index_terms(lastindex + 1, [4]), wlasti: lastindex + 1, wappend: true, wcommit: lastindex },
+        MaybeAppendCase { prev: last, committed: lastindex + 1, ents: index_terms(lastindex + 1, [4]), wlasti: lastindex + 1, wappend: true, wcommit: lastindex + 1 },
+        // do not increase commit higher than lastnewi
+        MaybeAppendCase { prev: last, committed: lastindex + 2, ents: index_terms(lastindex + 1, [4]), wlasti: lastindex + 1, wappend: true, wcommit: lastindex + 1 },
+        MaybeAppendCase { prev: last, committed: lastindex + 2, ents: index_terms(lastindex + 1, [4, 4]), wlasti: lastindex + 2, wappend: true, wcommit: lastindex + 2 },
+        // match with the entry in the middle
+        MaybeAppendCase { prev: EntryId { term: lastterm - 1, index: lastindex - 1 }, committed: lastindex, ents: index_terms(lastindex, [4]), wlasti: lastindex, wappend: true, wcommit: lastindex },
+        MaybeAppendCase { prev: EntryId { term: lastterm - 2, index: lastindex - 2 }, committed: lastindex, ents: index_terms(lastindex - 1, [4]), wlasti: lastindex - 1, wappend: true, wcommit: lastindex - 1 },
+        // Left out, Go expects a panic (conflict with existing committed
+        // entry): prev (term 0, index 0), committed 3, ents index(1).terms(4).
+        MaybeAppendCase { prev: EntryId { term: lastterm - 2, index: lastindex - 2 }, committed: lastindex, ents: index_terms(lastindex - 1, [4, 4]), wlasti: lastindex, wappend: true, wcommit: lastindex },
+    ]
+
+    for tt in tests {
+        // A high enough leader term makes this a valid append message.
+        let app = LogSlice { term: 100, prev: tt.prev, entries: tt.ents.clone() }
+        assert app.valid() is .None
+
+        let lg = Logger {}
+        let l = log_with(previous_ents)
+        l.committed = commit
+
+        let got = l.maybe_append(mut lg, app, tt.committed)
+        let want: Option<u64> = if tt.wappend { .Some(tt.wlasti) } else { .None }
+        assert got == want
+        assert l.committed == tt.wcommit
+        if tt.wappend && tt.ents.len() != 0 {
+            let gents = l.slice(l.last_index() - tt.ents.len() + 1, l.last_index() + 1, NO_LIMIT)?
+            assert gents == tt.ents
+        }
+    }
+}
+
+// TestCompactionSideEffects ensures that all the log related functionality
+// works correctly after a compaction.
+test "TestCompactionSideEffects" {
+    let lg = Logger {}
+    // Populate the log with 1000 entries; 750 in stable storage and 250 in
+    // unstable.
+    let last_index: u64 = 1000
+    let unstable_index: u64 = 750
+    let storage = MemoryStorage.new()
+    storage.append(index_term_range(1, 1, unstable_index + 1))
+    let l = RaftLog.new(move storage)
+    let _ = l.append(mut lg, index_term_range(unstable_index + 1, unstable_index + 1, last_index + 1))
+
+    let last_id = l.last_entry_id()
+    assert l.maybe_commit(last_id)
+    let committed = l.committed
+    l.applied_to(committed, 0)
+
+    let offset: u64 = 500
+    l.storage.compact(offset)?
+    assert l.last_index() == last_index
+
+    for j in offset..=l.last_index() {
+        assert l.term(j)? == j
+    }
+
+    for j in offset..=l.last_index() {
+        assert l.match_term(EntryId { term: j, index: j })
+    }
+
+    let unstable_ents = l.next_unstable_ents()
+    assert unstable_ents.len() == 250
+    assert unstable_ents[0].index() == 751
+
+    let prev = l.last_index()
+    let _ = l.append(mut lg, [pact.pb.Entry { index: .Some(prev + 1), term: .Some(prev + 1) }])
+    assert l.last_index() == prev + 1
+
+    let ents = l.entries(l.last_index(), NO_LIMIT)?
+    assert ents.len() == 1
+}
+
+/// The log the committed-entries tests share: a snapshot at (index 3, term
+/// 1), entry 4 stable, entries 5 and 6 unstable, committed up to 5.
+priv fn log_456(max_size: u64) -> RaftLog<MemoryStorage> fails { StorageError } {
+    let lg = Logger {}
+    let ents = index_terms(4, [1, 1, 1])
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(snap_at(3, 1))?
+    storage.append(ents.view_of()[..1])
+
+    let l = RaftLog.with_size(move storage, max_size)
+    let _ = l.append(mut lg, ents)
+    l.stable_to(mut lg, EntryId { term: 1, index: 4 })
+    let _ = l.maybe_commit(EntryId { term: 1, index: 5 })
+    l
+}
+
+priv struct NextCommittedCase {
+    applied: u64
+    applying: u64
+    allow_unstable: bool
+    paused: bool = false
+    snap: bool = false
+    whas_next: bool = false
+    wents: Vec<pact.pb.Entry> = []
+}
+
+/// The state both committed-entries tests check, after Go's per-row setup.
+priv fn next_committed_log(tt: NextCommittedCase) -> RaftLog<MemoryStorage> fails { StorageError } {
+    let lg = Logger {}
+    let l = log_456(NO_LIMIT)?
+    l.applied_to(tt.applied, 0)
+    l.accept_applying(tt.applying, 0, tt.allow_unstable)
+    l.applying_ents_paused = tt.paused
+    if tt.snap {
+        // Go bumps the index of the shared snapshot: (index 4, term 1).
+        l.restore(mut lg, snap_at(4, 1))
+    }
+    l
+}
+
+test "TestHasNextCommittedEnts" {
+    let tests: Vec<NextCommittedCase> = [
+        NextCommittedCase { applied: 3, applying: 3, allow_unstable: true, whas_next: true },
+        NextCommittedCase { applied: 3, applying: 4, allow_unstable: true, whas_next: true },
+        NextCommittedCase { applied: 3, applying: 5, allow_unstable: true, whas_next: false },
+        NextCommittedCase { applied: 4, applying: 4, allow_unstable: true, whas_next: true },
+        NextCommittedCase { applied: 4, applying: 5, allow_unstable: true, whas_next: false },
+        NextCommittedCase { applied: 5, applying: 5, allow_unstable: true, whas_next: false },
+        // Don't allow unstable entries.
+        NextCommittedCase { applied: 3, applying: 3, allow_unstable: false, whas_next: true },
+        NextCommittedCase { applied: 3, applying: 4, allow_unstable: false, whas_next: false },
+        NextCommittedCase { applied: 3, applying: 5, allow_unstable: false, whas_next: false },
+        NextCommittedCase { applied: 4, applying: 4, allow_unstable: false, whas_next: false },
+        NextCommittedCase { applied: 4, applying: 5, allow_unstable: false, whas_next: false },
+        NextCommittedCase { applied: 5, applying: 5, allow_unstable: false, whas_next: false },
+        // Paused.
+        NextCommittedCase { applied: 3, applying: 3, allow_unstable: true, paused: true, whas_next: false },
+        // With snapshot.
+        NextCommittedCase { applied: 3, applying: 3, allow_unstable: true, snap: true, whas_next: false },
+    ]
+    for tt in tests {
+        let l = next_committed_log(tt)?
+        assert l.has_next_committed_ents(tt.allow_unstable) == tt.whas_next
+    }
+}
+
+test "TestNextCommittedEnts" {
+    let ents = index_terms(4, [1, 1, 1])
+    let tests: Vec<NextCommittedCase> = [
+        NextCommittedCase { applied: 3, applying: 3, allow_unstable: true, wents: ents.slice(0, 2) },
+        NextCommittedCase { applied: 3, applying: 4, allow_unstable: true, wents: ents.slice(1, 2) },
+        NextCommittedCase { applied: 3, applying: 5, allow_unstable: true, wents: [] },
+        NextCommittedCase { applied: 4, applying: 4, allow_unstable: true, wents: ents.slice(1, 2) },
+        NextCommittedCase { applied: 4, applying: 5, allow_unstable: true, wents: [] },
+        NextCommittedCase { applied: 5, applying: 5, allow_unstable: true, wents: [] },
+        // Don't allow unstable entries.
+        NextCommittedCase { applied: 3, applying: 3, allow_unstable: false, wents: ents.slice(0, 1) },
+        NextCommittedCase { applied: 3, applying: 4, allow_unstable: false, wents: [] },
+        NextCommittedCase { applied: 3, applying: 5, allow_unstable: false, wents: [] },
+        NextCommittedCase { applied: 4, applying: 4, allow_unstable: false, wents: [] },
+        NextCommittedCase { applied: 4, applying: 5, allow_unstable: false, wents: [] },
+        NextCommittedCase { applied: 5, applying: 5, allow_unstable: false, wents: [] },
+        // Paused.
+        NextCommittedCase { applied: 3, applying: 3, allow_unstable: true, paused: true, wents: [] },
+        // With snapshot.
+        NextCommittedCase { applied: 3, applying: 3, allow_unstable: true, snap: true, wents: [] },
+    ]
+    for tt in tests {
+        let l = next_committed_log(tt)?
+        assert l.next_committed_ents(tt.allow_unstable) == tt.wents
+    }
+}
+
+@derive(Copy)
+priv struct AcceptApplyingCase {
+    index: u64
+    allow_unstable: bool
+    size: u64
+    wpaused: bool
+}
+
+test "TestAcceptApplying" {
+    let max_size: u64 = 100
+    let tests: Vec<AcceptApplyingCase> = [
+        AcceptApplyingCase { index: 3, allow_unstable: true, size: max_size - 1, wpaused: true },
+        AcceptApplyingCase { index: 3, allow_unstable: true, size: max_size, wpaused: true },
+        AcceptApplyingCase { index: 3, allow_unstable: true, size: max_size + 1, wpaused: true },
+        AcceptApplyingCase { index: 4, allow_unstable: true, size: max_size - 1, wpaused: true },
+        AcceptApplyingCase { index: 4, allow_unstable: true, size: max_size, wpaused: true },
+        AcceptApplyingCase { index: 4, allow_unstable: true, size: max_size + 1, wpaused: true },
+        AcceptApplyingCase { index: 5, allow_unstable: true, size: max_size - 1, wpaused: false },
+        AcceptApplyingCase { index: 5, allow_unstable: true, size: max_size, wpaused: true },
+        AcceptApplyingCase { index: 5, allow_unstable: true, size: max_size + 1, wpaused: true },
+        // Don't allow unstable entries.
+        AcceptApplyingCase { index: 3, allow_unstable: false, size: max_size - 1, wpaused: true },
+        AcceptApplyingCase { index: 3, allow_unstable: false, size: max_size, wpaused: true },
+        AcceptApplyingCase { index: 3, allow_unstable: false, size: max_size + 1, wpaused: true },
+        AcceptApplyingCase { index: 4, allow_unstable: false, size: max_size - 1, wpaused: false },
+        AcceptApplyingCase { index: 4, allow_unstable: false, size: max_size, wpaused: true },
+        AcceptApplyingCase { index: 4, allow_unstable: false, size: max_size + 1, wpaused: true },
+        AcceptApplyingCase { index: 5, allow_unstable: false, size: max_size - 1, wpaused: false },
+        AcceptApplyingCase { index: 5, allow_unstable: false, size: max_size, wpaused: true },
+        AcceptApplyingCase { index: 5, allow_unstable: false, size: max_size + 1, wpaused: true },
+    ]
+    for tt in tests {
+        let l = log_456(max_size)?
+        l.applied_to(3, 0)
+
+        l.accept_applying(tt.index, tt.size, tt.allow_unstable)
+        assert l.applying_ents_paused == tt.wpaused
+    }
+}
+
+@derive(Copy)
+priv struct AppliedToCase {
+    index: u64
+    size: u64
+    wapplying_size: u64
+    wpaused: bool
+}
+
+test "TestAppliedTo" {
+    let max_size: u64 = 100
+    let overshoot: u64 = 5
+    let tests: Vec<AppliedToCase> = [
+        // Apply some of in-progress entries (applying = 5 below).
+        AppliedToCase { index: 4, size: overshoot - 1, wapplying_size: max_size + 1, wpaused: true },
+        AppliedToCase { index: 4, size: overshoot, wapplying_size: max_size, wpaused: true },
+        AppliedToCase { index: 4, size: overshoot + 1, wapplying_size: max_size - 1, wpaused: false },
+        // Apply all of in-progress entries.
+        AppliedToCase { index: 5, size: overshoot - 1, wapplying_size: max_size + 1, wpaused: true },
+        AppliedToCase { index: 5, size: overshoot, wapplying_size: max_size, wpaused: true },
+        AppliedToCase { index: 5, size: overshoot + 1, wapplying_size: max_size - 1, wpaused: false },
+        // Apply all of outstanding bytes.
+        AppliedToCase { index: 4, size: max_size + overshoot, wapplying_size: 0, wpaused: false },
+        // Apply more than outstanding bytes.
+        // Incorrect accounting doesn't underflow applyingSize.
+        AppliedToCase { index: 4, size: max_size + overshoot + 1, wapplying_size: 0, wpaused: false },
+    ]
+    for tt in tests {
+        let l = log_456(max_size)?
+        l.applied_to(3, 0)
+        l.accept_applying(5, max_size + overshoot, false)
+
+        l.applied_to(tt.index, tt.size)
+        assert l.applied == tt.index
+        assert l.applying == 5
+        assert l.applying_ents_size == tt.wapplying_size
+        assert l.applying_ents_paused == tt.wpaused
+    }
+}
+
+priv struct NextUnstableEntsCase {
+    unstable: u64
+    wents: Vec<pact.pb.Entry>
+}
+
+// TestNextUnstableEnts ensures unstableEntries returns the unstable part of
+// the entries correctly.
+test "TestNextUnstableEnts" {
+    let previous_ents = index_terms(1, [1, 2])
+    let tests: Vec<NextUnstableEntsCase> = [
+        NextUnstableEntsCase { unstable: 3, wents: [] },
+        NextUnstableEntsCase { unstable: 1, wents: previous_ents.clone() },
+    ]
+    for tt in tests {
+        let lg = Logger {}
+        // append stable entries to storage
+        let storage = MemoryStorage.new()
+        storage.append(previous_ents.view_of()[..tt.unstable - 1])
+
+        // append unstable entries to raftlog
+        let l = RaftLog.new(move storage)
+        let _ = l.append(mut lg, previous_ents.view_of()[tt.unstable - 1..])
+
+        let ents = l.next_unstable_ents()
+        let n = ents.len()
+        if n > 0 {
+            l.stable_to(mut lg, EntryId.of(ents[n - 1]))
+        }
+        assert ents == tt.wents
+        assert l.unstable.offset == previous_ents[previous_ents.len() - 1].index() + 1
+    }
+}
+
+test "TestCommitTo" {
+    let previous_ents = index_terms(1, [1, 2, 3])
+    let commit: u64 = 2
+    // (commit, wcommit). Left out, Go expects a panic (commit out of range):
+    // commit 4.
+    let tests: Vec<(u64, u64)> = [
+        (3, 3),
+        // never decrease
+        (1, 2),
+    ]
+    for tt in tests {
+        let l = log_with(previous_ents)
+        l.committed = commit
+        l.commit_to(tt.0)
+        assert l.committed == tt.1
+    }
+}
+
+test "TestStableTo" {
+    // (stablei, stablet, wunstable)
+    let tests: Vec<(u64, u64, u64)> = [
+        (1, 1, 2),
+        (2, 2, 3),
+        // bad term
+        (2, 1, 1),
+        // bad index
+        (3, 1, 1),
+    ]
+    for tt in tests {
+        let lg = Logger {}
+        let l = log_with(index_terms(1, [1, 2]))
+        l.stable_to(mut lg, EntryId { term: tt.1, index: tt.0 })
+        assert l.unstable.offset == tt.2
+    }
+}
+
+priv struct StableToWithSnapCase {
+    stablei: u64
+    stablet: u64
+    new_ents: Vec<pact.pb.Entry>
+    wunstable: u64
+}
+
+test "TestStableToWithSnap" {
+    let snapi: u64 = 5
+    let snapt: u64 = 2
+    let tests: Vec<StableToWithSnapCase> = [
+        StableToWithSnapCase { stablei: snapi + 1, stablet: snapt, new_ents: [], wunstable: snapi + 1 },
+        StableToWithSnapCase { stablei: snapi, stablet: snapt, new_ents: [], wunstable: snapi + 1 },
+        StableToWithSnapCase { stablei: snapi - 1, stablet: snapt, new_ents: [], wunstable: snapi + 1 },
+
+        StableToWithSnapCase { stablei: snapi + 1, stablet: snapt + 1, new_ents: [], wunstable: snapi + 1 },
+        StableToWithSnapCase { stablei: snapi, stablet: snapt + 1, new_ents: [], wunstable: snapi + 1 },
+        StableToWithSnapCase { stablei: snapi - 1, stablet: snapt + 1, new_ents: [], wunstable: snapi + 1 },
+
+        StableToWithSnapCase { stablei: snapi + 1, stablet: snapt, new_ents: index_terms(snapi + 1, [snapt]), wunstable: snapi + 2 },
+        StableToWithSnapCase { stablei: snapi, stablet: snapt, new_ents: index_terms(snapi + 1, [snapt]), wunstable: snapi + 1 },
+        StableToWithSnapCase { stablei: snapi - 1, stablet: snapt, new_ents: index_terms(snapi + 1, [snapt]), wunstable: snapi + 1 },
+
+        StableToWithSnapCase { stablei: snapi + 1, stablet: snapt + 1, new_ents: index_terms(snapi + 1, [snapt]), wunstable: snapi + 1 },
+        StableToWithSnapCase { stablei: snapi, stablet: snapt + 1, new_ents: index_terms(snapi + 1, [snapt]), wunstable: snapi + 1 },
+        StableToWithSnapCase { stablei: snapi - 1, stablet: snapt + 1, new_ents: index_terms(snapi + 1, [snapt]), wunstable: snapi + 1 },
+    ]
+    for tt in tests {
+        let lg = Logger {}
+        let s = MemoryStorage.new()
+        s.apply_snapshot(snap_at(snapi, snapt))?
+        let l = RaftLog.new(move s)
+        let _ = l.append(mut lg, tt.new_ents)
+        l.stable_to(mut lg, EntryId { term: tt.stablet, index: tt.stablei })
+        assert l.unstable.offset == tt.wunstable
+    }
+}
+
+priv struct CompactionCase {
+    last_index: u64
+    compact: Vec<u64>
+    /// Entries left after each compaction; unused where it fails.
+    wleft: Vec<u64>
+    wallow: bool
+}
+
+// TestCompaction ensures that the number of log entries is correct after
+// compactions.
+test "TestCompaction" {
+    let tests: Vec<CompactionCase> = [
+        // Left out, Go expects a panic (out of upper bound): lastIndex 1000,
+        // compact [1001].
+        CompactionCase { last_index: 1000, compact: [300, 500, 800, 900], wleft: [700, 500, 200, 100], wallow: true },
+        // out of lower bound
+        CompactionCase { last_index: 1000, compact: [300, 299], wleft: [700, 0], wallow: false },
+    ]
+    for tt in tests {
+        let storage = MemoryStorage.new()
+        storage.append(index_term_range(1, 1, tt.last_index + 1))
+        let l = RaftLog.new(move storage)
+        // A no-op in Go too: a zero term never commits.
+        let _ = l.maybe_commit(EntryId { term: 0, index: tt.last_index })
+
+        let committed = l.committed
+        l.applied_to(committed, 0)
+        for j in 0..tt.compact.len() {
+            let r = try l.storage.compact(tt.compact[j])
+            if r.is_err() {
+                assert !tt.wallow
+            } else {
+                assert l.all_entries().len() == tt.wleft[j]
+            }
+        }
+    }
+}
+
+test "TestLogRestore" {
+    let index: u64 = 1000
+    let term: u64 = 1000
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(snap_at(index, term))?
+    let l = RaftLog.new(move storage)
+
+    assert l.all_entries().len() == 0
+    assert l.first_index() == index + 1
+    assert l.committed == index
+    assert l.unstable.offset == index + 1
+    assert l.term(index)? == term
+}
+
+@derive(Copy)
+priv struct OutOfBoundsCase {
+    lo: u64
+    hi: u64
+    w_err_compacted: bool
+}
+
+// Go calls `mustCheckOutOfBounds`, which is private to log.blood here, so the
+// rows go through `slice`, whose first step it is. Every row left asks for an
+// empty or compacted range, so `slice` answers exactly what the check does.
+test "TestIsOutOfBounds" {
+    let lg = Logger {}
+    let offset: u64 = 100
+    let num: u64 = 100
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(snap_index(offset))?
+    let l = RaftLog.new(move storage)
+    let _ = l.append(mut lg, index_term_range(offset + 1, offset + 1, offset + num + 1))
+
+    let first = offset + 1
+    let tests: Vec<OutOfBoundsCase> = [
+        OutOfBoundsCase { lo: first - 2, hi: first + 1, w_err_compacted: true },
+        OutOfBoundsCase { lo: first - 1, hi: first + 1, w_err_compacted: true },
+        OutOfBoundsCase { lo: first, hi: first, w_err_compacted: false },
+        OutOfBoundsCase { lo: first + num / 2, hi: first + num / 2, w_err_compacted: false },
+        OutOfBoundsCase { lo: first + num - 1, hi: first + num - 1, w_err_compacted: false },
+        OutOfBoundsCase { lo: first + num, hi: first + num, w_err_compacted: false },
+        // Left out, Go expects a panic: [first+num, first+num+1) and
+        // [first+num+1, first+num+1).
+    ]
+    for tt in tests {
+        let r = try l.slice(tt.lo, tt.hi, NO_LIMIT)
+        let want: Option<StorageError> = if tt.w_err_compacted { .Some(.Compacted) } else { .None }
+        assert err_of(r) == want
+        assert ents_of(r).len() == 0
+    }
+}
+
+@derive(Copy)
+priv struct LogTermCase {
+    idx: u64
+    term: u64 = 0
+    err: Option<StorageError> = .None
+}
+
+test "TestTerm" {
+    let lg = Logger {}
+    let offset: u64 = 100
+    let num: u64 = 100
+
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(snap_at(offset, 1))?
+    let l = RaftLog.new(move storage)
+    let _ = l.append(mut lg, index_term_range(offset + 1, 1, num))
+
+    let tests: Vec<LogTermCase> = [
+        LogTermCase { idx: offset - 1, err: .Some(.Compacted) },
+        LogTermCase { idx: offset, term: 1 },
+        LogTermCase { idx: offset + num / 2, term: num / 2 },
+        LogTermCase { idx: offset + num - 1, term: num - 1 },
+        LogTermCase { idx: offset + num, err: .Some(.Unavailable) },
+    ]
+    for tt in tests {
+        let r = try l.term(tt.idx)
+        assert term_of(r) == tt.term
+        assert err_of(r) == tt.err
+    }
+}
+
+test "TestTermWithUnstableSnapshot" {
+    let lg = Logger {}
+    let storagesnapi: u64 = 100
+    let unstablesnapi = storagesnapi + 5
+
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(snap_at(storagesnapi, 1))?
+    let l = RaftLog.new(move storage)
+    l.restore(mut lg, snap_at(unstablesnapi, 1))
+
+    let tests: Vec<LogTermCase> = [
+        // cannot get term from storage
+        LogTermCase { idx: storagesnapi, err: .Some(.Compacted) },
+        // cannot get term from the gap between storage ents and unstable snapshot
+        LogTermCase { idx: storagesnapi + 1, err: .Some(.Compacted) },
+        LogTermCase { idx: unstablesnapi - 1, err: .Some(.Compacted) },
+        // get term from unstable snapshot index
+        LogTermCase { idx: unstablesnapi, term: 1 },
+        // the log beyond the unstable snapshot is empty
+        LogTermCase { idx: unstablesnapi + 1, err: .Some(.Unavailable) },
+    ]
+    for tt in tests {
+        let r = try l.term(tt.idx)
+        assert term_of(r) == tt.term
+        assert err_of(r) == tt.err
+    }
+}
+
+priv struct LogSliceCase {
+    lo: u64
+    hi: u64
+    lim: u64
+    w: Vec<pact.pb.Entry>
+}
+
+/// Go's `entries(from, to)` in TestSlice and TestScan.
+priv fn range_ents(from: u64, to: u64) -> Vec<pact.pb.Entry> { index_term_range(from, from, to) }
+
+/// A log over a snapshot at `offset`: entries `(offset, half)` stable and
+/// `[half, last)` unstable, each with term equal to its index.
+priv fn half_stable_log(offset: u64, half: u64, last: u64) -> RaftLog<MemoryStorage> fails { StorageError } {
+    let lg = Logger {}
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(snap_index(offset))?
+    storage.append(range_ents(offset + 1, half))
+    let l = RaftLog.new(move storage)
+    let _ = l.append(mut lg, range_ents(half, last))
+    l
+}
+
+test "TestSlice" {
+    let offset: u64 = 100
+    let num: u64 = 100
+    let last = offset + num
+    let half = offset + num / 2
+    let halfe = pact.pb.Entry { index: .Some(half), term: .Some(half), kind: .Some(.EntryNormal) }
+    let sz = halfe.size()
+
+    let l = half_stable_log(offset, half, last)?
+
+    let tests: Vec<LogSliceCase> = [
+        // ErrCompacted.
+        LogSliceCase { lo: offset - 1, hi: offset + 1, lim: NO_LIMIT, w: [] },
+        LogSliceCase { lo: offset, hi: offset + 1, lim: NO_LIMIT, w: [] },
+        // Left out, Go expects a panic: [half, half-1) (lo and hi inversion)
+        // and [last, last+1) (hi is out of bounds).
+
+        // No limit.
+        LogSliceCase { lo: offset + 1, hi: offset + 1, lim: NO_LIMIT, w: [] },
+        LogSliceCase { lo: offset + 1, hi: half - 1, lim: NO_LIMIT, w: range_ents(offset + 1, half - 1) },
+        LogSliceCase { lo: offset + 1, hi: half, lim: NO_LIMIT, w: range_ents(offset + 1, half) },
+        LogSliceCase { lo: offset + 1, hi: half + 1, lim: NO_LIMIT, w: range_ents(offset + 1, half + 1) },
+        LogSliceCase { lo: offset + 1, hi: last, lim: NO_LIMIT, w: range_ents(offset + 1, last) },
+        LogSliceCase { lo: half - 1, hi: half, lim: NO_LIMIT, w: range_ents(half - 1, half) },
+        LogSliceCase { lo: half - 1, hi: half + 1, lim: NO_LIMIT, w: range_ents(half - 1, half + 1) },
+        LogSliceCase { lo: half - 1, hi: last, lim: NO_LIMIT, w: range_ents(half - 1, last) },
+        LogSliceCase { lo: half, hi: half + 1, lim: NO_LIMIT, w: range_ents(half, half + 1) },
+        LogSliceCase { lo: half, hi: last, lim: NO_LIMIT, w: range_ents(half, last) },
+        LogSliceCase { lo: last - 1, hi: last, lim: NO_LIMIT, w: range_ents(last - 1, last) },
+
+        // At least one entry is always returned.
+        LogSliceCase { lo: offset + 1, hi: last, lim: 0, w: range_ents(offset + 1, offset + 2) },
+        LogSliceCase { lo: half - 1, hi: half + 1, lim: 0, w: range_ents(half - 1, half) },
+        LogSliceCase { lo: half, hi: last, lim: 0, w: range_ents(half, half + 1) },
+        LogSliceCase { lo: half + 1, hi: last, lim: 0, w: range_ents(half + 1, half + 2) },
+        // Low limit.
+        LogSliceCase { lo: offset + 1, hi: last, lim: sz - 1, w: range_ents(offset + 1, offset + 2) },
+        LogSliceCase { lo: half - 1, hi: half + 1, lim: sz - 1, w: range_ents(half - 1, half) },
+        LogSliceCase { lo: half, hi: last, lim: sz - 1, w: range_ents(half, half + 1) },
+        // Just enough for one limit.
+        LogSliceCase { lo: offset + 1, hi: last, lim: sz, w: range_ents(offset + 1, offset + 2) },
+        LogSliceCase { lo: half - 1, hi: half + 1, lim: sz, w: range_ents(half - 1, half) },
+        LogSliceCase { lo: half, hi: last, lim: sz, w: range_ents(half, half + 1) },
+        // Not enough for two limit.
+        LogSliceCase { lo: offset + 1, hi: last, lim: sz + 1, w: range_ents(offset + 1, offset + 2) },
+        LogSliceCase { lo: half - 1, hi: half + 1, lim: sz + 1, w: range_ents(half - 1, half) },
+        LogSliceCase { lo: half, hi: last, lim: sz + 1, w: range_ents(half, half + 1) },
+        // Enough for two limit.
+        LogSliceCase { lo: offset + 1, hi: last, lim: sz * 2, w: range_ents(offset + 1, offset + 3) },
+        LogSliceCase { lo: half - 2, hi: half + 1, lim: sz * 2, w: range_ents(half - 2, half) },
+        LogSliceCase { lo: half - 1, hi: half + 1, lim: sz * 2, w: range_ents(half - 1, half + 1) },
+        LogSliceCase { lo: half, hi: last, lim: sz * 2, w: range_ents(half, half + 2) },
+        // Not enough for three.
+        LogSliceCase { lo: half - 2, hi: half + 1, lim: sz * 3 - 1, w: range_ents(half - 2, half) },
+        // Enough for three.
+        LogSliceCase { lo: half - 1, hi: half + 2, lim: sz * 3, w: range_ents(half - 1, half + 2) },
+    ]
+    for tt in tests {
+        let r = try l.slice(tt.lo, tt.hi, tt.lim)
+        let want: Option<StorageError> = if tt.lo <= offset { .Some(.Compacted) } else { .None }
+        assert err_of(r) == want
+        assert ents_of(r) == tt.w
+    }
+}
+
+/// Go's `raftLog.scan` with a visitor that collects every page, checking each
+/// page as TestScan's visitor does. The port has no `scan`; this is its loop
+/// over `slice`.
+priv fn check_scan_pages(l: RaftLog<MemoryStorage>, lo: u64, hi: u64, page_size: u64) -> Vec<pact.pb.Entry> fails { StorageError } {
+    let got: Vec<pact.pb.Entry> = []
+    let at = lo
+    while at < hi {
+        let ents = l.slice(at, hi, page_size)?
+        assert ents.len() != 0
+        assert ents.len() == 1 || ents_size(ents) <= page_size
+        at += ents.len()
+        got.append_move(move ents)
+    }
+    got
+}
+
+// The port has no `RaftLog.scan`, so this keeps what TestScan checks about
+// `slice`: paging through any range with any page size yields the same
+// entries as one unlimited `slice`, and a page is filled up to its limit.
+// Left out: the propagation of the visitor's error, which needs `scan`.
+test "TestScan paging over slice" {
+    let offset: u64 = 47
+    let num: u64 = 20
+    let last = offset + num
+    let half = offset + num / 2
+    let entry_size = ents_size(range_ents(half, half + 1))
+
+    let l = half_stable_log(offset, half, last)?
+
+    let page_sizes: Vec<u64> = [0, 1, 10, 100, entry_size, entry_size + 1]
+    for page_size in page_sizes {
+        for lo in offset + 1..last {
+            for hi in lo..=last {
+                let got = check_scan_pages(l, lo, hi, page_size)?
+                let want = l.slice(lo, hi, NO_LIMIT)?
+                assert got == want
+            }
+        }
+    }
+
+    // Test that we max out the limit, and not just always return a single
+    // entry. NB: this works only because the requested range length is even.
+    let at = offset + 1
+    while at < offset + 11 {
+        let ents = l.slice(at, offset + 11, entry_size * 2)?
+        assert ents.len() == 2
+        assert ents_size(ents) == entry_size * 2
+        at += ents.len()
+    }
+}

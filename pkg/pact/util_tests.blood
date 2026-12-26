@@ -1,0 +1,106 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 util_test.go: the tests of `limitSize`
+// (which also covers `entsSize`), `IsLocalMsg`, `IsResponseMsg` and
+// `payloadSize`. The formatting tests belong with the describe functions.
+
+test "TestLimitSize" {
+    let ents: Vec<pact.pb.Entry> = [
+        pact.pb.Entry { index: .Some(4), term: .Some(4) },
+        pact.pb.Entry { index: .Some(5), term: .Some(5) },
+        pact.pb.Entry { index: .Some(6), term: .Some(6) },
+    ]
+    let s0 = ents[0].size()
+    let s1 = ents[1].size()
+    let s2 = ents[2].size()
+    // (maxSize, length of the wanted prefix)
+    let tests: Vec<(u64, u64)> = [
+        // all entries are returned
+        (std.u64.MAX, 3),
+        // Even if maxSize is zero, the first entry should be returned.
+        (0, 1),
+        // Limit to 2.
+        (s0 + s1, 2),
+        (s0 + s1 + s2 / 2, 2),
+        (s0 + s1 + s2 - 1, 2),
+        // All.
+        (s0 + s1 + s2, 3),
+    ]
+    for tt in tests {
+        let got = limit_size(ents, tt.0)
+        assert got == ents.slice(0, tt.1)
+        let size = ents_size(got)
+        assert got.len() == 1 || size <= tt.0
+    }
+}
+
+test "TestIsLocalMsg" {
+    let tests: Vec<(pact.pb.MessageType, bool)> = [
+        (.MsgHup, true),
+        (.MsgBeat, true),
+        (.MsgUnreachable, true),
+        (.MsgSnapStatus, true),
+        (.MsgCheckQuorum, true),
+        (.MsgTransferLeader, false),
+        (.MsgProp, false),
+        (.MsgApp, false),
+        (.MsgAppResp, false),
+        (.MsgVote, false),
+        (.MsgVoteResp, false),
+        (.MsgSnap, false),
+        (.MsgHeartbeat, false),
+        (.MsgHeartbeatResp, false),
+        (.MsgTimeoutNow, false),
+        (.MsgReadIndex, false),
+        (.MsgReadIndexResp, false),
+        (.MsgPreVote, false),
+        (.MsgPreVoteResp, false),
+        (.MsgStorageAppend, true),
+        (.MsgStorageAppendResp, true),
+        (.MsgStorageApply, true),
+        (.MsgStorageApplyResp, true),
+    ]
+    for tt in tests {
+        assert is_local_msg(tt.0) == tt.1
+    }
+}
+
+test "TestIsResponseMsg" {
+    let tests: Vec<(pact.pb.MessageType, bool)> = [
+        (.MsgHup, false),
+        (.MsgBeat, false),
+        (.MsgUnreachable, true),
+        (.MsgSnapStatus, false),
+        (.MsgCheckQuorum, false),
+        (.MsgTransferLeader, false),
+        (.MsgProp, false),
+        (.MsgApp, false),
+        (.MsgAppResp, true),
+        (.MsgVote, false),
+        (.MsgVoteResp, true),
+        (.MsgSnap, false),
+        (.MsgHeartbeat, false),
+        (.MsgHeartbeatResp, true),
+        (.MsgTimeoutNow, false),
+        (.MsgReadIndex, false),
+        (.MsgReadIndexResp, true),
+        (.MsgPreVote, false),
+        (.MsgPreVoteResp, true),
+        (.MsgStorageAppend, false),
+        (.MsgStorageAppendResp, true),
+        (.MsgStorageApply, false),
+        (.MsgStorageApplyResp, true),
+    ]
+    for tt in tests {
+        assert is_response_msg(tt.0) == tt.1
+    }
+}
+
+// TestPayloadSizeOfEmptyEntry ensures that payloadSize of empty entry is
+// always zero. This property is important because new leaders append an empty
+// entry to their log, and we don't want this to count towards the uncommitted
+// log quota.
+test "TestPayloadSizeOfEmptyEntry" {
+    let e = pact.pb.Entry { data: .None }
+    assert payload_size(e) == 0
+}

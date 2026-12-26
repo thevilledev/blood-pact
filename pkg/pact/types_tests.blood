@@ -1,0 +1,66 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 types_test.go.
+
+priv fn id_at(index: u64, term: u64) -> EntryId { EntryId { term, index } }
+
+priv fn entry_at(index: u64, term: u64) -> pact.pb.Entry { pact.pb.Entry { term: .Some(term), index: .Some(index) } }
+
+test "TestEntryID" {
+    // Some obvious checks first.
+    assert EntryId { term: 5, index: 10 } == EntryId { term: 5, index: 10 }
+    assert EntryId { term: 4, index: 10 } != EntryId { term: 5, index: 10 }
+    assert EntryId { term: 5, index: 9 } != EntryId { term: 5, index: 10 }
+
+    let data: Vec<u8> = b"data"
+    assert EntryId.of(pact.pb.Entry {}) == EntryId { term: 0, index: 0 }
+    assert EntryId.of(pact.pb.Entry { term: .Some(1), index: .Some(2), data: .Some(move data) }) == EntryId { term: 1, index: 2 }
+    assert EntryId.of(pact.pb.Entry { term: .Some(10), index: .Some(123) }) == EntryId { term: 10, index: 123 }
+}
+
+priv struct LogSliceValidCase {
+    term: u64 = 0
+    prev: EntryId = EntryId {}
+    entries: Vec<pact.pb.Entry> = []
+    not_ok: bool = false
+    last: EntryId = EntryId {}
+}
+
+test "TestLogSlice" {
+    let tests: Vec<LogSliceValidCase> = [
+        // Empty "dummy" slice, starting at (0, 0) origin of the log.
+        LogSliceValidCase { last: id_at(0, 0) },
+        // Empty slice with a given prev ID. Valid only if term >= prev.term.
+        LogSliceValidCase { prev: id_at(123, 10), not_ok: true },
+        LogSliceValidCase { term: 9, prev: id_at(123, 10), not_ok: true },
+        LogSliceValidCase { term: 10, prev: id_at(123, 10), last: id_at(123, 10) },
+        LogSliceValidCase { term: 11, prev: id_at(123, 10), last: id_at(123, 10) },
+        // A single entry.
+        LogSliceValidCase { term: 0, entries: [entry_at(1, 1)], not_ok: true },
+        LogSliceValidCase { term: 1, entries: [entry_at(1, 1)], last: id_at(1, 1) },
+        LogSliceValidCase { term: 2, entries: [entry_at(1, 1)], last: id_at(1, 1) },
+        // Multiple entries.
+        LogSliceValidCase { term: 2, entries: [entry_at(2, 1), entry_at(3, 1), entry_at(4, 2)], not_ok: true },
+        LogSliceValidCase { term: 1, prev: id_at(1, 1), entries: [entry_at(2, 1), entry_at(3, 1), entry_at(4, 2)], not_ok: true },
+        LogSliceValidCase { term: 2, prev: id_at(1, 1), entries: [entry_at(2, 1), entry_at(3, 1), entry_at(4, 2)], last: id_at(4, 2) },
+        // First entry inconsistent with prev.
+        LogSliceValidCase { term: 10, prev: id_at(123, 5), entries: [entry_at(111, 5)], not_ok: true },
+        LogSliceValidCase { term: 10, prev: id_at(123, 5), entries: [entry_at(124, 4)], not_ok: true },
+        LogSliceValidCase { term: 10, prev: id_at(123, 5), entries: [entry_at(234, 6)], not_ok: true },
+        LogSliceValidCase { term: 10, prev: id_at(123, 5), entries: [entry_at(124, 6)], last: id_at(124, 6) },
+        // Inconsistent entries.
+        LogSliceValidCase { term: 10, prev: id_at(12, 2), entries: [entry_at(13, 2), entry_at(12, 2)], not_ok: true },
+        LogSliceValidCase { term: 10, prev: id_at(12, 2), entries: [entry_at(13, 2), entry_at(15, 2)], not_ok: true },
+        LogSliceValidCase { term: 10, prev: id_at(12, 2), entries: [entry_at(13, 2), entry_at(14, 1)], not_ok: true },
+        LogSliceValidCase { term: 10, prev: id_at(12, 2), entries: [entry_at(13, 2), entry_at(14, 3)], last: id_at(14, 3) },
+    ]
+    for tt in tests {
+        let s = LogSlice { term: tt.term, prev: tt.prev, entries: tt.entries.clone() }
+        assert s.valid().is_some() == tt.not_ok
+        if !tt.not_ok {
+            let last = s.last_entry_id()
+            assert last == tt.last
+            assert s.last_index() == last.index
+        }
+    }
+}

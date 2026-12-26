@@ -1,0 +1,225 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 storage_test.go.
+//
+// Go builds the store under test as `&MemoryStorage{ents: ents}`; `mem_with`
+// does the same. Go's `(value, err)` results are `Result`s here: `err_of`
+// reads the error and `ents_of` the entries (empty where Go returns nil).
+
+/// Go's `&MemoryStorage{ents: ents}`: `ents[0]` is the placeholder.
+priv fn mem_with(move ents: Vec<pact.pb.Entry>) -> MemoryStorage { MemoryStorage { ents: move ents } }
+
+/// The error of a `try`, or `.None` where Go's `err` is nil.
+priv fn err_of<T>(r: Result<T, StorageError>) -> Option<StorageError> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+/// The entries of a `try`, or none where Go returns `nil, err`.
+priv fn ents_of(r: Result<Vec<pact.pb.Entry>, StorageError>) -> Vec<pact.pb.Entry> {
+    match r {
+        .Ok(ents) => ents.clone(),
+        .Err(_) => [],
+    }
+}
+
+/// The term of a `try`, or zero where Go returns `0, err`.
+priv fn term_of(r: Result<u64, StorageError>) -> u64 {
+    match r {
+        .Ok(t) => t,
+        .Err(_) => 0,
+    }
+}
+
+@derive(Copy)
+priv struct StorageTermCase {
+    i: u64
+    werr: Option<StorageError>
+    wterm: u64
+}
+
+test "TestStorageTerm" {
+    let ents = index_terms(3, [3, 4, 5])
+    let tests: Vec<StorageTermCase> = [
+        StorageTermCase { i: 2, werr: .Some(.Compacted), wterm: 0 },
+        StorageTermCase { i: 3, werr: .None, wterm: 3 },
+        StorageTermCase { i: 4, werr: .None, wterm: 4 },
+        StorageTermCase { i: 5, werr: .None, wterm: 5 },
+        StorageTermCase { i: 6, werr: .Some(.Unavailable), wterm: 0 },
+    ]
+    for tt in tests {
+        let s = mem_with(ents.clone())
+        let r = try s.term(tt.i)
+        assert err_of(r) == tt.werr
+        assert term_of(r) == tt.wterm
+    }
+}
+
+priv struct StorageEntriesCase {
+    lo: u64
+    hi: u64
+    maxsize: u64
+    werr: Option<StorageError>
+    wentries: Vec<pact.pb.Entry>
+}
+
+test "TestStorageEntries" {
+    let ents = index_terms(3, [3, 4, 5, 6])
+    let s1 = ents[1].size()
+    let s2 = ents[2].size()
+    let s3 = ents[3].size()
+    let tests: Vec<StorageEntriesCase> = [
+        StorageEntriesCase { lo: 2, hi: 6, maxsize: std.u64.MAX, werr: .Some(.Compacted), wentries: [] },
+        StorageEntriesCase { lo: 3, hi: 4, maxsize: std.u64.MAX, werr: .Some(.Compacted), wentries: [] },
+        StorageEntriesCase { lo: 4, hi: 5, maxsize: std.u64.MAX, werr: .None, wentries: index_terms(4, [4]) },
+        StorageEntriesCase { lo: 4, hi: 6, maxsize: std.u64.MAX, werr: .None, wentries: index_terms(4, [4, 5]) },
+        StorageEntriesCase { lo: 4, hi: 7, maxsize: std.u64.MAX, werr: .None, wentries: index_terms(4, [4, 5, 6]) },
+        // even if maxsize is zero, the first entry should be returned
+        StorageEntriesCase { lo: 4, hi: 7, maxsize: 0, werr: .None, wentries: index_terms(4, [4]) },
+        // limit to 2
+        StorageEntriesCase { lo: 4, hi: 7, maxsize: s1 + s2, werr: .None, wentries: index_terms(4, [4, 5]) },
+        // limit to 2
+        StorageEntriesCase { lo: 4, hi: 7, maxsize: s1 + s2 + s3 / 2, werr: .None, wentries: index_terms(4, [4, 5]) },
+        StorageEntriesCase { lo: 4, hi: 7, maxsize: s1 + s2 + s3 - 1, werr: .None, wentries: index_terms(4, [4, 5]) },
+        // all
+        StorageEntriesCase { lo: 4, hi: 7, maxsize: s1 + s2 + s3, werr: .None, wentries: index_terms(4, [4, 5, 6]) },
+    ]
+    for tt in tests {
+        let s = mem_with(ents.clone())
+        let r = try s.entries(tt.lo, tt.hi, tt.maxsize)
+        assert err_of(r) == tt.werr
+        assert ents_of(r) == tt.wentries
+    }
+}
+
+test "TestStorageLastIndex" {
+    let s = mem_with(index_terms(3, [3, 4, 5]))
+    assert s.last_index() == 5
+
+    s.append(index_terms(6, [5]))
+    assert s.last_index() == 6
+}
+
+test "TestStorageFirstIndex" {
+    let s = mem_with(index_terms(3, [3, 4, 5]))
+    assert s.first_index() == 4
+
+    s.compact(4)?
+    assert s.first_index() == 5
+}
+
+@derive(Copy)
+priv struct StorageCompactCase {
+    i: u64
+    werr: Option<StorageError>
+    windex: u64
+    wterm: u64
+    wlen: u64
+}
+
+test "TestStorageCompact" {
+    let ents = index_terms(3, [3, 4, 5])
+    let tests: Vec<StorageCompactCase> = [
+        StorageCompactCase { i: 2, werr: .Some(.Compacted), windex: 3, wterm: 3, wlen: 3 },
+        StorageCompactCase { i: 3, werr: .Some(.Compacted), windex: 3, wterm: 3, wlen: 3 },
+        StorageCompactCase { i: 4, werr: .None, windex: 4, wterm: 4, wlen: 2 },
+        StorageCompactCase { i: 5, werr: .None, windex: 5, wterm: 5, wlen: 1 },
+    ]
+    for tt in tests {
+        let s = mem_with(ents.clone())
+        let r = try s.compact(tt.i)
+        assert err_of(r) == tt.werr
+        assert s.ents[0].index() == tt.windex
+        assert s.ents[0].term() == tt.wterm
+        assert s.ents.len() == tt.wlen
+    }
+}
+
+test "TestStorageCreateSnapshot" {
+    let ents = index_terms(3, [3, 4, 5])
+    let cs = pact.pb.ConfState { voters: [1, 2, 3] }
+    let data: Vec<u8> = b"data"
+    // Both rows expect no error and a snapshot at (i, i).
+    let tests: Vec<u64> = [4, 5]
+    for i in tests {
+        let wsnap = pact.pb.Snapshot {
+            data: .Some(data.clone())
+            metadata: .Some(pact.pb.SnapshotMetadata {
+                index: .Some(i)
+                term: .Some(i)
+                conf_state: .Some(pact.pb.ConfState { voters: [1, 2, 3] })
+            })
+        }
+        let s = mem_with(ents.clone())
+        let r = try s.create_snapshot(i, .Some(cs.clone()), .Some(data.clone()))
+        assert err_of(r) is .None
+        let .Ok(snap) = r else { return }
+        assert snap == wsnap
+    }
+}
+
+priv struct StorageAppendCase {
+    entries: Vec<pact.pb.Entry>
+    wentries: Vec<pact.pb.Entry>
+}
+
+test "TestStorageAppend" {
+    let ents = index_terms(3, [3, 4, 5])
+    // Go's `werr` is nil in every row: `append` cannot fail here.
+    let tests: Vec<StorageAppendCase> = [
+        StorageAppendCase { entries: index_terms(1, [1, 2]), wentries: index_terms(3, [3, 4, 5]) },
+        StorageAppendCase { entries: index_terms(3, [3, 4, 5]), wentries: index_terms(3, [3, 4, 5]) },
+        StorageAppendCase { entries: index_terms(3, [3, 6, 6]), wentries: index_terms(3, [3, 6, 6]) },
+        StorageAppendCase { entries: index_terms(3, [3, 4, 5, 5]), wentries: index_terms(3, [3, 4, 5, 5]) },
+        // Truncate incoming entries, truncate the existing entries and append.
+        StorageAppendCase { entries: index_terms(2, [3, 3, 5]), wentries: index_terms(3, [3, 5]) },
+        // Truncate the existing entries and append.
+        StorageAppendCase { entries: index_terms(4, [5]), wentries: index_terms(3, [3, 5]) },
+        // Direct append.
+        StorageAppendCase { entries: index_terms(6, [5]), wentries: index_terms(3, [3, 4, 5, 5]) },
+    ]
+    for tt in tests {
+        let s = mem_with(ents.clone())
+        s.append(tt.entries)
+        assert s.ents == tt.wentries
+    }
+}
+
+priv fn snap_with_conf(index: Option<u64>, term: Option<u64>) -> pact.pb.Snapshot {
+    let data: Vec<u8> = b"data"
+    pact.pb.Snapshot {
+        data: .Some(move data)
+        metadata: .Some(pact.pb.SnapshotMetadata {
+            index
+            term
+            conf_state: .Some(pact.pb.ConfState { voters: [1, 2, 3] })
+        })
+    }
+}
+
+/// Applies the snapshots in order and returns the last error, as the Go test
+/// does.
+priv fn apply_all(snapshots: Vec<pact.pb.Snapshot>) -> Option<StorageError> {
+    let s = MemoryStorage.new()
+    let err: Option<StorageError> = .None
+    for sn in snapshots {
+        let r = try s.apply_snapshot(sn)
+        err = err_of(r)
+    }
+    err
+}
+
+test "TestStorageApplySnapshot normal case" {
+    assert apply_all([snap_with_conf(.Some(4), .Some(4))]) is .None
+}
+
+test "TestStorageApplySnapshot snapshot out of date" {
+    let err = apply_all([snap_with_conf(.Some(4), .Some(4)), snap_with_conf(.Some(3), .Some(3))])
+    assert err == .Some(StorageError.SnapOutOfDate)
+}
+
+test "TestStorageApplySnapshot bootstrap with confState" {
+    assert apply_all([snap_with_conf(.None, .None)]) is .None
+}
