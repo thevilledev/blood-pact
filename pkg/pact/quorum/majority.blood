@@ -75,6 +75,7 @@ pub fn MajorityConfig.to_str(c: MajorityConfig) -> str {
     out
 }
 
+@derive(Copy)
 priv struct Tup {
     id: u64
     idx: u64
