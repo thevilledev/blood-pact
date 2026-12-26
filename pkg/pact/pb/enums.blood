@@ -1,0 +1,211 @@
+namespace pact.pb
+
+// The enums of etcd's `raftpb/raft.proto`. Variant names keep etcd's spelling
+// (`MsgApp`, `EntryConfChange`, ...) because the data-driven tests print them.
+//
+// protobuf-go treats every enum as open: a number it does not know decodes
+// into the field unchanged and encodes back the same. `Unknown(i32)` keeps
+// that behaviour.
+
+/// What an `Entry` carries.
+@derive(Copy, Eq, Hash)
+pub enum EntryType {
+    EntryNormal
+    /// `data` is an encoded `ConfChange`.
+    EntryConfChange
+    /// `data` is an encoded `ConfChangeV2`.
+    EntryConfChangeV2
+    Unknown(i32)
+}
+
+const ENTRY_TYPES: [EntryType; 3] = [.EntryNormal, .EntryConfChange, .EntryConfChangeV2]
+const ENTRY_TYPE_NAMES: [str; 3] = ["EntryNormal", "EntryConfChange", "EntryConfChangeV2"]
+
+pub fn EntryType.to_i32(t: EntryType) -> i32 {
+    match t {
+        .EntryNormal => 0,
+        .EntryConfChange => 1,
+        .EntryConfChangeV2 => 2,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn EntryType.from_i32(v: i32) -> EntryType {
+    if v >= 0 && v < 3 { ENTRY_TYPES[v.to_u64()] } else { .Unknown(v) }
+}
+
+/// The proto name, or the decimal number for a value the schema does not name.
+pub fn EntryType.name(t: EntryType) -> str {
+    enum_name(ENTRY_TYPE_NAMES, t.to_i32())
+}
+
+/// Every message a Raft node steps, sends or hands to its storage threads.
+@derive(Copy, Eq, Hash)
+pub enum MessageType {
+    MsgHup
+    MsgBeat
+    MsgProp
+    MsgApp
+    MsgAppResp
+    MsgVote
+    MsgVoteResp
+    MsgSnap
+    MsgHeartbeat
+    MsgHeartbeatResp
+    MsgUnreachable
+    MsgSnapStatus
+    MsgCheckQuorum
+    MsgTransferLeader
+    MsgTimeoutNow
+    MsgReadIndex
+    MsgReadIndexResp
+    MsgPreVote
+    MsgPreVoteResp
+    MsgStorageAppend
+    MsgStorageAppendResp
+    MsgStorageApply
+    MsgStorageApplyResp
+    MsgForgetLeader
+    Unknown(i32)
+}
+
+/// How many message types the schema names.
+pub const MESSAGE_TYPE_COUNT: u64 = 24
+
+const MESSAGE_TYPES: [MessageType; 24] = [
+    .MsgHup, .MsgBeat, .MsgProp, .MsgApp, .MsgAppResp, .MsgVote, .MsgVoteResp, .MsgSnap,
+    .MsgHeartbeat, .MsgHeartbeatResp, .MsgUnreachable, .MsgSnapStatus, .MsgCheckQuorum,
+    .MsgTransferLeader, .MsgTimeoutNow, .MsgReadIndex, .MsgReadIndexResp, .MsgPreVote,
+    .MsgPreVoteResp, .MsgStorageAppend, .MsgStorageAppendResp, .MsgStorageApply,
+    .MsgStorageApplyResp, .MsgForgetLeader,
+]
+
+const MESSAGE_TYPE_NAMES: [str; 24] = [
+    "MsgHup", "MsgBeat", "MsgProp", "MsgApp", "MsgAppResp", "MsgVote", "MsgVoteResp", "MsgSnap",
+    "MsgHeartbeat", "MsgHeartbeatResp", "MsgUnreachable", "MsgSnapStatus", "MsgCheckQuorum",
+    "MsgTransferLeader", "MsgTimeoutNow", "MsgReadIndex", "MsgReadIndexResp", "MsgPreVote",
+    "MsgPreVoteResp", "MsgStorageAppend", "MsgStorageAppendResp", "MsgStorageApply",
+    "MsgStorageApplyResp", "MsgForgetLeader",
+]
+
+pub fn MessageType.to_i32(t: MessageType) -> i32 {
+    match t {
+        .MsgHup => 0,
+        .MsgBeat => 1,
+        .MsgProp => 2,
+        .MsgApp => 3,
+        .MsgAppResp => 4,
+        .MsgVote => 5,
+        .MsgVoteResp => 6,
+        .MsgSnap => 7,
+        .MsgHeartbeat => 8,
+        .MsgHeartbeatResp => 9,
+        .MsgUnreachable => 10,
+        .MsgSnapStatus => 11,
+        .MsgCheckQuorum => 12,
+        .MsgTransferLeader => 13,
+        .MsgTimeoutNow => 14,
+        .MsgReadIndex => 15,
+        .MsgReadIndexResp => 16,
+        .MsgPreVote => 17,
+        .MsgPreVoteResp => 18,
+        .MsgStorageAppend => 19,
+        .MsgStorageAppendResp => 20,
+        .MsgStorageApply => 21,
+        .MsgStorageApplyResp => 22,
+        .MsgForgetLeader => 23,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn MessageType.from_i32(v: i32) -> MessageType {
+    if v >= 0 && v < 24 { MESSAGE_TYPES[v.to_u64()] } else { .Unknown(v) }
+}
+
+/// The proto name, or the decimal number for a value the schema does not name.
+pub fn MessageType.name(t: MessageType) -> str {
+    enum_name(MESSAGE_TYPE_NAMES, t.to_i32())
+}
+
+/// How a `ConfChangeV2` uses joint consensus.
+@derive(Copy, Eq, Hash)
+pub enum ConfChangeTransition {
+    /// The simple protocol when possible, otherwise `JointImplicit`.
+    ConfChangeTransitionAuto
+    /// Joint consensus, left automatically.
+    ConfChangeTransitionJointImplicit
+    /// Joint consensus, left when the application proposes an empty change.
+    ConfChangeTransitionJointExplicit
+    Unknown(i32)
+}
+
+const TRANSITIONS: [ConfChangeTransition; 3] = [
+    .ConfChangeTransitionAuto, .ConfChangeTransitionJointImplicit, .ConfChangeTransitionJointExplicit,
+]
+const TRANSITION_NAMES: [str; 3] = [
+    "ConfChangeTransitionAuto", "ConfChangeTransitionJointImplicit", "ConfChangeTransitionJointExplicit",
+]
+
+pub fn ConfChangeTransition.to_i32(t: ConfChangeTransition) -> i32 {
+    match t {
+        .ConfChangeTransitionAuto => 0,
+        .ConfChangeTransitionJointImplicit => 1,
+        .ConfChangeTransitionJointExplicit => 2,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn ConfChangeTransition.from_i32(v: i32) -> ConfChangeTransition {
+    if v >= 0 && v < 3 { TRANSITIONS[v.to_u64()] } else { .Unknown(v) }
+}
+
+/// The proto name, or the decimal number for a value the schema does not name.
+pub fn ConfChangeTransition.name(t: ConfChangeTransition) -> str {
+    enum_name(TRANSITION_NAMES, t.to_i32())
+}
+
+/// One membership operation.
+@derive(Copy, Eq, Hash)
+pub enum ConfChangeType {
+    ConfChangeAddNode
+    ConfChangeRemoveNode
+    ConfChangeUpdateNode
+    ConfChangeAddLearnerNode
+    Unknown(i32)
+}
+
+const CHANGE_TYPES: [ConfChangeType; 4] = [
+    .ConfChangeAddNode, .ConfChangeRemoveNode, .ConfChangeUpdateNode, .ConfChangeAddLearnerNode,
+]
+const CHANGE_TYPE_NAMES: [str; 4] = [
+    "ConfChangeAddNode", "ConfChangeRemoveNode", "ConfChangeUpdateNode", "ConfChangeAddLearnerNode",
+]
+
+pub fn ConfChangeType.to_i32(t: ConfChangeType) -> i32 {
+    match t {
+        .ConfChangeAddNode => 0,
+        .ConfChangeRemoveNode => 1,
+        .ConfChangeUpdateNode => 2,
+        .ConfChangeAddLearnerNode => 3,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn ConfChangeType.from_i32(v: i32) -> ConfChangeType {
+    if v >= 0 && v < 4 { CHANGE_TYPES[v.to_u64()] } else { .Unknown(v) }
+}
+
+/// The proto name, or the decimal number for a value the schema does not name.
+pub fn ConfChangeType.name(t: ConfChangeType) -> str {
+    enum_name(CHANGE_TYPE_NAMES, t.to_i32())
+}
+
+/// protobuf-go's `Enum.String()`: the name, or the number in decimal.
+priv fn enum_name(names: [str], v: i32) -> str {
+    if v >= 0 && v.to_u64() < names.len() {
+        return names[v.to_u64()].clone()
+    }
+    let out: str = ""
+    std.text.push_i64(mut out, v.to_i64())
+    out
+}

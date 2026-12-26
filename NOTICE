@@ -1,0 +1,11 @@
+Blood Pact
+Copyright 2026 The Blood Pact Authors
+
+This product is a port of, and includes test data from, etcd-io/raft
+(https://github.com/etcd-io/raft), Copyright The etcd Authors, licensed
+under the Apache License, Version 2.0.
+
+  - pkg/pact and its sub-packages are derived from etcd-io/raft v3.7.0
+    (commit b867cf13f6bc0dae21204302df97bc2355c3af55).
+  - testdata/etcd is copied unmodified from the same commit; see
+    testdata/etcd/PROVENANCE.md.

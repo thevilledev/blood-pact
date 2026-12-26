@@ -1,0 +1,28 @@
+namespace pact.pb
+
+test "getters return proto defaults for absent fields" {
+    let e = Entry {}
+    assert e.term() == 0
+    assert e.index() == 0
+    assert e.kind() == .EntryNormal
+    assert e.data().len() == 0
+    let m = Message { term: .Some(3), reject: .Some(true) }
+    assert m.term() == 3
+    assert m.reject()
+    assert m.kind() == .MsgHup
+}
+
+test "enum numbers round-trip and unknown values survive" {
+    for v in 0..24 {
+        let n: i32 = v.to_i32()
+        assert MessageType.from_i32(n).to_i32() == n
+    }
+    assert MessageType.from_i32(3) == .MsgApp
+    assert MessageType.from_i32(23).name() == "MsgForgetLeader"
+    assert MessageType.from_i32(99) == .Unknown(99)
+    assert MessageType.from_i32(99).name() == "99"
+    assert MessageType.from_i32(-1).name() == "-1"
+    assert EntryType.from_i32(2).name() == "EntryConfChangeV2"
+    assert ConfChangeType.from_i32(3).name() == "ConfChangeAddLearnerNode"
+    assert ConfChangeTransition.from_i32(1).name() == "ConfChangeTransitionJointImplicit"
+}

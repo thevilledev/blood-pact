@@ -1,0 +1,4 @@
+namespace pact
+
+/// The absence of a node: no leader, no vote.
+pub const NONE: u64 = 0

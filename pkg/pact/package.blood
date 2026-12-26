@@ -1,0 +1,12 @@
+/// `pact`: the Raft consensus core, a port of etcd-io/raft's `RawNode`.
+/// Pure Blood: no capabilities, no FFI and no I/O.
+Package {
+    name: "pact"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    batches: [
+        Batch { name: "pact", include: ["pkg/pact/*.blood"], exclude: ["pkg/pact/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/pact/*_tests.blood"] }
+    ]
+}

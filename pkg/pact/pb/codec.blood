@@ -1,0 +1,490 @@
+namespace pact.pb
+
+// Wire codecs for the `raftpb` messages, byte-compatible with protoc-gen-go:
+//
+//   - known fields are written in field-number order, then unknown fields;
+//   - an optional field is written only when it is present, even if zero;
+//   - `repeated uint64` is not packed (proto2); the decoder accepts both forms;
+//   - enums are int32 varints, sign-extended to ten bytes when negative.
+//
+// `size()` is the exact encoded length, equal to Go's `proto.Size`. Raft's
+// batching limits are defined on it, so it is computed without encoding.
+//
+// A known field number that arrives with the wrong wire type is kept as an
+// unknown field, as protobuf-go does.
+
+// --- size helpers ------------------------------------------------------------
+
+@inline
+priv fn sz_u64(field: u32, v: Option<u64>) -> u64 {
+    if v is .Some(x) { proto.size_tag(field) + proto.size_varint(x) } else { 0 }
+}
+
+@inline
+priv fn sz_bool(field: u32, v: Option<bool>) -> u64 {
+    if v is .Some(_) { proto.size_tag(field) + 1 } else { 0 }
+}
+
+@inline
+priv fn sz_bytes(field: u32, v: Option<Vec<u8>>) -> u64 {
+    if v is .Some(b) { proto.size_ld(field, b.len()) } else { 0 }
+}
+
+@inline
+priv fn sz_enum(field: u32, v: i32) -> u64 {
+    proto.size_tag(field) + proto.size_i32(v)
+}
+
+priv fn sz_repeated_u64(field: u32, vs: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for v in vs {
+        n += proto.size_tag(field) + proto.size_varint(v)
+    }
+    n
+}
+
+// --- Entry -------------------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(e)`.
+pub fn Entry.size(e: Entry) -> u64 {
+    let n: u64 = e.unknown.len()
+    if e.kind is .Some(k) { n += sz_enum(1, k.to_i32()) }
+    n += sz_u64(2, e.term)
+    n += sz_u64(3, e.index)
+    n += sz_bytes(4, e.data)
+    n
+}
+
+pub fn Entry.encode_into(e: Entry, mut w: proto.Writer) {
+    if e.kind is .Some(k) { w.present_enum_i32(1, k.to_i32()) }
+    if e.term is .Some(v) { w.present_uint64(2, v) }
+    if e.index is .Some(v) { w.present_uint64(3, v) }
+    if e.data is .Some(d) { w.present_bytes(4, d) }
+    w.unknown_fields(e.unknown)
+}
+
+pub fn Entry.encode(e: Entry) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(e.size())
+    e.encode_into(mut w)
+    w.finish()
+}
+
+pub fn Entry.decode(data: [u8], opts: proto.Options) -> Entry fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    Entry.merge_reader(Entry {}, mut r, data)?
+}
+
+pub fn Entry.merge_reader(move e: Entry, mut r: proto.Reader, data: [u8]) -> Entry fails { proto.Error } {
+    let out: Entry = e
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => out.kind = .Some(EntryType.from_i32(r.enum_i32(data, f)?)),
+            2 if f.wire() is .Varint => out.term = .Some(r.uint64(data, f)?),
+            3 if f.wire() is .Varint => out.index = .Some(r.uint64(data, f)?),
+            4 if f.wire() is .LengthDelimited => out.data = .Some(r.bytes(data, f)?),
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}
+
+// --- ConfState ---------------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(cs)`.
+pub fn ConfState.size(cs: ConfState) -> u64 {
+    let n: u64 = cs.unknown.len()
+    n += sz_repeated_u64(1, cs.voters)
+    n += sz_repeated_u64(2, cs.learners)
+    n += sz_repeated_u64(3, cs.voters_outgoing)
+    n += sz_repeated_u64(4, cs.learners_next)
+    n += sz_bool(5, cs.auto_leave)
+    n
+}
+
+pub fn ConfState.encode_into(cs: ConfState, mut w: proto.Writer) {
+    for v in cs.voters { w.present_uint64(1, v) }
+    for v in cs.learners { w.present_uint64(2, v) }
+    for v in cs.voters_outgoing { w.present_uint64(3, v) }
+    for v in cs.learners_next { w.present_uint64(4, v) }
+    if cs.auto_leave is .Some(b) { w.present_bool(5, b) }
+    w.unknown_fields(cs.unknown)
+}
+
+pub fn ConfState.encode(cs: ConfState) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(cs.size())
+    cs.encode_into(mut w)
+    w.finish()
+}
+
+pub fn ConfState.decode(data: [u8], opts: proto.Options) -> ConfState fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ConfState.merge_reader(ConfState {}, mut r, data)?
+}
+
+pub fn ConfState.merge_reader(move cs: ConfState, mut r: proto.Reader, data: [u8]) -> ConfState fails { proto.Error } {
+    let out: ConfState = cs
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint | .LengthDelimited => r.read_repeated_uint64(data, f, mut out.voters)?,
+            2 if f.wire() is .Varint | .LengthDelimited => r.read_repeated_uint64(data, f, mut out.learners)?,
+            3 if f.wire() is .Varint | .LengthDelimited => r.read_repeated_uint64(data, f, mut out.voters_outgoing)?,
+            4 if f.wire() is .Varint | .LengthDelimited => r.read_repeated_uint64(data, f, mut out.learners_next)?,
+            5 if f.wire() is .Varint => out.auto_leave = .Some(r.bool(data, f)?),
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}
+
+// --- SnapshotMetadata --------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(m)`.
+pub fn SnapshotMetadata.size(m: SnapshotMetadata) -> u64 {
+    let n: u64 = m.unknown.len()
+    if m.conf_state is .Some(cs) { n += proto.size_ld(1, cs.size()) }
+    n += sz_u64(2, m.index)
+    n += sz_u64(3, m.term)
+    n
+}
+
+pub fn SnapshotMetadata.encode_into(m: SnapshotMetadata, mut w: proto.Writer) {
+    if m.conf_state is .Some(cs) {
+        let at = w.begin_message(1)
+        cs.encode_into(mut w)
+        w.end_message(1, at)
+    }
+    if m.index is .Some(v) { w.present_uint64(2, v) }
+    if m.term is .Some(v) { w.present_uint64(3, v) }
+    w.unknown_fields(m.unknown)
+}
+
+pub fn SnapshotMetadata.encode(m: SnapshotMetadata) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(m.size())
+    m.encode_into(mut w)
+    w.finish()
+}
+
+pub fn SnapshotMetadata.decode(data: [u8], opts: proto.Options) -> SnapshotMetadata fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    SnapshotMetadata.merge_reader(SnapshotMetadata {}, mut r, data)?
+}
+
+pub fn SnapshotMetadata.merge_reader(move m: SnapshotMetadata, mut r: proto.Reader, data: [u8]) -> SnapshotMetadata fails { proto.Error } {
+    let out: SnapshotMetadata = m
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let cur: ConfState = if out.conf_state is .Some(cs) { cs.clone() } else { ConfState {} }
+                out.conf_state = .Some(ConfState.merge_reader(move cur, mut sub, data)?)
+            },
+            2 if f.wire() is .Varint => out.index = .Some(r.uint64(data, f)?),
+            3 if f.wire() is .Varint => out.term = .Some(r.uint64(data, f)?),
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}
+
+// --- Snapshot ----------------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(s)`.
+pub fn Snapshot.size(s: Snapshot) -> u64 {
+    let n: u64 = s.unknown.len()
+    n += sz_bytes(1, s.data)
+    if s.metadata is .Some(m) { n += proto.size_ld(2, m.size()) }
+    n
+}
+
+pub fn Snapshot.encode_into(s: Snapshot, mut w: proto.Writer) {
+    if s.data is .Some(d) { w.present_bytes(1, d) }
+    if s.metadata is .Some(m) {
+        let at = w.begin_message(2)
+        m.encode_into(mut w)
+        w.end_message(2, at)
+    }
+    w.unknown_fields(s.unknown)
+}
+
+pub fn Snapshot.encode(s: Snapshot) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(s.size())
+    s.encode_into(mut w)
+    w.finish()
+}
+
+pub fn Snapshot.decode(data: [u8], opts: proto.Options) -> Snapshot fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    Snapshot.merge_reader(Snapshot {}, mut r, data)?
+}
+
+pub fn Snapshot.merge_reader(move s: Snapshot, mut r: proto.Reader, data: [u8]) -> Snapshot fails { proto.Error } {
+    let out: Snapshot = s
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => out.data = .Some(r.bytes(data, f)?),
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let cur: SnapshotMetadata = if out.metadata is .Some(m) { m.clone() } else { SnapshotMetadata {} }
+                out.metadata = .Some(SnapshotMetadata.merge_reader(move cur, mut sub, data)?)
+            },
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}
+
+// --- Message -----------------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(m)`.
+pub fn Message.size(m: Message) -> u64 {
+    let n: u64 = m.unknown.len()
+    if m.kind is .Some(k) { n += sz_enum(1, k.to_i32()) }
+    n += sz_u64(2, m.to)
+    n += sz_u64(3, m.from)
+    n += sz_u64(4, m.term)
+    n += sz_u64(5, m.log_term)
+    n += sz_u64(6, m.index)
+    for e in m.entries { n += proto.size_ld(7, e.size()) }
+    n += sz_u64(8, m.commit)
+    if m.snapshot is .Some(s) { n += proto.size_ld(9, s.size()) }
+    n += sz_bool(10, m.reject)
+    n += sz_u64(11, m.reject_hint)
+    n += sz_bytes(12, m.context)
+    n += sz_u64(13, m.vote)
+    for r in m.responses { n += proto.size_ld(14, r.size()) }
+    n
+}
+
+pub fn Message.encode_into(m: Message, mut w: proto.Writer) {
+    if m.kind is .Some(k) { w.present_enum_i32(1, k.to_i32()) }
+    if m.to is .Some(v) { w.present_uint64(2, v) }
+    if m.from is .Some(v) { w.present_uint64(3, v) }
+    if m.term is .Some(v) { w.present_uint64(4, v) }
+    if m.log_term is .Some(v) { w.present_uint64(5, v) }
+    if m.index is .Some(v) { w.present_uint64(6, v) }
+    for e in m.entries {
+        let at = w.begin_message(7)
+        e.encode_into(mut w)
+        w.end_message(7, at)
+    }
+    if m.commit is .Some(v) { w.present_uint64(8, v) }
+    if m.snapshot is .Some(s) {
+        let at = w.begin_message(9)
+        s.encode_into(mut w)
+        w.end_message(9, at)
+    }
+    if m.reject is .Some(b) { w.present_bool(10, b) }
+    if m.reject_hint is .Some(v) { w.present_uint64(11, v) }
+    if m.context is .Some(c) { w.present_bytes(12, c) }
+    if m.vote is .Some(v) { w.present_uint64(13, v) }
+    for r in m.responses {
+        let at = w.begin_message(14)
+        r.encode_into(mut w)
+        w.end_message(14, at)
+    }
+    w.unknown_fields(m.unknown)
+}
+
+pub fn Message.encode(m: Message) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(m.size())
+    m.encode_into(mut w)
+    w.finish()
+}
+
+pub fn Message.decode(data: [u8], opts: proto.Options) -> Message fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    Message.merge_reader(Message {}, mut r, data)?
+}
+
+pub fn Message.merge_reader(move m: Message, mut r: proto.Reader, data: [u8]) -> Message fails { proto.Error } {
+    let out: Message = m
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => out.kind = .Some(MessageType.from_i32(r.enum_i32(data, f)?)),
+            2 if f.wire() is .Varint => out.to = .Some(r.uint64(data, f)?),
+            3 if f.wire() is .Varint => out.from = .Some(r.uint64(data, f)?),
+            4 if f.wire() is .Varint => out.term = .Some(r.uint64(data, f)?),
+            5 if f.wire() is .Varint => out.log_term = .Some(r.uint64(data, f)?),
+            6 if f.wire() is .Varint => out.index = .Some(r.uint64(data, f)?),
+            7 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                out.entries.push(Entry.merge_reader(Entry {}, mut sub, data)?)
+            },
+            8 if f.wire() is .Varint => out.commit = .Some(r.uint64(data, f)?),
+            9 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let cur: Snapshot = if out.snapshot is .Some(s) { s.clone() } else { Snapshot {} }
+                out.snapshot = .Some(Snapshot.merge_reader(move cur, mut sub, data)?)
+            },
+            10 if f.wire() is .Varint => out.reject = .Some(r.bool(data, f)?),
+            11 if f.wire() is .Varint => out.reject_hint = .Some(r.uint64(data, f)?),
+            12 if f.wire() is .LengthDelimited => out.context = .Some(r.bytes(data, f)?),
+            13 if f.wire() is .Varint => out.vote = .Some(r.uint64(data, f)?),
+            14 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                out.responses.push(Message.merge_reader(Message {}, mut sub, data)?)
+            },
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}
+
+// --- HardState ---------------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(h)`.
+pub fn HardState.size(h: HardState) -> u64 {
+    h.unknown.len() + sz_u64(1, h.term) + sz_u64(2, h.vote) + sz_u64(3, h.commit)
+}
+
+pub fn HardState.encode_into(h: HardState, mut w: proto.Writer) {
+    if h.term is .Some(v) { w.present_uint64(1, v) }
+    if h.vote is .Some(v) { w.present_uint64(2, v) }
+    if h.commit is .Some(v) { w.present_uint64(3, v) }
+    w.unknown_fields(h.unknown)
+}
+
+pub fn HardState.encode(h: HardState) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(h.size())
+    h.encode_into(mut w)
+    w.finish()
+}
+
+pub fn HardState.decode(data: [u8], opts: proto.Options) -> HardState fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    let out = HardState {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => out.term = .Some(r.uint64(data, f)?),
+            2 if f.wire() is .Varint => out.vote = .Some(r.uint64(data, f)?),
+            3 if f.wire() is .Varint => out.commit = .Some(r.uint64(data, f)?),
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}
+
+// --- ConfChange --------------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(c)`.
+pub fn ConfChange.size(c: ConfChange) -> u64 {
+    let n: u64 = c.unknown.len()
+    n += sz_u64(1, c.id)
+    if c.kind is .Some(k) { n += sz_enum(2, k.to_i32()) }
+    n += sz_u64(3, c.node_id)
+    n += sz_bytes(4, c.context)
+    n
+}
+
+pub fn ConfChange.encode_into(c: ConfChange, mut w: proto.Writer) {
+    if c.id is .Some(v) { w.present_uint64(1, v) }
+    if c.kind is .Some(k) { w.present_enum_i32(2, k.to_i32()) }
+    if c.node_id is .Some(v) { w.present_uint64(3, v) }
+    if c.context is .Some(x) { w.present_bytes(4, x) }
+    w.unknown_fields(c.unknown)
+}
+
+pub fn ConfChange.encode(c: ConfChange) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(c.size())
+    c.encode_into(mut w)
+    w.finish()
+}
+
+pub fn ConfChange.decode(data: [u8], opts: proto.Options) -> ConfChange fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    let out = ConfChange {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => out.id = .Some(r.uint64(data, f)?),
+            2 if f.wire() is .Varint => out.kind = .Some(ConfChangeType.from_i32(r.enum_i32(data, f)?)),
+            3 if f.wire() is .Varint => out.node_id = .Some(r.uint64(data, f)?),
+            4 if f.wire() is .LengthDelimited => out.context = .Some(r.bytes(data, f)?),
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}
+
+// --- ConfChangeSingle --------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(c)`.
+pub fn ConfChangeSingle.size(c: ConfChangeSingle) -> u64 {
+    let n: u64 = c.unknown.len()
+    if c.kind is .Some(k) { n += sz_enum(1, k.to_i32()) }
+    n += sz_u64(2, c.node_id)
+    n
+}
+
+pub fn ConfChangeSingle.encode_into(c: ConfChangeSingle, mut w: proto.Writer) {
+    if c.kind is .Some(k) { w.present_enum_i32(1, k.to_i32()) }
+    if c.node_id is .Some(v) { w.present_uint64(2, v) }
+    w.unknown_fields(c.unknown)
+}
+
+pub fn ConfChangeSingle.encode(c: ConfChangeSingle) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(c.size())
+    c.encode_into(mut w)
+    w.finish()
+}
+
+pub fn ConfChangeSingle.decode(data: [u8], opts: proto.Options) -> ConfChangeSingle fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    ConfChangeSingle.merge_reader(ConfChangeSingle {}, mut r, data)?
+}
+
+pub fn ConfChangeSingle.merge_reader(move c: ConfChangeSingle, mut r: proto.Reader, data: [u8]) -> ConfChangeSingle fails { proto.Error } {
+    let out: ConfChangeSingle = c
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => out.kind = .Some(ConfChangeType.from_i32(r.enum_i32(data, f)?)),
+            2 if f.wire() is .Varint => out.node_id = .Some(r.uint64(data, f)?),
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}
+
+// --- ConfChangeV2 ------------------------------------------------------------
+
+/// The exact encoded length, Go's `proto.Size(c)`.
+pub fn ConfChangeV2.size(c: ConfChangeV2) -> u64 {
+    let n: u64 = c.unknown.len()
+    if c.transition is .Some(t) { n += sz_enum(1, t.to_i32()) }
+    for s in c.changes { n += proto.size_ld(2, s.size()) }
+    n += sz_bytes(3, c.context)
+    n
+}
+
+pub fn ConfChangeV2.encode_into(c: ConfChangeV2, mut w: proto.Writer) {
+    if c.transition is .Some(t) { w.present_enum_i32(1, t.to_i32()) }
+    for s in c.changes {
+        let at = w.begin_message(2)
+        s.encode_into(mut w)
+        w.end_message(2, at)
+    }
+    if c.context is .Some(x) { w.present_bytes(3, x) }
+    w.unknown_fields(c.unknown)
+}
+
+pub fn ConfChangeV2.encode(c: ConfChangeV2) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(c.size())
+    c.encode_into(mut w)
+    w.finish()
+}
+
+pub fn ConfChangeV2.decode(data: [u8], opts: proto.Options) -> ConfChangeV2 fails { proto.Error } {
+    let r = proto.Reader.new(data, opts)?
+    let out = ConfChangeV2 {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => out.transition = .Some(ConfChangeTransition.from_i32(r.enum_i32(data, f)?)),
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                out.changes.push(ConfChangeSingle.merge_reader(ConfChangeSingle {}, mut sub, data)?)
+            },
+            3 if f.wire() is .LengthDelimited => out.context = .Some(r.bytes(data, f)?),
+            _ => r.keep_unknown(data, f, mut out.unknown)?,
+        }
+    }
+    out
+}

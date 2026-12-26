@@ -1,0 +1,11 @@
+/// `pact.pb`: hand-written proto2 codecs for etcd's `raftpb` messages.
+/// Pure Blood: no capabilities, no FFI and no I/O.
+Package {
+    name: "pact.pb"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "proto", source: .Blood, caps: [] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

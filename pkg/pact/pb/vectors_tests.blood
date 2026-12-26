@@ -1,0 +1,78 @@
+namespace pact.pb
+
+// Every vector in testdata/vectors/raftpb.txt was encoded by the real
+// etcd-io/raft v3.7.0 types (see interop/go/vectors). Each must decode,
+// encode back to the same bytes, and report the same size.
+
+const VECTORS: str = "testdata/vectors/raftpb.txt"
+
+/// Decodes `wire` as the message `name`, then returns its re-encoding and its
+/// computed size.
+priv fn reencode(name: str, wire: [u8]) -> (Vec<u8>, u64) fails { proto.Error, Malformed } {
+    let o = proto.Options.standard()
+    match name {
+        "Entry" => {
+            let m = Entry.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        "ConfState" => {
+            let m = ConfState.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        "SnapshotMetadata" => {
+            let m = SnapshotMetadata.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        "Snapshot" => {
+            let m = Snapshot.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        "Message" => {
+            let m = Message.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        "HardState" => {
+            let m = HardState.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        "ConfChange" => {
+            let m = ConfChange.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        "ConfChangeSingle" => {
+            let m = ConfChangeSingle.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        "ConfChangeV2" => {
+            let m = ConfChangeV2.decode(wire, o)?
+            (m.encode(), m.size())
+        },
+        _ => fail Malformed { at: 0 },
+    }
+}
+
+test "go vectors decode and re-encode byte for byte" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(VECTORS)?
+        let seen: u64 = 0
+        let bad: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let parts = line.split(" ")
+            assert parts.len() == 2
+            let wire: Vec<u8> = if parts[1] == "-" { [] } else { std.enc.hex_decode_vec(parts[1])? }
+            let got = reencode(parts[0], wire)?
+            seen += 1
+            if got.0 != wire || got.1 != wire.len() {
+                bad += 1
+                if bad <= 5 {
+                    dbg(line.clone())
+                    dbg(std.enc.hex_str(got.0))
+                    dbg(got.1)
+                }
+            }
+        }
+        assert bad == 0
+        assert seen == 1876
+    }
+}

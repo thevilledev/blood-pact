@@ -1,0 +1,184 @@
+namespace pact.pb
+
+// The messages of etcd's `raftpb/raft.proto` (proto2).
+//
+// etcd-io/raft v3.7.0 generates these with protoc-gen-go, so every `optional`
+// scalar is a pointer in Go: a field that was never set is absent from the
+// wire and from `proto.Size`, while a field set to zero is present. Raft's
+// batching limits are defined on that exact size, so presence is behaviour,
+// not just encoding. Each optional field here is therefore an `Option`, with a
+// same-named getter that returns the proto default, like Go's `GetX()`.
+//
+// `optional bytes` follows the same rule: `.None` is Go's nil slice (absent),
+// `.Some([])` is an empty non-nil slice (present, zero length).
+//
+// `unknown` keeps fields this schema does not name, in wire order, and writes
+// them back after the known fields, as protobuf-go does.
+
+/// One log entry.
+@derive(Eq)
+pub struct Entry {
+    pub term: Option<u64> = .None
+    pub index: Option<u64> = .None
+    /// etcd's `Type`.
+    pub kind: Option<EntryType> = .None
+    pub data: Option<Vec<u8>> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn Entry.term(e: Entry) -> u64 { e.term ?? 0 }
+pub fn Entry.index(e: Entry) -> u64 { e.index ?? 0 }
+pub fn Entry.kind(e: Entry) -> EntryType { e.kind ?? .EntryNormal }
+pub fn Entry.data(e: Entry) -> [u8] {
+    if e.data is .Some(d) { d.view_of() } else { [] }
+}
+
+/// The membership of a Raft group.
+@derive(Eq)
+pub struct ConfState {
+    /// The voters in the incoming config. If the config is not joint, the
+    /// outgoing config is empty.
+    pub voters: Vec<u64> = []
+    /// The learners in the incoming config.
+    pub learners: Vec<u64> = []
+    /// The voters in the outgoing config.
+    pub voters_outgoing: Vec<u64> = []
+    /// The nodes that become learners when the outgoing config is removed.
+    pub learners_next: Vec<u64> = []
+    /// If set, the config is joint and Raft leaves it as soon as that is safe.
+    pub auto_leave: Option<bool> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn ConfState.auto_leave(cs: ConfState) -> bool { cs.auto_leave ?? false }
+
+@derive(Eq)
+pub struct SnapshotMetadata {
+    pub conf_state: Option<ConfState> = .None
+    pub index: Option<u64> = .None
+    pub term: Option<u64> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn SnapshotMetadata.index(m: SnapshotMetadata) -> u64 { m.index ?? 0 }
+pub fn SnapshotMetadata.term(m: SnapshotMetadata) -> u64 { m.term ?? 0 }
+
+@derive(Eq)
+pub struct Snapshot {
+    pub data: Option<Vec<u8>> = .None
+    pub metadata: Option<SnapshotMetadata> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn Snapshot.data(s: Snapshot) -> [u8] {
+    if s.data is .Some(d) { d.view_of() } else { [] }
+}
+
+/// `GetMetadata().GetIndex()`: zero when there is no metadata.
+pub fn Snapshot.index(s: Snapshot) -> u64 {
+    if s.metadata is .Some(m) { m.index() } else { 0 }
+}
+
+/// `GetMetadata().GetTerm()`: zero when there is no metadata.
+pub fn Snapshot.term(s: Snapshot) -> u64 {
+    if s.metadata is .Some(m) { m.term() } else { 0 }
+}
+
+/// A Raft message. See etcd's `raft.proto` for what each field means for each
+/// message type.
+@derive(Eq)
+pub struct Message {
+    /// etcd's `Type`.
+    pub kind: Option<MessageType> = .None
+    pub to: Option<u64> = .None
+    pub from: Option<u64> = .None
+    pub term: Option<u64> = .None
+    pub log_term: Option<u64> = .None
+    pub index: Option<u64> = .None
+    pub entries: Vec<Entry> = []
+    pub commit: Option<u64> = .None
+    pub vote: Option<u64> = .None
+    pub snapshot: Option<Snapshot> = .None
+    pub reject: Option<bool> = .None
+    pub reject_hint: Option<u64> = .None
+    pub context: Option<Vec<u8>> = .None
+    /// For `MsgStorageAppend` and `MsgStorageApply`: what to deliver, and to
+    /// whom, once the work is durable.
+    pub responses: Vec<Message> = []
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn Message.kind(m: Message) -> MessageType { m.kind ?? .MsgHup }
+pub fn Message.to(m: Message) -> u64 { m.to ?? 0 }
+pub fn Message.from(m: Message) -> u64 { m.from ?? 0 }
+pub fn Message.term(m: Message) -> u64 { m.term ?? 0 }
+pub fn Message.log_term(m: Message) -> u64 { m.log_term ?? 0 }
+pub fn Message.index(m: Message) -> u64 { m.index ?? 0 }
+pub fn Message.commit(m: Message) -> u64 { m.commit ?? 0 }
+pub fn Message.vote(m: Message) -> u64 { m.vote ?? 0 }
+pub fn Message.reject(m: Message) -> bool { m.reject ?? false }
+pub fn Message.reject_hint(m: Message) -> u64 { m.reject_hint ?? 0 }
+pub fn Message.context(m: Message) -> [u8] {
+    if m.context is .Some(c) { c.view_of() } else { [] }
+}
+
+/// What a node must persist before it answers any message.
+@derive(Eq)
+pub struct HardState {
+    pub term: Option<u64> = .None
+    pub vote: Option<u64> = .None
+    pub commit: Option<u64> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn HardState.term(h: HardState) -> u64 { h.term ?? 0 }
+pub fn HardState.vote(h: HardState) -> u64 { h.vote ?? 0 }
+pub fn HardState.commit(h: HardState) -> u64 { h.commit ?? 0 }
+
+/// A single membership change, the original one-at-a-time protocol.
+@derive(Eq)
+pub struct ConfChange {
+    /// etcd's `Type`.
+    pub kind: Option<ConfChangeType> = .None
+    pub node_id: Option<u64> = .None
+    pub context: Option<Vec<u8>> = .None
+    /// Used only by etcd to thread a unique identifier through.
+    pub id: Option<u64> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn ConfChange.kind(c: ConfChange) -> ConfChangeType { c.kind ?? .ConfChangeAddNode }
+pub fn ConfChange.node_id(c: ConfChange) -> u64 { c.node_id ?? 0 }
+pub fn ConfChange.id(c: ConfChange) -> u64 { c.id ?? 0 }
+pub fn ConfChange.context(c: ConfChange) -> [u8] {
+    if c.context is .Some(x) { x.view_of() } else { [] }
+}
+
+/// One operation inside a `ConfChangeV2`.
+@derive(Eq)
+pub struct ConfChangeSingle {
+    /// etcd's `Type`.
+    pub kind: Option<ConfChangeType> = .None
+    pub node_id: Option<u64> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn ConfChangeSingle.kind(c: ConfChangeSingle) -> ConfChangeType { c.kind ?? .ConfChangeAddNode }
+pub fn ConfChangeSingle.node_id(c: ConfChangeSingle) -> u64 { c.node_id ?? 0 }
+
+/// A membership change that can carry several operations and use joint
+/// consensus.
+@derive(Eq)
+pub struct ConfChangeV2 {
+    pub transition: Option<ConfChangeTransition> = .None
+    pub changes: Vec<ConfChangeSingle> = []
+    pub context: Option<Vec<u8>> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn ConfChangeV2.transition(c: ConfChangeV2) -> ConfChangeTransition {
+    c.transition ?? .ConfChangeTransitionAuto
+}
+pub fn ConfChangeV2.context(c: ConfChangeV2) -> [u8] {
+    if c.context is .Some(x) { x.view_of() } else { [] }
+}

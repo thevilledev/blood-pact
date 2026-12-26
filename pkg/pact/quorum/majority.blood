@@ -1,0 +1,4 @@
+namespace pact.quorum
+
+/// The smallest number of voters that forms a majority of `n`.
+pub fn majority_of(n: u64) -> u64 { n / 2 + 1 }
