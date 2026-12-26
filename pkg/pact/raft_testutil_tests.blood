@@ -80,17 +80,9 @@ priv fn must_append_entry<S: Storage>(mut r: Raft<S>, move ents: Vec<pb.Entry>) 
     if !r.append_entry(move ents) { fatal("entry unexpectedly dropped") }
 }
 
-/// Go's `(*raft).loadState` (raft.go). The port's `Raft.load_state` is
-/// private to raft.blood, so tests that call it after construction use this
-/// copy.
-priv fn load_state<S: Storage>(mut r: Raft<S>, state: pb.HardState) {
-    if state.commit() < r.raft_log.committed || state.commit() > r.raft_log.last_index() {
-        fatal("${hex(r.id)} state.commit ${state.commit()} is out of range [${r.raft_log.committed}, ${r.raft_log.last_index()}]")
-    }
-    r.raft_log.committed = state.commit()
-    r.term = state.term()
-    r.vote = state.vote()
-}
+/// Go's `(*raft).loadState` (raft.go), in the free-function form the ported
+/// tests call.
+priv fn load_state<S: Storage>(mut r: Raft<S>, state: pb.HardState) { r.load_state(state) }
 
 /// Go's `setRandomizedElectionTimeout`: fixes the timeout where a test needs
 /// a certain value.

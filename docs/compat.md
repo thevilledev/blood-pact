@@ -31,7 +31,7 @@ State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 | Log, unstable log, storage | ported `log_test.go`, `log_unstable_test.go`, `storage_test.go`, `types_test.go`, `util_test.go` (48 tests) | proven |
 | The state machine prints what etcd prints for etcd's own scenarios: elections, pre-vote, check-quorum, replication, flow control, snapshots, conf changes v1 and v2, leader transfer, forget-leader, async storage writes, lease-based reads | etcd's 28 interaction files (558 cases), byte for byte, in `pkg/pact/testkit` | proven |
 | The same for random scenarios | differential test: scripts generated and recorded by `interop/go/oracle`, replayed by `tools/replay` | unproven |
-| etcd's unit tests of the state machine pass | port of `raft_paper_test.go`, `raft_flow_control_test.go`, `raft_snap_test.go`, `rawnode_test.go`, `raft_test.go` | unproven |
+| etcd's unit tests of the state machine pass | ports of `raft_test.go` (118 tests, `raft_p1`–`raft_p4_tests.blood`), `raft_paper_test.go` (26), `raft_flow_control_test.go` (3), `raft_snap_test.go` (5) and `rawnode_test.go` (12), one Blood test per Go test under the Go name. Not ported: benchmarks; 2 steps and 3 table rows where Go expects a panic; `node_test.go`, which tests the channel-based `Node` this port does not have | proven |
 | Safety (election safety, log matching, leader completeness, state machine safety) | model checking of an abstract model and refinement of the real core (M3) | unproven |
 
 ## Durability, transport, runtime
