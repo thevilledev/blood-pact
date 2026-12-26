@@ -880,6 +880,13 @@ priv fn Raft.step_leader<S: Storage>(mut r: Raft<S>, move msg: pb.Message) fails
                         failed_check = "must transition out of joint config first"
                     } else if !already_joint && wants_leave_joint {
                         failed_check = "not in joint state; refusing empty conf change"
+                    } else if already_joint && !c.as_v2().leave_joint() {
+                        // Departure from etcd, which accepts an empty change
+                        // with an explicit or implicit transition here as a
+                        // "leave", and then panics on every node that applies
+                        // it, because applying reads it as entering a joint
+                        // config again.
+                        failed_check = "must transition out of joint config first"
                     }
 
                     if !failed_check.is_empty() && !r.disable_conf_change_validation {

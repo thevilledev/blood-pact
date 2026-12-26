@@ -1,0 +1,57 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.24"
+  # The installer is fetched by commit, not by tag, so it cannot change under us.
+  BLOOD_COMMIT: 41b020de0f8213cccfbd1d538d937ca0eb4b9c1a
+  BLOOD_TOOLCHAIN_AUTO: "1"
+
+jobs:
+  # A larger differential run on seeds no earlier run has used: each night
+  # takes the next block of 100,000.
+  diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      - name: 100,000 fresh random scripts match etcd-io/raft
+        run: |
+          first=$(( 10000000 + GITHUB_RUN_NUMBER * 100000 ))
+          echo "first seed: $first"
+          ./interop/diff.sh 100000 "$first"

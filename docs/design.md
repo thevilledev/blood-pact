@@ -231,6 +231,7 @@ interoperation or the recorded test output.
 | `ReadOnly.recv_ack` for a read position that was never issued | counted, and can confirm reads early | ignored |
 | `step_leader`, `MsgProp` with a conf change entry that does not decode | panic | proposal dropped with `ProposalDropped` and an error line |
 | `response_to_read_index_req` for a request without entries | index out of range panic | answered with an empty context |
+| `step_leader`, `MsgProp` with an empty conf change carrying an explicit or implicit transition, while joint | accepted as a "leave joint", then every node that applies it panics with "config is already joint" | refused like any other change proposed while joint (replaced by an empty entry), unless conf change validation is disabled |
 | `Status.to_str` progress order | Go map order (unspecified) | ascending by ID |
 | `quote` of bytes above Latin-1 | `unicode.IsPrint` | approximated; etcd's data only has ASCII |
 
