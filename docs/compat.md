@@ -14,7 +14,7 @@ State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 | Encoded sizes match `proto.Size` (they drive flow control) | `size()` is compared with the encoded length of every vector | proven |
 | Field presence follows protoc-gen-go (a present zero differs from absent) | vectors with explicit zeros; `MemoryStorage` snapshot vectors in `storage_tests.blood` | proven |
 | Unknown enum values survive; random and truncated bytes fail cleanly or decode to a stable message | `pb_tests.blood`, `property_tests.blood` | proven |
-| Unknown fields survive a decode and encode | none yet; needs a Go vector with an extra field | unproven |
+| Unknown fields survive a decode and encode | vectors of an `Entry` and a `Message` carrying unknown fields | proven |
 
 ## Primitives
 
