@@ -49,3 +49,23 @@ pub fn Status.to_str(s: Status) -> str {
     j.push("},\"leadtransferee\":\"${hex(b.lead_transferee)}\"}")
     j
 }
+
+/// Whether a tracked node is a voter or a learner.
+@derive(Copy, Eq)
+pub enum ProgressType {
+    Peer
+    Learner
+}
+
+/// Calls `visitor` with the progress of every node the leader tracks, in
+/// ascending order of ID, without allocating. Port of etcd's
+/// `RawNode.WithProgress` (rawnode.go); the progress is lent, not copied, so
+/// unlike in etcd its inflight window is visible.
+pub fn RawNode.with_progress<S: Storage>(rn: RawNode<S>, visitor: (u64, ProgressType, tracker.Progress) -> ()) {
+    let i: u64 = 0
+    while i < rn.raft.trk.progress.ids.len() {
+        let typ: ProgressType = if rn.raft.trk.progress.vals[i].is_learner { .Learner } else { .Peer }
+        visitor(rn.raft.trk.progress.ids[i], typ, rn.raft.trk.progress.vals[i])
+        i += 1
+    }
+}
