@@ -1,0 +1,128 @@
+namespace pact.confmodel
+
+// The tables the model explores with are computed from the real
+// configuration code. These tests check what the model assumes about them.
+
+/// A table with every kind of change over four ids.
+priv fn wide() -> Model {
+    Model.new(Params { nodes: 4, max_log: 4 }, [
+        add_voter(4), remove_node(1), remove_node(2), remove_node(3), add_learner(4), add_learner(3),
+        joint_auto(8, 6), joint_explicit(8, 4), joint_auto(0, 6),
+        Change { learn: 4, transition: .ConfChangeTransitionJointImplicit },
+        Change { add: 8, learn: 2, remove: 4, transition: .ConfChangeTransitionJointExplicit },
+        leave_joint(),
+    ])
+}
+
+test "tables: the changes map to the transitions etcd distinguishes" {
+    // (auto_leave, enters a joint configuration)
+    assert add_voter(4).to_conf_change().enter_joint() == (false, false)
+    assert remove_node(1).to_conf_change().enter_joint() == (false, false)
+    assert joint_auto(8, 4).to_conf_change().enter_joint() == (true, true)
+    assert joint_auto(0, 4).to_conf_change().enter_joint() == (true, true)
+    assert joint_explicit(8, 4).to_conf_change().enter_joint() == (false, true)
+    assert leave_joint().to_conf_change().leave_joint()
+    assert !add_voter(4).to_conf_change().leave_joint()
+    assert joint_auto(8, 6).to_str() == "v4 r2 r3 (joint, auto-leave)"
+    assert joint_explicit(8, 4).to_str() == "v4 r3 (joint)"
+    assert remove_node(3).to_str() == "r3"
+    assert leave_joint().to_str() == "leave-joint"
+}
+
+test "tables: the initial configuration and its successors are etcd's" {
+    let m = Model.new(Params { nodes: 4 }, [joint_auto(8, 6), add_voter(4)])
+    assert m.config_str(0) == "voters=(1 2 3)"
+    let joint = m.next_config(0, 1)
+    assert m.config_str(joint) == "voters=(1 4)&&(1 2 3) autoleave"
+    assert m.info[joint.to_u64()].joint && m.info[joint.to_u64()].auto_leave
+    assert m.config_str(m.next_config(joint, m.leave_kind)) == "voters=(1 4)"
+    assert m.config_str(m.next_config(0, 2)) == "voters=(1 2 3 4)"
+    // The Changer refuses a simple change in a joint configuration, a second
+    // joint change, and leaving a configuration that is not joint.
+    assert m.next_config(joint, 2) == BAD_CONFIG
+    assert m.next_config(joint, 1) == BAD_CONFIG
+    assert m.next_config(0, m.leave_kind) == BAD_CONFIG
+}
+
+test "tables: a configuration determines its progress map, and every one is sane" {
+    let m = wide()
+    assert m.trackers.len() > 20
+    for c in 0..m.trackers.len() {
+        assert m.info[c].sane
+        for k in 0..m.changes.len() {
+            let want = m.next[c * m.changes.len() + k]
+            match next_config(m.trackers[c], m.changes[k].to_conf_change(), .None) {
+                .None => assert want == BAD_CONFIG,
+                // Same configuration and the same progress map, whichever
+                // way the table first reached it.
+                .Some(t) => assert want != BAD_CONFIG && t == m.trackers[want.to_u64()],
+            }
+        }
+    }
+}
+
+test "tables: the quorum sets are the real vote_result and give the real committed_index" {
+    let m = wide()
+    let nodes = m.p.nodes.to_u64()
+    let top = m.p.max_log.to_u64()
+    let acked: Vec<u64> = [0, 0, 0, 0]
+    for c in 0..m.trackers.len() {
+        let cfg = m.trackers[c].config.voters
+        for set in 0..(1u64 << nodes) {
+            let won = cfg.vote_result({ id => if (set & (1u64 << (id - 1))) != 0 { .Some(true) } else { .None } }) == .VoteWon
+            assert m.quorum(c.to_u8(), set.to_u8()) == won
+        }
+        // Every way four nodes can have acknowledged indexes 0..=top: the
+        // largest index whose acknowledging set is a quorum, which is how
+        // the model commits, is what `JointConfig.committed_index` answers.
+        for code in 0..((top + 1) * (top + 1) * (top + 1) * (top + 1)) {
+            let rest = code
+            for i in 0..nodes {
+                acked[i] = rest % (top + 1)
+                rest = rest / (top + 1)
+            }
+            let real = cfg.committed_index { id => if id >= 1 && id <= nodes { .Some(acked[id - 1]) } else { .None } }
+            let mine: u64 = 0
+            for k in 1..=top {
+                let set: u8 = 0
+                for i in 0..nodes {
+                    if acked[i] >= k { set = set | id_bit(i + 1) }
+                }
+                if m.quorum(c.to_u8(), set) { mine = k }
+            }
+            assert mine == std.num.min(real, top)
+        }
+    }
+}
+
+test "tables: the broken quorum rules ask one half only" {
+    let ch: [Change; 1] = [joint_explicit(8, 6)]
+    let ok = Model.new(Params { nodes: 4 }, ch)
+    let inc = Model.new(Params { nodes: 4, mutant: .JointIncomingOnly }, ch)
+    let out = Model.new(Params { nodes: 4, mutant: .JointOutgoingOnly }, ch)
+    let joint = ok.next_config(0, 1)
+    assert ok.config_str(joint) == "voters=(1 4)&&(1 2 3)"
+    // {1,4} is the incoming majority, {2,3} an outgoing one.
+    assert !ok.quorum(joint, 9) && !ok.quorum(joint, 6) && ok.quorum(joint, 11)
+    assert inc.quorum(joint, 9) && !inc.quorum(joint, 6)
+    assert !out.quorum(joint, 9) && out.quorum(joint, 6)
+    // Outside a joint configuration the mutants change nothing.
+    assert inc.wins[0] == ok.wins[0] && out.wins[0] == ok.wins[0]
+}
+
+test "tables: SimpleMulti skips the joint configuration" {
+    let ch: [Change; 1] = [joint_auto(8, 6)]
+    let m = Model.new(Params { nodes: 4, mutant: .SimpleMulti }, ch)
+    assert m.config_str(m.next_config(0, 1)) == "voters=(1 4)"
+}
+
+test "tables: packed logs" {
+    let log = entry(1, 0) | (entry(1, 3) << 8) | (entry(2, 0) << 16)
+    assert log_len(log) == 3 && log_len(0) == 0
+    assert entry_term(entry_at(log, 2)) == 1 && entry_kind(entry_at(log, 2)) == 3
+    assert entry_at(log, 4) == 0 && entry_at(log, 0) == 0
+    assert log_prefix(log, 2) == (entry(1, 0) | (entry(1, 3) << 8)) && log_prefix(log, 8) == log
+    assert common_prefix(log, log) == 3
+    assert common_prefix(log, log_prefix(log, 1)) == 1
+    assert common_prefix(log, entry(1, 0) | (entry(2, 0) << 8)) == 1
+}

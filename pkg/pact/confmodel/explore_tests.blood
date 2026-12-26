@@ -1,0 +1,376 @@
+namespace pact.confmodel
+
+// The model as `verify` sees it, and the exhaustive explorations. Every
+// proof pins its state and edge counts, so a change to the model shows up
+// here and the numbers in docs/verification-confchange.md can be checked.
+
+impl verify.Model<State, Action> for Model {
+    fn init(m: Self, mut out: Vec<State>) { out.push(m.start()) }
+    fn actions(m: Self, s: State, mut out: Vec<Action>) { m.actions(s, mut out) }
+    fn step(m: Self, s: State, a: Action) -> Option<State> { m.step(s, a) }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let bad = m.broken(s)
+        if bad == 0 { return }
+        for b in INVARIANTS {
+            if (bad & b) != 0 { broken.push(failure(b)) }
+        }
+    }
+}
+
+impl verify.Named<Action> for Model {
+    fn action_name(m: Self, a: Action) -> str { m.action_str(a) }
+}
+
+/// The failure id of one invariant.
+priv fn failure(bit: u32) -> verify.FailureId {
+    verify.FailureId.invariant("confchange", verify.FailureKind.Custom(invariant_name(bit)))
+}
+
+/// What one exploration decided, for the tests to assert on and print.
+priv struct Outcome {
+    /// Every reachable state was checked and none breaks an invariant.
+    proved: bool
+    /// The walk stopped at its depth bound without a violation. Not a proof.
+    bounded: bool
+    states: u64
+    edges: u64
+    depth: u64
+    /// The failure name, when violated.
+    kind: str
+    /// The counterexample, when violated.
+    trace: str
+    steps: u64
+    proof: verify.Proof<Action>
+}
+
+priv fn run(label: str, p: Params, changes: [Change]) -> Outcome { run_bounded(label, p, changes, .None, .None) }
+
+/// Explores every run of at most `max_depth` steps (all of them for `.None`).
+priv fn run_to_depth(label: str, p: Params, changes: [Change], max_depth: Option<u64>) -> Outcome {
+    run_bounded(label, p, changes, max_depth, .None)
+}
+
+/// Explores until a violation, the end of the space, `max_depth` steps or
+/// `max_states` states, whichever comes first.
+priv fn run_bounded(label: str, p: Params, changes: [Change], max_depth: Option<u64>, max_states: Option<u64>) -> Outcome {
+    let t0 = std.perf.now_ns()
+    let m = Model.new(p, changes)
+    let configs = m.trackers.len()
+    let sp = verify.spec<Model, State, Action>(move m)
+    let found = sp.try_explore(.{ name: "confchange", max_depth, max_states })
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    let o = Outcome { proved: false, bounded: false, states: 0, edges: 0, depth: 0, kind: "", trace: "", steps: 0, proof: found.verdict }
+    match o.proof {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            o.proved = true
+            o.states = states
+            o.edges = edges
+            o.depth = depth.to_u64()
+            let line: str = "CONFMODEL $label: proved states=$states edges=$edges depth=$depth configs=$configs ms=$ms"
+            let _ = dbg(line)
+        },
+        verify.Proof.Violated { id, witness, .. } => {
+            o.kind = id.kind.text()
+            if witness is verify.Witness.Trace { steps, .. } {
+                o.steps = steps.len()
+                o.trace = sp.model.trace_str(steps.view_of())
+            }
+            let line: str = "CONFMODEL $label: VIOLATED ${id.text()} after ${o.steps} steps ms=$ms\n${o.trace}"
+            let _ = dbg(line)
+        },
+        verify.Proof.Bounded { states, edges, depth, .. } => {
+            o.bounded = true
+            o.states = states
+            o.edges = edges
+            o.depth = depth.to_u64()
+            let line: str = "CONFMODEL $label: bounded states=$states edges=$edges depth=$depth configs=$configs ms=$ms"
+            let _ = dbg(line)
+        },
+        _ => {
+            let line: str = "CONFMODEL $label: unknown"
+            let _ = dbg(line)
+        },
+    }
+    o
+}
+
+/// The situations seen anywhere in the space of an exhaustive exploration,
+/// as a mask of the `SAW_*` constants; 0 unless the exploration is a proof.
+priv fn seen_in(p: Params, changes: [Change]) -> u32 {
+    let m = Model.new(p, changes)
+    let sp = verify.spec<Model, State, Action>(m.clone())
+    let found = sp.try_explore(.{ name: "confchange" })
+    if !(found.verdict is verify.Proof.Proved { .. }) { return 0 }
+    let seen: u32 = 0
+    let scratch: Vec<Action> = []
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        seen = seen | m.saw(s, mut scratch)
+    }
+    seen
+}
+
+priv fn saw_all(seen: u32, want: u32) -> bool { (seen & want) == want }
+
+// --- the bounds --------------------------------------------------------------
+//
+// One function per bound, so that a mutant test can run exactly the bound a
+// proof holds for.
+
+/// Three voters; node 3 is removed, then node 2: two simple changes.
+priv fn removes() -> [Change; 2] { [remove_node(3), remove_node(2)] }
+priv fn removes_params() -> Params { Params { max_term: 2, max_log: 4, max_changes: 2, max_normal: 0 } }
+
+/// Three voters shrink to node 1 alone through a joint configuration that
+/// Raft leaves by itself.
+priv fn shrink() -> [Change; 1] { [joint_auto(0, 6)] }
+priv fn shrink_params() -> Params { Params { max_term: 2, max_log: 4, max_changes: 1, max_normal: 0 } }
+
+/// Voters 2 and 3 are replaced by the new node 4 through a joint
+/// configuration: (1 2 3) to (1 4). Node 1 leads term 1; only nodes 1 and 2
+/// campaign after that.
+priv fn replace() -> [Change; 1] { [joint_auto(8, 6)] }
+priv fn replace_params() -> Params {
+    Params { nodes: 4, max_term: 2, max_log: 4, max_changes: 1, max_normal: 0, led: true, campaigners: 3 }
+}
+
+/// Three voters grow to five by two simple changes. Node 1 leads term 1;
+/// only nodes 1 and 3 campaign after that, each with a minimal quorum.
+priv fn grow() -> [Change; 2] { [add_voter(4), add_voter(5)] }
+priv fn grow_params() -> Params {
+    Params { nodes: 5, max_term: 2, max_log: 4, max_changes: 2, max_normal: 0, led: true, campaigners: 5, minimal_votes: true }
+}
+
+/// Four voters, node 4 or node 3 removed, three terms. Node 1 leads term 1;
+/// only nodes 1 and 2 campaign after that, each with a minimal quorum.
+priv fn four() -> [Change; 2] { [remove_node(4), remove_node(3)] }
+priv fn four_params() -> Params {
+    Params { nodes: 4, voters: 15, max_term: 3, max_log: 3, max_changes: 2, max_normal: 0, led: true, campaigners: 3, minimal_votes: true }
+}
+
+// --- proofs in the default run -------------------------------------------------
+
+test "explore: three voters, one term, no conf change" {
+    let o = run("tiny", Params { max_term: 1, max_log: 2, max_changes: 0, max_normal: 1 }, [])
+    assert o.proved
+    assert o.states == 3286 && o.edges == 11034
+}
+
+@timeout(ms: 120000)
+test "explore: two simple removals, three ids, two terms" {
+    let o = run("removes", removes_params(), removes())
+    assert o.proved
+    assert o.states == 762473 && o.edges == 2831474
+}
+
+/// The largest bound in the default run.
+@timeout(ms: 240000)
+test "explore: two simple removals and a client entry, two campaigners" {
+    let o = run("removes+1 two campaigners", Params { max_normal: 1, campaigners: 3, ..removes_params() }, removes())
+    assert o.proved
+    assert o.states == 2529132 && o.edges == 12009086
+}
+
+test "explore: a joint auto-leave change from three voters to one" {
+    let o = run("shrink", shrink_params(), shrink())
+    assert o.proved
+    assert o.states == 361834 && o.edges == 1558218
+}
+
+test "explore: a voter is demoted to learner through learners_next" {
+    let demote: [Change; 1] = [Change { learn: 4, transition: .ConfChangeTransitionJointImplicit }]
+    let o = run("demote", Params { max_term: 2, max_log: 4, max_changes: 1, max_normal: 0 }, demote)
+    assert o.proved
+    assert o.states == 304180 && o.edges == 1420842
+}
+
+@timeout(ms: 120000)
+test "explore: a fourth node is added or the leader is removed" {
+    let ch: [Change; 2] = [add_voter(4), remove_node(1)]
+    let o = run("add-or-remove", Params { nodes: 4, max_term: 2, max_log: 3, max_changes: 1, max_normal: 0, led: true }, ch)
+    assert o.proved
+    assert o.states == 549098 && o.edges == 2803143
+}
+
+@timeout(ms: 120000)
+test "explore: the leader removes itself, with and without step_down_on_removal" {
+    let ch: [Change; 1] = [remove_node(1)]
+    let p = Params { max_term: 2, max_log: 4, max_changes: 1, max_normal: 1, led: true }
+    let stay = run("leader-removed", p, ch)
+    let down = run("leader-removed-step-down", Params { step_down_on_removal: true, ..p }, ch)
+    assert stay.proved && down.proved
+    assert stay.states == 710846 && stay.edges == 3528954
+    assert down.states == 710846 && down.edges == 3294037
+}
+
+@timeout(ms: 120000)
+test "explore: a joint change replaces two voters by a new one, four ids" {
+    let o = run("replace", replace_params(), replace())
+    assert o.proved
+    assert o.states == 1099530 && o.edges == 6436215
+}
+
+@timeout(ms: 120000)
+test "explore: one removal over three terms, two campaigners" {
+    let ch: [Change; 1] = [remove_node(3)]
+    let o = run("three-terms", Params { max_term: 3, max_log: 4, max_changes: 1, max_normal: 0, campaigners: 3 }, ch)
+    assert o.proved
+    assert o.states == 1518523 && o.edges == 6898304
+}
+
+/// Why `hup` may look only at the entries between `applied` and `commit`: a
+/// log never holds two conf changes above its commit index, because a leader
+/// proposes the second only after applying the first and every append
+/// carries the leader's commit index. So a node that sees no committed,
+/// unapplied conf change is at most one change behind what its log holds.
+@timeout(ms: 120000)
+test "explore: no log holds two conf changes above its commit index" {
+    let simple = run("removes+lemma", Params { lemmas: true, ..removes_params() }, removes())
+    let joint = run("shrink+lemma", Params { lemmas: true, ..shrink_params() }, shrink())
+    assert simple.proved && simple.states == 762473
+    assert joint.proved && joint.states == 361834
+}
+
+// --- the proofs are not vacuous ------------------------------------------------
+
+@timeout(ms: 120000)
+test "explore: the joint auto-leave space shows what it should" {
+    let seen = seen_in(shrink_params(), shrink())
+    assert saw_all(seen, SAW_CHANGE | SAW_SPLIT | SAW_JOINT | SAW_LEFT | SAW_AUTO_LEAVE)
+    assert saw_all(seen, SAW_ELECT_CHANGED | SAW_ELECT_JOINT | SAW_COMMIT_JOINT | SAW_FOREIGN_VOTE)
+    assert saw_all(seen, SAW_TWO_LEADERS | SAW_DIVERGED | SAW_HUP_REFUSED)
+}
+
+@timeout(ms: 120000)
+test "explore: the simple removal space shows what it should" {
+    let seen = seen_in(removes_params(), removes())
+    assert saw_all(seen, SAW_CHANGE | SAW_SPLIT | SAW_ELECT_CHANGED | SAW_FOREIGN_VOTE)
+    assert saw_all(seen, SAW_TWO_LEADERS | SAW_DIVERGED | SAW_HUP_REFUSED | SAW_PROPOSAL_REFUSED)
+    // Nothing is joint here.
+    assert (seen & (SAW_JOINT | SAW_LEFT | SAW_AUTO_LEAVE)) == 0
+}
+
+@timeout(ms: 120000)
+test "explore: the four-id space shows a removed leader and a new member leading" {
+    let ch: [Change; 2] = [add_voter(4), remove_node(1)]
+    let seen = seen_in(Params { nodes: 4, max_term: 2, max_log: 3, max_changes: 1, max_normal: 0, led: true }, ch)
+    assert saw_all(seen, SAW_CHANGE | SAW_SPLIT | SAW_REMOVED_LEADER | SAW_NEW_MEMBER_LEADS)
+}
+
+test "explore: the demotion space shows learners_next and a learner" {
+    let demote: [Change; 1] = [Change { learn: 4, transition: .ConfChangeTransitionJointImplicit }]
+    let seen = seen_in(Params { max_term: 2, max_log: 4, max_changes: 1, max_normal: 0 }, demote)
+    assert saw_all(seen, SAW_JOINT | SAW_LEARNERS_NEXT | SAW_LEARNER | SAW_LEFT)
+}
+
+// --- raft does not validate a change against the configuration -----------------
+
+/// etcd checks only that a conf change is alone and matches the joint state.
+/// A change the configuration cannot take (here: removing the last voter) is
+/// appended, committed, and stops the node when it is applied. The model
+/// shows it when the application does not validate; with validation
+/// (`Params.validate`, the default) `conf-change-refused` is proved
+/// unreachable in every exploration above.
+test "explore: without validation the last voter can be removed, which etcd panics on" {
+    let ch: [Change; 3] = [remove_node(3), remove_node(2), remove_node(1)]
+    let o = run("unvalidated", Params { max_term: 1, max_log: 4, max_changes: 3, max_normal: 0, validate: false }, ch)
+    assert !o.proved && o.kind == "custom:conf-change-refused"
+    assert o.steps == 13
+}
+
+// --- larger bounds -------------------------------------------------------------
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore slow: two simple removals with a client entry" {
+    let o = run("removes+1", Params { max_normal: 1, ..removes_params() }, removes())
+    assert o.proved
+    assert o.states == 5631777 && o.edges == 27272348
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore slow: an explicit joint change replaces a voter and is left by proposal, four ids" {
+    let ch: [Change; 2] = [joint_explicit(8, 4), leave_joint()]
+    let o = run("replace-explicit", Params { nodes: 4, max_term: 2, max_log: 4, max_changes: 2, max_normal: 0, led: true }, ch)
+    assert o.proved
+    assert o.states == 3881049 && o.edges == 24211463
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore slow: add a fourth node, then remove the leader" {
+    let ch: [Change; 2] = [add_voter(4), remove_node(1)]
+    let o = run("add-then-remove", Params { nodes: 4, max_term: 2, max_log: 4, max_changes: 2, max_normal: 0, led: true, campaigners: 3 }, ch)
+    assert o.proved
+    assert o.states == 3834099 && o.edges == 24415384
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore slow: a learner is added and then promoted, four ids" {
+    let ch: [Change; 2] = [add_learner(4), add_voter(4)]
+    let o = run("learner-then-voter", Params { nodes: 4, max_term: 2, max_log: 4, max_changes: 2, max_normal: 0, led: true, minimal_votes: true }, ch)
+    assert o.proved
+    assert o.states == 6672520 && o.edges == 46029448
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore slow: four voters, two removals, three terms" {
+    let o = run("four", four_params(), four())
+    assert o.proved
+    assert o.states == 5608621 && o.edges == 31979947
+}
+
+/// Five ids with one campaigner besides the first leader. No election can
+/// clash at this bound and no entry follows the second change in term 1, so
+/// the `CampaignUnapplied` mutant is not caught here (it is with two
+/// campaigners, see below and mutant_tests.blood).
+@tag("slow")
+@timeout(ms: 600000)
+test "explore slow: three voters grow to five, node 3 campaigns" {
+    let o = run("grow-one-campaigner", Params { campaigners: 4, ..grow_params() }, grow())
+    assert o.proved
+    assert o.states == 7290207 && o.edges == 55650946
+}
+
+/// Five ids with two campaigners do not fit: this bound has more than 20
+/// million states. What is checked is every run of at most 17 steps. That is
+/// not a proof; the `CampaignUnapplied` mutant needs 12 steps at this bound.
+@tag("slow")
+@timeout(ms: 600000)
+test "explore slow: three voters grow to five, every run of at most 17 steps" {
+    let o = run_to_depth("grow<=17", grow_params(), grow(), .Some(17))
+    assert o.bounded && !o.proved
+    assert o.states == 3031277 && o.edges == 18048120
+}
+
+/// `actions` filters before `step` does. Every action it leaves out must be
+/// one `step` refuses, or the exploration would miss states.
+@timeout(ms: 120000)
+test "explore: the action filter drops nothing that step accepts" {
+    let ms: Vec<Model> = [
+        Model.new(Params { max_term: 2, max_log: 3, max_changes: 1, max_normal: 1 }, [remove_node(3), joint_auto(0, 6)]),
+        Model.new(Params { nodes: 4, max_term: 2, max_log: 3, max_changes: 2, max_normal: 0, mutant: .NoPendingCheck }, [add_voter(4), add_learner(4), joint_explicit(8, 1), leave_joint()]),
+        Model.new(Params { nodes: 4, max_term: 2, max_log: 4, max_changes: 1, max_normal: 0, led: true, campaigners: 3, minimal_votes: true }, [joint_auto(8, 6)]),
+    ]
+    for m in ms {
+        let sp = verify.spec<Model, State, Action>(m.clone())
+        let found = sp.try_explore(.{ name: "confchange", max_states: .Some(60000) })
+        let n = found.space.states_len()
+        assert n >= 60000
+        let offered: Vec<Action> = []
+        let all: Vec<Action> = []
+        for i in 0..n {
+            let .Some(s) = found.space.get_cloned(i) else { continue }
+            offered.clear()
+            all.clear()
+            m.actions(s, mut offered)
+            m.candidates(s, mut all)
+            for a in all {
+                if m.step(s, a) is .Some(_) { assert offered.contains(a) }
+            }
+        }
+    }
+}

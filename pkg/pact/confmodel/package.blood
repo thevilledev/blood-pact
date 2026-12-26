@@ -1,0 +1,14 @@
+/// `pact.confmodel`: an abstract model of etcd-style membership change,
+/// explored exhaustively with `verify`. Test support only: nothing ships
+/// from here. Pure Blood: no capabilities, no FFI and no I/O.
+Package {
+    name: "pact.confmodel"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "pact", caps: [] }
+        Dep { name: "pact.pb", caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

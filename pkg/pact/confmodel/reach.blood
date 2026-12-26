@@ -1,0 +1,106 @@
+namespace pact.confmodel
+
+// What an exploration got to see. A proof over a space in which no
+// configuration ever changed would say nothing, so the tests assert that the
+// interesting situations are reachable.
+
+/// Some node applied a conf change.
+pub const SAW_CHANGE: u32 = 1
+/// Two nodes hold different configurations at the same moment.
+pub const SAW_SPLIT: u32 = 2
+/// Some node is in a joint configuration.
+pub const SAW_JOINT: u32 = 4
+/// Some node applied a leave and is out of the joint configuration again.
+pub const SAW_LEFT: u32 = 8
+/// A leader that is not a voter of its own configuration.
+pub const SAW_REMOVED_LEADER: u32 = 16
+/// Two leaders at once (in different terms).
+pub const SAW_TWO_LEADERS: u32 = 32
+/// A node can win an election with a configuration other than the initial
+/// one.
+pub const SAW_ELECT_CHANGED: u32 = 64
+/// A node can win an election in a joint configuration.
+pub const SAW_ELECT_JOINT: u32 = 128
+/// A leader can commit in a joint configuration.
+pub const SAW_COMMIT_JOINT: u32 = 256
+/// A leave that no client proposed is in a log: `auto_leave` did it.
+pub const SAW_AUTO_LEAVE: u32 = 512
+/// Some node's configuration has a learner.
+pub const SAW_LEARNER: u32 = 1024
+/// Some node's configuration has a voter waiting to become a learner.
+pub const SAW_LEARNERS_NEXT: u32 = 2048
+/// Two logs hold different entries at the same index.
+pub const SAW_DIVERGED: u32 = 4096
+/// A node that was not an initial voter is leader.
+pub const SAW_NEW_MEMBER_LEADS: u32 = 8192
+/// A node can win an election with the vote of a node whose configuration
+/// differs from its own.
+pub const SAW_FOREIGN_VOTE: u32 = 16384
+/// A node has a committed conf change it has not applied, so `hup` refuses
+/// it.
+pub const SAW_HUP_REFUSED: u32 = 32768
+/// A leader has a conf change in its log that it has not applied, so it
+/// refuses to propose another.
+pub const SAW_PROPOSAL_REFUSED: u32 = 65536
+
+/// The situations `s` shows, as a mask of the constants above. `scratch` is
+/// a buffer for the actions of `s`.
+pub fn Model.saw(m: Model, s: State, mut scratch: Vec<Action>) -> u32 {
+    let nodes = m.p.nodes.to_u64()
+    let seen: u32 = 0
+    let leaders: u64 = 0
+    for i in 0..nodes {
+        let c = s.config[i]
+        if c == BAD_CONFIG { continue }
+        let info = m.info[c.to_u64()]
+        let me = id_bit(i + 1)
+        if c != 0 { seen = seen | SAW_CHANGE }
+        if info.joint { seen = seen | SAW_JOINT }
+        if info.learners != 0 { seen = seen | SAW_LEARNER }
+        if info.learners_next != 0 { seen = seen | SAW_LEARNERS_NEXT }
+        if !info.joint {
+            for idx in 1..=s.applied[i].to_u64() {
+                if entry_kind(entry_at(s.log[i], idx)) == m.leave_kind { seen = seen | SAW_LEFT }
+            }
+        }
+        if m.leave_kind.to_u64() > m.client_kinds {
+            for idx in 1..=log_len(s.log[i]) {
+                if entry_kind(entry_at(s.log[i], idx)) == m.leave_kind { seen = seen | SAW_AUTO_LEAVE }
+            }
+        }
+        if has_unapplied_conf_changes(s, i) && (info.promotable & me) != 0 { seen = seen | SAW_HUP_REFUSED }
+        if (s.leaders & me) != 0 {
+            leaders += 1
+            if (info.promotable & me) == 0 { seen = seen | SAW_REMOVED_LEADER }
+            if (m.p.voters & me) == 0 { seen = seen | SAW_NEW_MEMBER_LEADS }
+            if s.pend[i] > s.applied[i] && entry_kind(entry_at(s.log[i], s.pend[i].to_u64())) != 0 { seen = seen | SAW_PROPOSAL_REFUSED }
+        }
+        for j in (i + 1)..nodes {
+            if s.config[j] != c { seen = seen | SAW_SPLIT }
+            let shared = std.num.min(log_len(s.log[i]), log_len(s.log[j]))
+            if log_prefix(s.log[i], shared) != log_prefix(s.log[j], shared) { seen = seen | SAW_DIVERGED }
+        }
+    }
+    if leaders > 1 { seen = seen | SAW_TWO_LEADERS }
+    scratch.clear()
+    m.actions(s, mut scratch)
+    for a in scratch {
+        match a {
+            Action.Elect { n, voters, .. } => {
+                if m.step(s, a) is .None { continue }
+                let c = s.config[n.to_u64()]
+                if c != 0 { seen = seen | SAW_ELECT_CHANGED }
+                if m.info[c.to_u64()].joint { seen = seen | SAW_ELECT_JOINT }
+                for v in 0..nodes {
+                    if (voters & id_bit(v + 1)) != 0 && s.config[v] != c { seen = seen | SAW_FOREIGN_VOTE }
+                }
+            },
+            Action.Commit { n } => {
+                if m.step(s, a) is .None { continue }
+                if m.info[s.config[n.to_u64()].to_u64()].joint { seen = seen | SAW_COMMIT_JOINT }
+            },
+            _ => (),
+        }
+    }
+    seen
+}
