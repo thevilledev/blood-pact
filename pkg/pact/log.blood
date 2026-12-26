@@ -1,0 +1,371 @@
+/// Port of etcd-io/raft v3.7.0 log.go.
+namespace pact
+
+/// The Raft log: stable entries read from `storage`, followed by `unstable`
+/// ones.
+///
+/// Invariant: applied <= applying <= committed.
+pub struct RaftLog<S: Storage> {
+    /// Everything persisted since the last snapshot.
+    pub storage: S
+    /// Entries and snapshot not yet persisted.
+    pub unstable: Unstable
+    /// Highest index known to be in stable storage on a quorum.
+    pub committed: u64
+    /// Highest index the application has been told to apply.
+    pub applying: u64
+    /// Highest index the application has applied.
+    pub applied: u64
+    /// Limit on the encoded size of committed entries handed out but not yet
+    /// applied.
+    pub max_applying_ents_size: u64
+    /// Encoded size of the entries currently being applied.
+    pub applying_ents_size: u64
+    /// True when the limit above is reached, or the last hand-out was cut
+    /// short.
+    pub applying_ents_paused: bool = false
+}
+
+pub fn RaftLog.new<S: Storage>(move storage: S) -> RaftLog<S> { RaftLog.with_size(move storage, NO_LIMIT) }
+
+/// A log that hands out at most `max_applying_ents_size` bytes of committed
+/// entries at a time.
+pub fn RaftLog.with_size<S: Storage>(move storage: S, max_applying_ents_size: u64) -> RaftLog<S> {
+    let first_index = storage.first_index()
+    let last_index = storage.last_index()
+    RaftLog {
+        storage: move storage
+        unstable: Unstable { offset: last_index + 1, offset_in_progress: last_index + 1 }
+        max_applying_ents_size
+        // Start at the last compaction point.
+        committed: first_index - 1
+        applying: first_index - 1
+        applied: first_index - 1
+        applying_ents_size: 0
+    }
+}
+
+pub fn RaftLog.to_str<S: Storage>(l: RaftLog<S>) -> str {
+    "committed=${l.committed}, applied=${l.applied}, applying=${l.applying}, unstable.offset=${l.unstable.offset}, unstable.offsetInProgress=${l.unstable.offset_in_progress}, len(unstable.Entries)=${l.unstable.entries.len()}"
+}
+
+/// Appends the slice if its `prev` matches this log. Returns the index of the
+/// last new entry, or `.None` if the slice does not fit.
+pub fn RaftLog.maybe_append<S: Storage>(mut l: RaftLog<S>, mut lg: Logger, a: LogSlice, committed: u64) -> Option<u64> {
+    if !l.match_term(a.prev) { return .None }
+    let lastnewi = a.prev.index + a.entries.len()
+    let ci = l.find_conflict(mut lg, a.entries.view_of())
+    if ci == 0 {
+        // Nothing new.
+    } else if ci <= l.committed {
+        fatal("entry $ci conflict with committed entry [committed(${l.committed})]")
+    } else {
+        let offset = a.prev.index + 1
+        if ci - offset > a.entries.len() {
+            fatal("index, ${ci - offset}, is out of range [${a.entries.len()}]")
+        }
+        let _ = l.append(mut lg, a.entries.view_of()[ci - offset..])
+    }
+    l.commit_to(std.num.min(committed, lastnewi))
+    .Some(lastnewi)
+}
+
+/// Appends entries to the unstable log and returns the new last index.
+pub fn RaftLog.append<S: Storage>(mut l: RaftLog<S>, mut lg: Logger, ents: [pact.pb.Entry]) -> u64 {
+    if ents.len() == 0 { return l.last_index() }
+    let after = ents[0].index() - 1
+    if after < l.committed {
+        fatal("after($after) is out of range [committed(${l.committed})]")
+    }
+    l.unstable.truncate_and_append(mut lg, ents)
+    l.last_index()
+}
+
+/// Index of the first entry in `ents` that is missing from this log or has a
+/// different term here; zero if there is none. The entries must be
+/// consecutive.
+pub fn RaftLog.find_conflict<S: Storage>(l: RaftLog<S>, mut lg: Logger, ents: [pact.pb.Entry]) -> u64 {
+    for e in ents {
+        let id = EntryId.of(e)
+        if !l.match_term(id) {
+            if id.index <= l.last_index() {
+                lg.info("found conflict at index ${id.index} [existing term: ${l.term_or_zero(id.index)}, conflicting term: ${id.term}]")
+            }
+            return id.index
+        }
+    }
+    0
+}
+
+/// The largest index at or below `index` whose term is at most `term`, with
+/// that term. Stops early, with term zero, at an index whose term is unknown.
+pub fn RaftLog.find_conflict_by_term<S: Storage>(l: RaftLog<S>, index: u64, term: u64) -> (u64, u64) {
+    let i = index
+    while i > 0 {
+        let r = try l.term(i)
+        match r {
+            .Ok(our_term) => if our_term <= term { return (i, our_term) },
+            .Err(_) => return (i, 0),
+        }
+        i -= 1
+    }
+    (0, 0)
+}
+
+/// Unstable entries not yet handed to storage.
+pub fn RaftLog.next_unstable_ents<S: Storage>(l: RaftLog<S>) -> Vec<pact.pb.Entry> { l.unstable.next_entries() }
+
+pub fn RaftLog.has_next_unstable_ents<S: Storage>(l: RaftLog<S>) -> bool {
+    l.unstable.offset_in_progress - l.unstable.offset < l.unstable.entries.len()
+}
+
+pub fn RaftLog.has_next_or_in_progress_unstable_ents<S: Storage>(l: RaftLog<S>) -> bool {
+    l.unstable.entries.len() > 0
+}
+
+/// Committed entries ready to be applied. With `allow_unstable`, entries not
+/// yet in stable storage may be included.
+pub fn RaftLog.next_committed_ents<S: Storage>(l: RaftLog<S>, allow_unstable: bool) -> Vec<pact.pb.Entry> {
+    // Entry application is outstanding and over the size limit.
+    if l.applying_ents_paused { return [] }
+    // A snapshot must be applied before any entry.
+    if l.has_next_or_in_progress_snapshot() { return [] }
+    let lo = l.applying + 1
+    let hi = l.max_appliable_index(allow_unstable) + 1
+    if lo >= hi { return [] }
+    if l.max_applying_ents_size <= l.applying_ents_size {
+        fatal("applying entry size (${l.max_applying_ents_size}-${l.applying_ents_size}) not positive")
+    }
+    let max_size = l.max_applying_ents_size - l.applying_ents_size
+    let r = try l.slice(lo, hi, max_size)
+    match r {
+        .Ok(ents) => ents,
+        .Err(e) => {
+            fatal("unexpected error when getting unapplied entries (${e.message()})")
+            []
+        },
+    }
+}
+
+pub fn RaftLog.has_next_committed_ents<S: Storage>(l: RaftLog<S>, allow_unstable: bool) -> bool {
+    if l.applying_ents_paused { return false }
+    if l.has_next_or_in_progress_snapshot() { return false }
+    l.applying + 1 < l.max_appliable_index(allow_unstable) + 1
+}
+
+/// The highest index that may be applied: the commit index, held back to
+/// what is in stable storage unless `allow_unstable`.
+pub fn RaftLog.max_appliable_index<S: Storage>(l: RaftLog<S>, allow_unstable: bool) -> u64 {
+    let hi = l.committed
+    if !allow_unstable { hi = std.num.min(hi, l.unstable.offset - 1) }
+    hi
+}
+
+pub fn RaftLog.next_unstable_snapshot<S: Storage>(l: RaftLog<S>) -> Option<pact.pb.Snapshot> { l.unstable.next_snapshot() }
+
+pub fn RaftLog.has_next_unstable_snapshot<S: Storage>(l: RaftLog<S>) -> bool {
+    !l.unstable.snapshot_in_progress && l.unstable.snapshot is .Some(_)
+}
+
+pub fn RaftLog.has_next_or_in_progress_snapshot<S: Storage>(l: RaftLog<S>) -> bool { l.unstable.snapshot is .Some(_) }
+
+pub fn RaftLog.snapshot<S: Storage>(l: RaftLog<S>) -> pact.pb.Snapshot fails { StorageError } {
+    if l.unstable.snapshot is .Some(s) { return s.clone() }
+    l.storage.snapshot()?
+}
+
+pub fn RaftLog.first_index<S: Storage>(l: RaftLog<S>) -> u64 {
+    if l.unstable.maybe_first_index() is .Some(i) { return i }
+    l.storage.first_index()
+}
+
+pub fn RaftLog.last_index<S: Storage>(l: RaftLog<S>) -> u64 {
+    if l.unstable.maybe_last_index() is .Some(i) { return i }
+    l.storage.last_index()
+}
+
+pub fn RaftLog.commit_to<S: Storage>(mut l: RaftLog<S>, tocommit: u64) {
+    // Never decrease the commit index.
+    if l.committed < tocommit {
+        if l.last_index() < tocommit {
+            fatal("tocommit($tocommit) is out of range [lastIndex(${l.last_index()})]. Was the raft log corrupted, truncated, or lost?")
+        }
+        l.committed = tocommit
+    }
+}
+
+/// The application has applied entries up to `i`, of total encoded `size`.
+pub fn RaftLog.applied_to<S: Storage>(mut l: RaftLog<S>, i: u64, size: u64) {
+    if l.committed < i || i < l.applied {
+        fatal("applied($i) is out of range [prevApplied(${l.applied}), committed(${l.committed})]")
+    }
+    l.applied = i
+    l.applying = std.num.max(l.applying, i)
+    if l.applying_ents_size > size {
+        l.applying_ents_size -= size
+    } else {
+        // Defence against underflow.
+        l.applying_ents_size = 0
+    }
+    l.applying_ents_paused = l.applying_ents_size >= l.max_applying_ents_size
+}
+
+/// Entries up to `i`, of total encoded `size`, have been handed out to be
+/// applied.
+pub fn RaftLog.accept_applying<S: Storage>(mut l: RaftLog<S>, i: u64, size: u64, allow_unstable: bool) {
+    if l.committed < i {
+        fatal("applying($i) is out of range [prevApplying(${l.applying}), committed(${l.committed})]")
+    }
+    l.applying = i
+    l.applying_ents_size += size
+    // Pause when over the limit, or when the hand-out stopped short of what
+    // could be applied (which means the limit cut it). Unpaused by
+    // applied_to.
+    l.applying_ents_paused = l.applying_ents_size >= l.max_applying_ents_size || i < l.max_appliable_index(allow_unstable)
+}
+
+pub fn RaftLog.stable_to<S: Storage>(mut l: RaftLog<S>, mut lg: Logger, id: EntryId) { l.unstable.stable_to(mut lg, id) }
+
+pub fn RaftLog.stable_snap_to<S: Storage>(mut l: RaftLog<S>, i: u64) { l.unstable.stable_snap_to(i) }
+
+/// Marks every unstable entry and snapshot as being written to storage.
+pub fn RaftLog.accept_unstable<S: Storage>(mut l: RaftLog<S>) { l.unstable.accept_in_progress() }
+
+pub fn RaftLog.last_entry_id<S: Storage>(l: RaftLog<S>) -> EntryId {
+    let index = l.last_index()
+    let r = try l.term(index)
+    match r {
+        .Ok(t) => EntryId { term: t, index },
+        .Err(e) => {
+            fatal("unexpected error when getting the last term at $index: ${e.message()}")
+            EntryId {}
+        },
+    }
+}
+
+/// Term of entry `i`. Fails `Compacted` or `Unavailable` outside the log.
+pub fn RaftLog.term<S: Storage>(l: RaftLog<S>, i: u64) -> u64 fails { StorageError } {
+    // Check the unstable log first, before any storage call.
+    if l.unstable.maybe_term(i) is .Some(t) { return t }
+    // The valid range is [first_index-1, last_index]: the term of the entry
+    // before the first is kept for matching.
+    if i + 1 < l.first_index() { fail StorageError.Compacted }
+    if i > l.last_index() { fail StorageError.Unavailable }
+    let r = try l.storage.term(i)
+    match r {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e != StorageError.Compacted && e != StorageError.Unavailable { fatal(e.message()) }
+            fail e
+        },
+    }
+}
+
+/// The term of entry `i`, or zero where it is compacted or not yet there.
+pub fn RaftLog.term_or_zero<S: Storage>(l: RaftLog<S>, i: u64) -> u64 {
+    let r = try l.term(i)
+    match r {
+        .Ok(t) => t,
+        .Err(_) => 0,
+    }
+}
+
+/// Entries from `i` on, limited to `max_size` encoded bytes.
+pub fn RaftLog.entries<S: Storage>(l: RaftLog<S>, i: u64, max_size: u64) -> Vec<pact.pb.Entry> fails { StorageError } {
+    if i > l.last_index() { return [] }
+    l.slice(i, l.last_index() + 1, max_size)?
+}
+
+/// Every entry in the log.
+pub fn RaftLog.all_entries<S: Storage>(l: RaftLog<S>) -> Vec<pact.pb.Entry> {
+    let r = try l.entries(l.first_index(), NO_LIMIT)
+    match r {
+        .Ok(ents) => ents,
+        .Err(e) => {
+            fatal(e.message())
+            []
+        },
+    }
+}
+
+/// Whether a log ending at `their` is at least as up to date as this one: a
+/// later last term wins, then the longer log.
+pub fn RaftLog.is_up_to_date<S: Storage>(l: RaftLog<S>, their: EntryId) -> bool {
+    let our = l.last_entry_id()
+    their.term > our.term || their.term == our.term && their.index >= our.index
+}
+
+pub fn RaftLog.match_term<S: Storage>(l: RaftLog<S>, id: EntryId) -> bool {
+    let r = try l.term(id.index)
+    match r {
+        .Ok(t) => t == id.term,
+        .Err(_) => false,
+    }
+}
+
+pub fn RaftLog.maybe_commit<S: Storage>(mut l: RaftLog<S>, at: EntryId) -> bool {
+    // A term of zero never matches: it marks an index that is compacted or
+    // unknown.
+    if at.term != 0 && at.index > l.committed && l.match_term(at) {
+        l.commit_to(at.index)
+        return true
+    }
+    false
+}
+
+pub fn RaftLog.restore<S: Storage>(mut l: RaftLog<S>, mut lg: Logger, s: pact.pb.Snapshot) {
+    lg.info("log [${l.to_str()}] starts to restore snapshot [index: ${s.index()}, term: ${s.term()}]")
+    l.committed = s.index()
+    l.unstable.restore(s)
+}
+
+/// Entries `[lo, hi)`, limited to `max_size` encoded bytes but never fewer
+/// than one entry. Fails `Compacted` if `lo` is below the first index.
+pub fn RaftLog.slice<S: Storage>(l: RaftLog<S>, lo: u64, hi: u64, max_size: u64) -> Vec<pact.pb.Entry> fails { StorageError } {
+    l.must_check_out_of_bounds(lo, hi)?
+    if lo == hi { return [] }
+    if lo >= l.unstable.offset {
+        let u = l.unstable.slice(lo, hi)
+        return limit_size(u.view_of(), max_size)
+    }
+
+    let cut = std.num.min(hi, l.unstable.offset)
+    let r = try l.storage.entries(lo, cut, max_size)
+    let ents: Vec<pact.pb.Entry> = match r {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e == StorageError.Compacted { fail e }
+            if e == StorageError.Unavailable {
+                fatal("entries[$lo:$cut) is unavailable from storage")
+            } else {
+                fatal(e.message())
+            }
+            []
+        },
+    }
+    if hi <= l.unstable.offset { return ents }
+
+    // Fast path: storage already stopped at the size limit.
+    if ents.len() < cut - lo { return ents }
+    // Slow path: the limit may fall inside the unstable part.
+    let size = ents_size(ents.view_of())
+    if size >= max_size { return ents }
+
+    let all = l.unstable.slice(l.unstable.offset, hi)
+    let unstable = limit_size(all.view_of(), max_size - size)
+    // limit_size always returns at least one entry; drop it if it does not
+    // fit.
+    if unstable.len() == 1 && size + ents_size(unstable.view_of()) > max_size { return ents }
+    ents.append_move(move unstable)
+    ents
+}
+
+priv fn RaftLog.must_check_out_of_bounds<S: Storage>(l: RaftLog<S>, lo: u64, hi: u64) fails { StorageError } {
+    if lo > hi { fatal("invalid slice $lo > $hi") }
+    let fi = l.first_index()
+    if lo < fi { fail StorageError.Compacted }
+    let length = l.last_index() + 1 - fi
+    if hi > fi + length {
+        fatal("slice[$lo,$hi) out of bound [$fi,${l.last_index()}]")
+    }
+}
