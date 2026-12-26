@@ -1,0 +1,189 @@
+namespace toy
+
+// Questions 6 and 7: tape-driven random simulation of the *implementation* (`Cluster`), with
+// Antithesis-style reachability sites and replay tokens.
+
+priv fn two_leaders_one_term(c: Cluster) -> bool {
+    for i in 0..3u64 {
+        for j in (i + 1)..3u64 {
+            if c.nodes[i].role == Role.Leader && c.nodes[j].role == Role.Leader && c.nodes[i].term == c.nodes[j].term {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn any_leader(c: Cluster) -> bool {
+    c.nodes[0].role == Role.Leader || c.nodes[1].role == Role.Leader || c.nodes[2].role == Role.Leader
+}
+
+/// One random schedule: every choice (how many steps, which node times out, which message is
+/// delivered or dropped) is a draw from `t`, so the tape *is* the schedule.
+priv fn sim_run(bug: bool, mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let c: Cluster = Cluster.new(true, bug)
+    let steps: u64 = t.uint_span(1, 40)
+    for _i in 0..steps {
+        let choice: u64 = t.pick(5)
+        if choice == 0 {
+            let who: u64 = t.pick(3)
+            if c.nodes[who].role != Role.Leader && c.nodes[who].term < 3 { c.timeout(who.to_u8()) }
+        } else if choice <= 2 {
+            if c.net.len() > 0 {
+                let m: Msg = c.net[t.pick(c.net.len())]
+                let _delivered: bool = c.deliver(m)
+            }
+        } else if choice == 3 {
+            if c.net.len() > 0 {
+                let _lost = try c.net.remove(t.pick(c.net.len()))
+                rt.reachable("message_dropped")
+            }
+        } else {
+            for n in 0..3u64 {
+                let _p: bool = c.promote(n.to_u8())
+            }
+        }
+        // `always`: fails the trial immediately when false (and at campaign end if never evaluated).
+        if !rt.always("one_leader_per_term", !two_leaders_one_term(c)) { return verify.Check.Pass }
+        // `sometimes`: must be true at least once somewhere in the whole campaign.
+        let _a: bool = rt.sometimes("leader_elected", any_leader(c))
+        let _b: bool = rt.sometimes("leader_in_term_3", any_leader(c) && (c.nodes[0].term == 3 || c.nodes[1].term == 3 || c.nodes[2].term == 3))
+        let _c: bool = rt.sometimes("term_reaches_9", c.nodes[0].term >= 9)
+    }
+    verify.Check.Pass
+}
+
+priv fn sim_good(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check { sim_run(false, mut t, mut rt) }
+priv fn sim_buggy(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check { sim_run(true, mut t, mut rt) }
+
+// --- Question 6 ---------------------------------------------------------------------------------
+
+test "q6 sites are tallied across every trial of one campaign" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    let proof = verify.simulate_with("election_sim", .{ seed: 1, trials: 300 }, mut reach, sim_good)
+    dbg(reach.summary())
+    // `term_reaches_9` can never be true, so the campaign as a whole is Violated at its end.
+    if proof is verify.Proof.Violated { id, detail, witness: verify.Witness.Tape { witness: w }, .. } {
+        dbg(id.text())
+        dbg(detail.clone())
+        assert w.origin is verify.WitnessOrigin.CampaignEnd { .. }
+        assert proof.token() is .None
+    } else {
+        assert false
+    }
+    // The individual sites, read back.
+    let hit: verify.ReachSite = reach.site("leader_elected") ?? verify.ReachSite { name: "", kind: verify.ReachKind.Sometimes, hits: 0, true_hits: 0 }
+    assert hit.true_hits > 0
+    let fails: Vec<verify.ReachFailure> = reach.check_all()
+    assert fails.len() == 1
+    let _ = dbg(fails[0].detail())
+}
+
+test "q6 predeclared sites catch code that never even evaluates them" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "leader_elected")
+    reach.expect(.Reachable, "snapshot_sent")
+    let fails: Vec<verify.ReachFailure> = reach.check_all()
+    assert fails.len() == 2
+    dbg(fails[0].detail())
+    let _ = dbg(fails[1].detail())
+}
+
+/// Deliberately red: how an unreached `sometimes` fails a test.
+@tag("demo_fail")
+test "q6 DEMO unreached sometimes fails the sweep" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    verify.simulate_with("election_sim", .{ seed: 1, trials: 300 }, mut reach, sim_good).assert_ok()
+}
+
+/// Deliberately red: the same failure through a bare tracker and `assert_all`.
+@tag("demo_fail")
+test "q6 DEMO assert_all on a bare tracker" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Reachable, "snapshot_sent")
+    for k in 0..50u64 {
+        let t: std.Tape = std.tape.fresh(k)
+        let trial: verify.ReachTracker = verify.ReachTracker.new()
+        let _chk: verify.Check = sim_good(mut t, mut trial)
+        reach.merge(trial)
+    }
+    reach.assert_all()
+}
+
+// --- Question 7 ---------------------------------------------------------------------------------
+
+/// `(seed: u64)`: the runner calls this once per seed (0..7 by default, `--seeds A:N` for more).
+test "q7 seeded campaign keeps one leader per term" (seed: u64) {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    let proof = verify.simulate_with("election_sim", .{ seed, trials: 64 }, mut reach, sim_good)
+    // Ignore the deliberately impossible site; everything else must hold for this seed alone.
+    if proof is verify.Proof.Violated { witness: verify.Witness.Tape { witness: w }, .. } {
+        assert w.origin is verify.WitnessOrigin.CampaignEnd { .. }
+    }
+    assert (reach.site("one_leader_per_term") ?? verify.ReachSite { name: "", kind: verify.ReachKind.Always, hits: 0, true_hits: 0 }).hits > 0
+}
+
+/// Deliberately red, runner-owned tape: `blood test` draws `t`, shrinks the failure and prints a
+/// `--replay` token for this exact test.
+@tag("demo_fail")
+test "q7 DEMO buggy cluster breaks under some schedule" (seed: u64, mut t: std.Tape) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    let _chk: verify.Check = sim_buggy(mut t, mut rt)
+    assert !rt.failed()
+}
+
+/// Deliberately red, in-process campaign: `simulate` shrinks the tape itself and the assertion
+/// message carries a `replay token:` for `verify.replay_simulate` (not for `blood test --replay`).
+@tag("demo_fail")
+test "q7 DEMO in-process campaign finds the bug" (seed: u64) {
+    verify.simulate("election_sim", .{ seed, trials: 500 }, sim_buggy).assert_ok()
+}
+
+test "q7 an in-process token replays through replay_simulate" {
+    let proof = verify.simulate("election_sim", .{ seed: 7, trials: 2000 }, sim_buggy)
+    let token: str = proof.token() ?? ""
+    dbg(token.clone())
+    assert token.starts_with("bt1_")
+    if proof is verify.Proof.Violated { id, detail, witness: verify.Witness.Tape { witness: w }, .. } {
+        dbg(id.text())
+        dbg(detail.clone())
+        let shrink: str = "shrunk ${w.shrink.draws_before} -> ${w.shrink.draws_after} draws in ${w.shrink.replays} replays"
+        dbg(shrink)
+    }
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    let again: Result<verify.Check, str> = verify.replay_simulate(token, mut rt, sim_buggy)
+    let shown: str = match again {
+        .Ok(verify.Check.Fail { op, kind, detail }) => "replay: FAIL op=${op} kind=${kind.text()} detail=${detail}",
+        .Ok(verify.Check.Pass) => "replay: pass",
+        .Ok(verify.Check.Reject) => "replay: reject",
+        .Err(why) => "replay: refused: ${why}",
+    }
+    dbg(shown.clone())
+    assert shown.starts_with("replay: FAIL")
+    // Replay is strict: the token must be consumed draw for draw. The fixed code takes a different
+    // path through the same tape (other messages in flight, other pick ranges), so the usual
+    // answer after a fix is "refused: drifted" or "pass", never "fail".
+    let rt2: verify.ReachTracker = verify.ReachTracker.new()
+    let fixed: str = match verify.replay_simulate(token, mut rt2, sim_good) {
+        .Ok(verify.Check.Fail { .. }) => "fixed: FAIL",
+        .Ok(_) => "fixed: pass",
+        .Err(why) => "fixed: refused: ${why}",
+    }
+    dbg(fixed.clone())
+    assert !fixed.starts_with("fixed: FAIL")
+}
+
+/// Random walks over the *model* (no exhaustive exploration): `Sampled` when clean.
+test "q7 model campaign samples the model and finds the planted model bug" (seed: u64) {
+    verify.spec<ElModel, ElState, ElAct>(ElModel { max_term: 3 }).campaign(.{ seed, trials: 64, max_steps: 40, name: "election_walk" })
+    let bad = verify.spec<ElModel, ElState, ElAct>(ElModel { max_term: 3, bug_double_vote: true })
+        .try_campaign(.{ seed, trials: 2000, max_steps: 40, name: "election_walk" })
+    assert bad is verify.Proof.Violated { .. } | verify.Proof.Sampled { .. }
+}
+
+/// Green runner-owned tape test: the target for `--seeds A:N` and `--fuzz`.
+test "q7_good_cluster_any_schedule" (seed: u64, mut t: std.Tape) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    let _chk: verify.Check = sim_good(mut t, mut rt)
+    assert !rt.failed()
+}

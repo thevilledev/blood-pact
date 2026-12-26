@@ -1,0 +1,31 @@
+/// Rough cost model on the real file system: per-batch sync cost by durability, and when the
+/// memtable flushes and compacts under small frequent batches.
+namespace kvspike
+
+priv fn timed_batches(dir: str, cfg: kv.Config, dur: kv.Durability, n: u64) -> (u64, kv.Stats) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open_with(dir, cfg)?
+    defer kv.KvDb.close_quiet(move db)
+    let t0: u64 = std.perf.now_ns()
+    for i in 1..=n { db.write_batch_with(batch_for(i), dur)? }
+    ((std.perf.now_ns() - t0) / n, db.stats())
+}
+
+@tag("bench")
+test "cost: ns per batch by durability, and flush cadence" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("kvcost")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (stable_ns, st) = timed_batches(tmp.join("stable")?, kv.Config {}, .Stable, 2000)?
+        let (ordered_ns, _) = timed_batches(tmp.join("ordered")?, kv.Config {}, .Ordered, 2000)?
+        let (async_ns, _) = timed_batches(tmp.join("async")?, kv.Config {}, .Async, 2000)?
+        dbg((stable_ns, ordered_ns, async_ns))
+        // 2000 batches of ~300 bytes stay in the 16 MiB memtable: no flush, no table, one WAL.
+        dbg((st.mem_bytes, st.mem_entries, st.level_counts[0], st.wal_id))
+        assert st.level_counts[0] == 0
+        // With a 64 KiB memtable the same load flushes and auto-compacts inline in the write path.
+        let small = kv.Config { memtable_bytes: 65536 }
+        let (small_ns, st2) = timed_batches(tmp.join("small")?, small, .Stable, 2000)?
+        dbg("ns=$small_ns l0=${st2.level_counts[0]} l1=${st2.level_counts[1]} l1_bytes=${st2.level_bytes[1]} wal_id=${st2.wal_id} faults=${st2.auto_compact_faults}")
+        assert st2.wal_id > st.wal_id
+    }
+}

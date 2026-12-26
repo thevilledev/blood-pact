@@ -1,0 +1,8 @@
+/// Namespace probe: a package named `pact` beside generated `namespace pact.v1` in `pactpb`.
+Package {
+    name: "pact"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "pactpb", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

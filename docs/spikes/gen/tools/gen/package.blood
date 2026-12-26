@@ -1,0 +1,9 @@
+/// Runs `proto.gen` over this repo's .proto files (see main.blood).
+Package {
+    name: "gen"
+    entry: "gen.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "proto.gen", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,6 @@
+namespace pact
+
+/// Wraps an encoded raftpb message for the transport.
+pub fn envelope(payload: [u8], cluster_id: u64) -> Vec<u8> {
+    pact.v1.RaftMessage.encode(pact.v1.RaftMessage { payload: payload.to_vec(), cluster_id })
+}

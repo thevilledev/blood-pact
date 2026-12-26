@@ -22,9 +22,9 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 
 | | Milestone | Gate | State |
 |---|---|---|---|
-| M0 | Bootstrap and spikes | CI green on the skeleton; spike results in `docs/design.md` | in progress |
-| M1 | Wire format and primitives | etcd's 13 quorum and confchange data files pass byte for byte; Go vectors round-trip | in progress |
-| M2 | Consensus core | etcd's 28 interaction files pass byte for byte; 10,000 random scripts match the Go oracle | not started |
+| M0 | Bootstrap and spikes | CI green on the skeleton; spike results in `docs/design.md` | done |
+| M1 | Wire format and primitives | etcd's 13 quorum and confchange data files pass byte for byte; Go vectors round-trip | done |
+| M2 | Consensus core | etcd's 28 interaction files pass byte for byte; 10,000 random scripts match the Go oracle | in progress |
 | M3 | Model checking | models and refinement proved; every planted mutant caught | not started |
 | M4 | Durable store | power-cut sweep passes on every write edge | not started |
 | M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | not started |

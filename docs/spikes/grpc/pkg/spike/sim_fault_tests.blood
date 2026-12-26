@@ -1,0 +1,144 @@
+namespace spike
+
+priv const FAULT_PORT: u16 = 7010
+
+/// One unary echo with a per-call deadline; `"ok"` or the status text.
+priv fn try_echo(mut ch: grpc.Channel, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+    match (try grpc.Channel.unary(mut ch, ECHO_PATH, b"ping", move opts)) {
+        .Ok(reply) => if std.bytes.eq(reply.payload.view_of(), b"ping") { "ok" } else { "wrong payload" },
+        .Err(e) => status_text(e),
+    }
+}
+
+/// Opens a channel; `.Err(text)` when the connect fails.
+priv fn try_open(port: u16) -> Result<grpc.Channel, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    match (try open_channel(port, 0)) {
+        .Ok(ch) => .Ok(ch),
+        .Err(e) => .Err(status_text(e)),
+    }
+}
+
+/// The client side of the partition scenario; returns one line per observation.
+priv fn partition_script(port: u16) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sim.NetCtrl } {
+    let log: Vec<str> = []
+    let link_a = std.sim.Endpoint.any()
+    let link_b = std.sim.Endpoint.loopback(port)
+    // 1. Healthy.
+    let .Ok(ch) = try_open(port) else { return ["open failed"] }
+    log.push("healthy: ${try_echo(mut ch, 1_000)}")
+    // 2. Partition while the connection is up: bytes sent are black-holed.
+    std.sim.NetCtrl.partition_both(link_a, link_b)
+    let t0: u64 = std.sys.Clock.now()
+    log.push("partitioned call: ${try_echo(mut ch, 1_000)}")
+    log.push("waited_ms: ${(std.sys.Clock.now() - t0) / 1_000_000}")
+    // 3. A new connection attempt during the partition.
+    match try_open(port) {
+        .Ok(extra) => { log.push("partitioned connect: ok"); grpc.Channel.close(move extra) },
+        .Err(text) => log.push("partitioned connect: $text"),
+    }
+    // 4. Heal. The old connection lost bytes, so see what it does.
+    std.sim.NetCtrl.heal_both(link_a, link_b)
+    log.push("healed, old channel: ${try_echo(mut ch, 1_000)}")
+    let sticky: str = match grpc.Channel.failure(ch) {
+        .Some(st) => status_text(st),
+        .None => "none",
+    }
+    log.push("old channel failure(): $sticky")
+    grpc.Channel.close(move ch)
+    // 5. Retry on a fresh connection.
+    match try_open(port) {
+        .Ok(fresh) => {
+            log.push("healed, new channel: ${try_echo(mut fresh, 1_000)}")
+            grpc.Channel.close(move fresh)
+        },
+        .Err(text) => log.push("healed connect: $text"),
+    }
+    log
+}
+
+test "sim: partition makes the grpc call fail, heal plus a new channel recovers" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopPoll, std.sim.SimRandom, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(FAULT_PORT), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.WaitFlag.new()
+        let (accepted, log): (u64, Vec<str>) = scope {
+            let server = fork { serve_many(listener, stop) { => coop_sleep(COOP_MIN_NS) } }
+            let client = fork { partition_script(FAULT_PORT) }
+            let lines: Vec<str> = std.tasks.Task.join_ok(move client)
+            stop.notify_all()
+            (std.tasks.Task.join_ok(move server), lines)
+        }
+        assert log.len() == 7
+        assert log[0] == "healthy: ok"
+        assert log[1] == "partitioned call: Code.DeadlineExceeded: deadline exceeded"
+        assert log[2] == "waited_ms: 1000"
+        assert log[3] == "partitioned connect: Code.DeadlineExceeded: deadline exceeded"
+        assert log[4] == "healed, old channel: ok"
+        assert log[5] == "old channel failure(): none"
+        assert log[6] == "healed, new channel: ok"
+        assert accepted == 2
+    }
+}
+
+/// Reset and delay scenario: one line per observation.
+priv fn reset_delay_script(port: u16) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sim.NetCtrl } {
+    let log: Vec<str> = []
+    let .Ok(ch) = try_open(port) else { return ["open failed"] }
+    let t0: u64 = std.sys.Clock.now()
+    log.push("healthy: ${try_echo(mut ch, 1_000)}")
+    let fast_ns: u64 = std.sys.Clock.now() - t0
+    // Delay: every chunk now takes 5 ms of virtual time each way.
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 5_000_000 })
+    let t1: u64 = std.sys.Clock.now()
+    log.push("delayed: ${try_echo(mut ch, 1_000)}")
+    let slow_ns: u64 = std.sys.Clock.now() - t1
+    log.push("delay visible: ${slow_ns >= 10_000_000 && fast_ns < 5_000_000}")
+    // Reset: every socket operation now answers ECONNRESET.
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults { reset_one_in: 1 })
+    log.push("reset call: ${try_echo(mut ch, 1_000)}")
+    let sticky: str = match grpc.Channel.failure(ch) {
+        .Some(st) => status_text(st),
+        .None => "none",
+    }
+    log.push("failure(): $sticky")
+    log.push("reset, same channel again: ${try_echo(mut ch, 1_000)}")
+    grpc.Channel.close(move ch)
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+    match try_open(port) {
+        .Ok(fresh) => {
+            log.push("faults cleared, new channel: ${try_echo(mut fresh, 1_000)}")
+            grpc.Channel.close(move fresh)
+        },
+        .Err(text) => log.push("faults cleared connect: $text"),
+    }
+    log
+}
+
+test "sim: injected delay slows the call, injected reset fails the channel, a new channel recovers" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopPoll, std.sim.SimRandom, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(FAULT_PORT), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.WaitFlag.new()
+        let (accepted, log): (u64, Vec<str>) = scope {
+            let server = fork { serve_many(listener, stop) { => coop_sleep(COOP_MIN_NS) } }
+            let client = fork { reset_delay_script(FAULT_PORT) }
+            let lines: Vec<str> = std.tasks.Task.join_ok(move client)
+            stop.notify_all()
+            (std.tasks.Task.join_ok(move server), lines)
+        }
+        assert log.len() == 7
+        assert log[0] == "healthy: ok"
+        assert log[1] == "delayed: ok"
+        assert log[2] == "delay visible: true"
+        assert log[3] == "reset call: Code.Unavailable: network: Connection reset by peer"
+        assert log[4] == "failure(): Code.Unavailable: network: Connection reset by peer"
+        assert log[5] == "reset, same channel again: Code.Unavailable: network: Connection reset by peer"
+        assert log[6] == "faults cleared, new channel: ok"
+        assert accepted == 2
+    }
+}

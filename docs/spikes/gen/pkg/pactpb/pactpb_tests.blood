@@ -1,0 +1,141 @@
+namespace pactpb
+
+test "RaftMessage round-trips and matches the proto3 wire bytes" {
+    let msg = pact.v1.RaftMessage { payload: b"\x01\x02\x03", cluster_id: 300 }
+    let wire: Vec<u8> = pact.v1.RaftMessage.encode(msg)
+    // field 1 LEN 3, field 2 varint 300 = ac 02
+    let want: Vec<u8> = b"\x0a\x03\x01\x02\x03\x10\xac\x02"
+    assert wire == want
+    assert pact.v1.RaftMessage.encoded_len(msg) == wire.len()
+    let back = pact.v1.RaftMessage.decode(wire, proto.Options.standard())?
+    assert back == msg
+}
+
+test "proto3 defaults are not emitted and unknown fields survive" {
+    assert pact.v1.PutRequest.encode(pact.v1.PutRequest {}).len() == 0
+    assert pact.v1.Ack.encode(pact.v1.Ack {}).len() == 0
+    // PutRequest bytes decoded as PutResponse: field 1 has the wrong wire type, 2..4 are unknown.
+    let req = pact.v1.PutRequest { key: b"k", value: b"v", client_id: 7, seq: 9 }
+    let wire: Vec<u8> = pact.v1.PutRequest.encode(req)
+    let other = pact.v1.PutResponse.decode(wire, proto.Options.standard())?
+    assert other.revision == 0
+    assert pact.v1.PutResponse.encode(other) == wire
+}
+
+priv struct Kv { priv puts: u64 = 0, priv closes: u64 = 0 }
+
+impl pact.v1.KVServer for Kv {
+    fn rpc_put(mut h: Kv, mut ctx: grpc.ServerContext, req: pact.v1.PutRequest) -> Option<pact.v1.PutResponse> fails { grpc.Status } {
+        let _ = ctx
+        if req.key.len() == 0 { fail grpc.Status.invalid_argument("empty key") }
+        h.puts += 1
+        .Some(pact.v1.PutResponse { revision: req.seq + 100 })
+    }
+    fn rpc_put_close(mut h: Kv, ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        let _ = ctx
+        let _ = end
+        h.closes += 1
+    }
+}
+
+priv struct Sink { priv got: Vec<u64> = [] }
+
+impl pact.v1.TransportServer for Sink {
+    fn rpc_send_open(mut h: Sink, mut ctx: grpc.ServerContext) fails { grpc.Status } {
+        let _ = h
+        let _ = ctx
+    }
+    fn rpc_send_message(mut h: Sink, mut ctx: grpc.ServerContext, msg: pact.v1.RaftMessage) fails { grpc.Status } {
+        let _ = ctx
+        h.got.push(msg.cluster_id)
+    }
+    fn rpc_send_end(mut h: Sink, mut ctx: grpc.ServerContext) -> Option<pact.v1.Ack> fails { grpc.Status } {
+        let _ = ctx
+        if h.got.len() == 0 { fail grpc.Status.invalid_argument("no messages") }
+        .Some(pact.v1.Ack {})
+    }
+    fn rpc_send_close(mut h: Sink, ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        let _ = h
+        let _ = ctx
+        let _ = end
+    }
+}
+
+priv fn new_call(stream: u32, path: str) -> grpc.ServerCall {
+    grpc.ServerCall.new(stream, path.clone(), grpc.Metadata.new(), .Identity, .None, grpc.EnvelopeLimits.default(), .Open)
+}
+
+test "generated KV dispatcher serves a unary Put" {
+    let d = pact.v1.KVDispatcher.new(Kv {})
+    let call = new_call(1, pact.v1.KV_PUT.path)
+    grpc.ServerHandler.start(mut d, mut call)?
+    grpc.ServerHandler.message(mut d, mut call, pact.v1.PutRequest.encode(pact.v1.PutRequest { key: b"k", seq: 5 }))?
+    grpc.ServerHandler.half_close(mut d, mut call)?
+    let actions: Vec<grpc.ServerAction> = call.take_actions()
+    assert actions.len() == 2
+    match actions[0] {
+        .Message { payload } => assert pact.v1.PutResponse.decode(payload.view_of(), proto.Options.standard())?.revision == 105,
+        _ => assert false,
+    }
+    match actions[1] {
+        .Trailers { status, .. } => assert status.code is .Ok,
+        _ => assert false,
+    }
+}
+
+test "generated Transport dispatcher serves a client-streaming Send" {
+    let d = pact.v1.TransportDispatcher.new(Sink {})
+    let call = new_call(3, pact.v1.TRANSPORT_SEND.path)
+    grpc.ServerHandler.start(mut d, mut call)?
+    for i in 0..3 {
+        let m = pact.v1.RaftMessage { payload: b"x", cluster_id: i + 1 }
+        grpc.ServerHandler.message(mut d, mut call, pact.v1.RaftMessage.encode(m))?
+    }
+    assert call.take_actions().len() == 0
+    grpc.ServerHandler.half_close(mut d, mut call)?
+    let actions: Vec<grpc.ServerAction> = call.take_actions()
+    assert actions.len() == 2
+    assert actions[0] is .Message { .. }
+    match actions[1] {
+        .Trailers { status, .. } => assert status.code is .Ok,
+        _ => assert false,
+    }
+    assert call.is_closed()
+}
+
+/// The generated clients own a linear `grpc.Channel`, so every exit path must close them.
+priv fn put_once(move ch: grpc.Channel) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let kv = pact.v1.KVClient.new(move ch)
+    defer pact.v1.KVClient.close(move kv)
+    kv.put(pact.v1.PutRequest { key: b"k", value: b"v", client_id: 1, seq: 1 })?.revision
+}
+
+priv fn send_once(move ch: grpc.Channel) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let tc = pact.v1.TransportClient.new(move ch)
+    defer pact.v1.TransportClient.close(move tc)
+    let call: pact.v1.TransportSendCall = tc.send()?
+    defer call.close(mut tc)
+    call.send(mut tc, pact.v1.RaftMessage { payload: b"m", cluster_id: 1 })?
+    call.finish(mut tc)?
+    let _: pact.v1.Ack = call.recv(mut tc)?
+    1
+}
+
+priv fn open_dead() -> grpc.Channel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", 1)?.with_private_ips().with_connect_timeout_ms(200))?
+}
+
+priv layer LoopbackLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "127.0.0.1" { ["127.0.0.1"] } else { fail http.FetchError.NoAddress { host: host.clone() } }
+    }
+}
+
+test "generated client stubs type-check and fail cleanly with no server" {
+    provide { std.sys.Host, LoopbackLookup } {
+        let a: Option<u64> = (try { put_once(open_dead()?)? }).ok()
+        let b: Option<u64> = (try { send_once(open_dead()?)? }).ok()
+        assert a is .None && b is .None
+    }
+    assert pact.v1.TRANSPORT_SEND.client_streaming && !pact.v1.KV_PUT.client_streaming
+}

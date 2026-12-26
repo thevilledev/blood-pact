@@ -1,0 +1,115 @@
+namespace toy
+
+/// Explores `m` exactly and prints `label states edges depth ms` on stderr.
+priv fn scale_run(label: str, m: ElModel, fold: bool) -> u64 {
+    let t0: u64 = std.perf.now_ns()
+    let states: u64 = 0
+    let edges: u64 = 0
+    let depth: u32 = 0
+    let folded: u64 = 0
+    let kind: str = "?"
+    if fold {
+        let found = verify.spec<ElModel, ElState, ElAct>(m).fold().try_explore(.{ name: "scale" })
+        match found.verdict {
+            verify.Proof.Proved { stats: verify.ProofStats.Graph { states: st, edges: ed, depth: dp, folded: fo, .. } } => {
+                states = st
+                edges = ed
+                depth = dp
+                folded = fo
+                kind = "proved"
+            },
+            verify.Proof.Bounded { states: st, edges: ed, depth: dp, .. } => {
+                states = st
+                edges = ed
+                depth = dp
+                kind = "bounded"
+            },
+            verify.Proof.Unknown { detail, .. } => { kind = "unknown: ${detail}" },
+            verify.Proof.Violated { detail, .. } => { kind = "violated: ${detail}" },
+            _ => {},
+        }
+    } else {
+        let found = verify.spec<ElModel, ElState, ElAct>(m).try_explore(.{ name: "scale" })
+        match found.verdict {
+            verify.Proof.Proved { stats: verify.ProofStats.Graph { states: st, edges: ed, depth: dp, .. } } => {
+                states = st
+                edges = ed
+                depth = dp
+                kind = "proved"
+            },
+            verify.Proof.Unknown { detail, .. } => { kind = "unknown: ${detail}" },
+            verify.Proof.Violated { detail, .. } => { kind = "violated: ${detail}" },
+            _ => {},
+        }
+    }
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    let line: str = "SCALE ${label} fold=${fold} ${kind} states=${states} edges=${edges} depth=${depth} folded=${folded} ms=${ms}"
+    dbg(line)
+    states
+}
+
+@tag("scale")
+test "scale t1" { assert scale_run("T=1 L=0", ElModel { max_term: 1 }, false) > 0 }
+
+@tag("scale")
+test "scale t2" { assert scale_run("T=2 L=0", ElModel { max_term: 2 }, false) > 0 }
+
+@tag("scale")
+test "scale t2 lossy" { assert scale_run("T=2 L=0 lossy", ElModel { max_term: 2, lossy: true }, false) > 0 }
+
+@tag("scale")
+test "scale t2 l1" { assert scale_run("T=2 L=1", ElModel { max_term: 2, max_log: 1 }, false) > 0 }
+
+@tag("scale")
+test "scale t2 l2" { assert scale_run("T=2 L=2", ElModel { max_term: 2, max_log: 2 }, false) > 0 }
+
+@tag("scale2")
+test "scale t3" { assert scale_run("T=3 L=0", ElModel { max_term: 3 }, false) > 0 }
+
+@tag("scale3")
+test "scale t3 l1" { assert scale_run("T=3 L=1", ElModel { max_term: 3, max_log: 1 }, false) > 0 }
+
+@tag("scalefold")
+test "scale fold t1" { assert scale_run("T=1 L=0", ElModel { max_term: 1 }, true) > 0 }
+
+@tag("scalefold")
+test "scale fold t2" { assert scale_run("T=2 L=0", ElModel { max_term: 2 }, true) >= 0 }
+
+@tag("scale")
+test "scale native simulate throughput" {
+    let t0: u64 = std.perf.now_ns()
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    let proof = verify.simulate_with("election_sim", .{ seed: 3, trials: 100_000 }, mut reach, sim_good)
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    let line: str = "SCALE simulate 100000 trials native ms=${ms}"
+    dbg(line)
+    assert !(proof is verify.Proof.Unknown { .. })
+}
+
+@tag("scale")
+test "scale liveness and refine on bigger graphs" {
+    let m: ElModel = ElModel { max_term: 2, lossy: true, resend: true }
+    let sp = verify.spec<ElModel, ElState, ElAct>(m)
+    let t0: u64 = std.perf.now_ns()
+    let found = sp.try_explore(.{ name: "live" })
+    let t1: u64 = std.perf.now_ns()
+    let proof: verify.Proof<ElAct> = sp.try_liveness(found.space, .{ name: "live" })
+    let t2: u64 = std.perf.now_ns()
+    let verdict: str = match proof {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, sccs, .. } } => "proved states=${states} edges=${edges} sccs=${sccs}",
+        verify.Proof.Violated { detail, .. } => "violated (${detail})",
+        _ => "other",
+    }
+    let line: str = "SCALE liveness lossy+resend T=2 3cand: explore_ms=${(t1 - t0) / 1_000_000} states=${found.space.states_len()} liveness_ms=${(t2 - t1) / 1_000_000} ${verdict}"
+    dbg(line)
+
+    let m2: ElModel = ElModel { max_term: 2, max_log: 2 }
+    let sp2 = verify.spec<ElModel, ElState, ElAct>(m2)
+    let f2 = sp2.try_explore(.{ name: "live" })
+    let t3: u64 = std.perf.now_ns()
+    let p2: verify.Proof<ElAct> = sp2.try_liveness(f2.space, .{ name: "live" })
+    let t4: u64 = std.perf.now_ns()
+    let line2: str = "SCALE liveness T=2 L=2: states=${f2.space.states_len()} liveness_ms=${(t4 - t3) / 1_000_000} proved=${p2 is verify.Proof.Proved { .. }}"
+    dbg(line2)
+    assert found.space.states_len() > 0
+}

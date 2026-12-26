@@ -1,0 +1,53 @@
+namespace spike
+
+/// Returns VM steps spent on (channel open, `n` unary calls, `n` bidi round trips on one stream).
+priv fn cost_probe(port: u16, n: u64) -> (u64, u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status } {
+    let s0: u64 = std.perf.steps()
+    let ch = open_channel(port, 0)?
+    let s1: u64 = std.perf.steps()
+    let res: Result<(u64, u64), grpc.Status> = try {
+        let msg: Vec<u8> = Vec.filled(256, 0x41)
+        for _i in 0..n {
+            let _r = grpc.Channel.unary(mut ch, ECHO_PATH, msg.view_of(), grpc.CallOptions.default())?
+        }
+        let s2: u64 = std.perf.steps()
+        let (tx, rx) = grpc.Channel.bidi_stream(mut ch, CHAT_PATH, grpc.CallOptions.default())?
+        for _i in 0..n {
+            grpc.Channel.send(mut ch, tx, msg.view_of())?
+            let _ack = grpc.Channel.recv(mut ch, rx)?
+        }
+        grpc.Channel.half_close(mut ch, tx)?
+        let _end = grpc.Channel.recv(mut ch, rx)?
+        grpc.Channel.release(mut ch, rx)
+        (s2, std.perf.steps())
+    }
+    grpc.Channel.close(move ch)
+    match res {
+        .Ok(v) => (s1 - s0, v.0 - s1, v.1 - v.0),
+        .Err(e) => fail e,
+    }
+}
+
+@tag("cost")
+test "sim: cost: VM steps per channel open, unary call and stream round trip" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopPoll, std.sim.SimRandom, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(7009), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let (clean, cost): (bool, Result<(u64, u64, u64), grpc.Status>) = scope {
+            let server = fork { serve_one(listener, 600_000_000_000) { => coop_sleep(COOP_MIN_NS) } }
+            let client = fork { cost_probe(7009, 50)? }
+            let got = std.tasks.Task.join(move client)
+            (std.tasks.Task.join_ok(move server), got)
+        }
+        let (open_steps, unary_steps, stream_steps): (u64, u64, u64) = cost?
+        assert clean
+        // Deliberately failing asserts print the measured numbers (dbg is refused on the VM).
+        // Measured on 0.0.24 (both fibers together): open ~15k, unary ~198k, stream round trip ~142k
+        // VM steps. The VM gives one test case 200M steps (VM_TEST_STEPS), so keep an eye on these.
+        assert open_steps < 100_000
+        assert unary_steps / 50 < 400_000
+        assert stream_steps / 50 < 300_000
+    }
+}

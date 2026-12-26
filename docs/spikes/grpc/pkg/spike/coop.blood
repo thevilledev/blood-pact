@@ -1,0 +1,41 @@
+/// Cooperative simulation glue: makes `std.sim.SimPoll` waits park the calling VM fiber so sibling
+/// fibers (the peer end of a simulated connection) can run before virtual time moves.
+namespace spike
+
+/// First virtual-time slice a waiting fiber parks for between readiness probes.
+pub const COOP_MIN_NS: u64 = 50_000
+/// Longest slice: an idle waiter probes at least this often (bounds simulated delivery latency).
+pub const COOP_MAX_NS: u64 = 10_000_000
+
+/// Park this fiber for `ns` of VM virtual time, then pull the simulator clock
+/// (`std.sim.ClockCtrl`, read by `SimNet`/`SimPoll`/`std.sim.SimClock`) up to the VM clock.
+/// The VM clock only jumps once no fiber can run, so time moves only when everyone is idle.
+pub fn coop_sleep(ns: u64) needs { std.sim.ClockCtrl } {
+    std.tasks.fiber_sleep(ns)
+    std.sim.ClockCtrl.set_mono(std.tasks.fiber_now())
+}
+
+/// `std.sys.Poll` wrapper for fiber-per-node simulations. `SimPoll.wait(timeout)` alone jumps
+/// the virtual clock straight to the deadline without yielding; this probes with a zero timeout
+/// and parks the fiber between probes with exponential backoff.
+pub layer CoopPoll: std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let start: u64 = std.sim.ClockCtrl.peek_ns()
+        let slice: u64 = COOP_MIN_NS
+        loop {
+            let n: u64 = std.sys.Poll.wait(mut p, mut out, .Some(0))?
+            if n > 0 { break n }
+            let nap: u64 = match timeout_ns {
+                .Some(dt) => {
+                    let used: u64 = std.sim.ClockCtrl.peek_ns() - start
+                    if used >= dt { break 0 }
+                    std.num.min(slice, dt - used)
+                },
+                .None => slice,
+            }
+            coop_sleep(nap)
+            slice = std.num.min(slice * 2, COOP_MAX_NS)
+        }
+    }
+    ..
+}

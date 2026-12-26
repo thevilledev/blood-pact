@@ -1,0 +1,2 @@
+package p2;
+message M { optional uint64 a = 1; }

@@ -1,0 +1,160 @@
+/// `gen`: runs Blood's `proto.gen` library from this workspace.
+///
+///     gen generate --proto-path DIR --out DIR FILE.proto...
+///     gen check    --proto-path DIR --out DIR FILE.proto...
+///
+/// FILE paths are relative to --proto-path. Imports load transitively from --proto-path.
+/// Always emits `<stem>.pb.blood`, `<stem>.grpc.blood` (for files with services) and
+/// `bproto.manifest`, byte-identical to `bproto generate --grpc`.
+/// Exit: 0 ok, 1 `check` found drift, 2 usage / I/O / schema error.
+namespace gen
+
+pub struct Failed {
+    pub code: u8
+    pub message: str
+}
+
+priv struct Config {
+    priv check: bool
+    priv proto_path: str = "."
+    priv out_dir: str = ""
+    priv inputs: Vec<str> = []
+}
+
+priv const USAGE: str = "usage: gen (generate|check) --proto-path DIR --out DIR FILE.proto..."
+
+priv fn usage(message: str) -> Failed {
+    Failed { code: 2, message: "gen: $message\n$USAGE" }
+}
+
+priv fn parse_args(args: Vec<str>) -> Config fails { Failed } {
+    if args.len() == 0 { fail usage("missing command") }
+    let check: bool = if args[0] == "generate" {
+        false
+    } else if args[0] == "check" {
+        true
+    } else {
+        fail usage("unknown command '${args[0]}'")
+    }
+    let cfg: Config = Config { check }
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--proto-path" || args[i] == "--out" {
+            if i + 1 >= args.len() { fail usage("${args[i]} needs a value") }
+            if args[i] == "--out" { cfg.out_dir = args[i + 1].clone() } else { cfg.proto_path = args[i + 1].clone() }
+            i += 2
+        } else {
+            cfg.inputs.push(args[i].clone())
+            i += 1
+        }
+    }
+    if cfg.out_dir.len() == 0 { fail usage("--out is required") }
+    if cfg.inputs.len() == 0 { fail usage("no .proto files given") }
+    cfg
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { code: 2, message: "gen: cannot read $path: $kind" },
+        std.Malformed { .. } => fail Failed { code: 2, message: "gen: $path is not UTF-8" },
+    }
+}
+
+/// Reads the requested files and every file they import (breadth first).
+priv fn load_sources(cfg: Config) -> Vec<proto.gen.SourceFile> needs { std.sys.Fs } fails { Failed } {
+    let seen: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    for i in 0..cfg.inputs.len() {
+        if seen.insert(cfg.inputs[i].clone()) { queue.push(cfg.inputs[i].clone()) }
+    }
+    let sources: Vec<proto.gen.SourceFile> = []
+    let head: u64 = 0
+    while head < queue.len() {
+        let rel: str = queue[head].clone()
+        head += 1
+        let text: str = read_text(std.path.join(cfg.proto_path, rel))?
+        let parsed: proto.gen.RawParse = proto.gen.parse_proto(rel, text)
+        if parsed.raw is .Some(raw) {
+            for j in 0..raw.imports.len() {
+                if seen.insert(raw.imports[j].path.clone()) { queue.push(raw.imports[j].path.clone()) }
+            }
+        }
+        sources.push(proto.gen.SourceFile { path: rel, source: text })
+    }
+    sources
+}
+
+priv fn build(cfg: Config) -> Vec<proto.gen.GeneratedFile> needs { std.sys.Fs } fails { Failed } {
+    let sources: Vec<proto.gen.SourceFile> = load_sources(cfg)?
+    let built: proto.gen.SchemaResult = proto.gen.build_schema_grpc(move sources)
+    if built.diagnostics.len() > 0 {
+        fail Failed { code: 2, message: proto.gen.render_diagnostics(built.diagnostics) }
+    }
+    let .Some(schema) = built.schema else {
+        fail Failed { code: 2, message: "gen: schema build produced no model" }
+    }
+    let files: Vec<proto.gen.GeneratedFile> = try {
+        proto.gen.generate_selected_grpc(schema, cfg.inputs)?
+    } catch {
+        proto.gen.MissingSchema { path } => fail Failed { code: 2, message: "gen: requested schema file missing: $path" },
+    }
+    let manifest: str = proto.gen.render_manifest(files)
+    files.push(proto.gen.GeneratedFile {
+        source_path: "", output_path: proto.gen.MANIFEST_FILE, content: manifest, source_sha256: "",
+    })
+    files
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { Failed } {
+    let bytes: [u8] = content
+    try {
+        if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { code: 2, message: "gen: cannot write $path: $kind" },
+    }
+}
+
+priv fn run(args: Vec<str>) -> str needs { std.sys.Fs } fails { Failed } {
+    let cfg: Config = parse_args(args)?
+    let files: Vec<proto.gen.GeneratedFile> = build(cfg)?
+    let report: str = ""
+    let drift: u64 = 0
+    for i in 0..files.len() {
+        let path: str = std.path.join(cfg.out_dir, files[i].output_path)
+        if cfg.check {
+            let on_disk: Option<str> = (try std.sys.Fs.read_text(path)).ok()
+            let same: bool = if on_disk is .Some(text) { text == files[i].content } else { false }
+            if !same {
+                drift += 1
+                report.push("$path: ${if on_disk is .Some(_) { "outdated" } else { "missing" }}\n")
+            }
+        } else {
+            write_file(path, files[i].content)?
+            report.push("wrote $path\n")
+        }
+    }
+    if drift > 0 {
+        report.push("gen: $drift generated file(s) out of date; run `gen generate`")
+        fail Failed { code: 1, message: report }
+    }
+    report
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let report: str = run(std.os.args())?
+            let bytes: [u8] = report
+            std.sys.Stdio.write_out(bytes) ?? ()
+            0
+        } catch {
+            Failed { code, message } => {
+                std.sys.Stdio.eprintln(message)
+                code
+            },
+        }
+    }
+}

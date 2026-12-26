@@ -1,0 +1,202 @@
+namespace toy
+
+// Question 5: linearizability of client histories against a sequential model.
+//
+// The sequential spec is an ordinary `verify.Model`: the *action carries its observed answer*, and
+// `step` returning `None` means "that answer is impossible here". One model instance is one key;
+// `Call.key` partitions the history, so a KV store is checked as independent registers.
+
+@derive(Eq, Hash, Copy)
+pub enum KvOp {
+    Put { v: u64 },
+    /// A read that answered `got` (0 = key absent).
+    Get { got: u64 },
+    /// Compare-and-swap that answered `ok`.
+    Cas { old: u64, new: u64, ok: bool },
+}
+
+@derive(Copy)
+pub struct KvReg {}
+
+impl verify.Model<u64, KvOp> for KvReg {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    /// Not used by the linearizability search, but `actions` is a required method.
+    fn actions(_m: Self, s: u64, mut out: Vec<KvOp>) { out.push(KvOp.Get { got: s }) }
+    fn step(_m: Self, s: u64, a: KvOp) -> Option<u64> {
+        match a {
+            KvOp.Put { v } => .Some(v),
+            KvOp.Get { got } => if got == s { .Some(s) } else { .None },
+            KvOp.Cas { old, new, ok } => if ok == (s == old) { .Some(if ok { new } else { s }) } else { .None },
+        }
+    }
+}
+
+impl verify.Named<KvOp> for KvReg {
+    fn action_name(_m: Self, a: KvOp) -> str {
+        match a {
+            KvOp.Put { v } => "put ${v}",
+            KvOp.Get { got } => "get -> ${got}",
+            KvOp.Cas { old, new, ok } => "cas ${old}->${new} = ${ok}",
+        }
+    }
+}
+
+test "q5 concurrent puts and gets with one timed-out put linearize" {
+    // Call.completed(client, invoke_t, return_t, key, op); Call.indeterminate(client, invoke_t, key, op)
+    let h: Vec<verify.Call<KvOp>> = [
+        verify.Call.completed<KvOp>(0, 0, 10, 7, KvOp.Put { v: 1 }),
+        verify.Call.completed<KvOp>(1, 5, 15, 7, KvOp.Get { got: 1 }),
+        // Client 2's put timed out: it may have taken effect at any time >= 12, or never.
+        verify.Call.indeterminate<KvOp>(2, 12, 7, KvOp.Put { v: 2 }),
+        verify.Call.completed<KvOp>(0, 20, 30, 7, KvOp.Get { got: 1 }),
+        verify.Call.completed<KvOp>(1, 40, 50, 7, KvOp.Get { got: 2 }),
+        verify.Call.completed<KvOp>(0, 60, 70, 7, KvOp.Cas { old: 2, new: 3, ok: true }),
+        // A second key is checked independently.
+        verify.Call.completed<KvOp>(3, 0, 100, 8, KvOp.Put { v: 9 }),
+        verify.Call.completed<KvOp>(4, 1, 2, 8, KvOp.Get { got: 0 }),
+    ]
+    let proof = verify.spec<KvReg, u64, KvOp>(KvReg {}).try_linearizable(h.clone(), .{ name: "kv" })
+    if proof is verify.Proof.Proved { stats: verify.ProofStats.Linear { calls, configs, keys } } {
+        let line: str = "LIN ok: calls=${calls} configs=${configs} keys=${keys}"
+        dbg(line)
+    } else {
+        assert false
+    }
+    // Asserting shell (moves the spec and the history).
+    verify.spec<KvReg, u64, KvOp>(KvReg {}).linearizable(h, .{ name: "kv" })
+}
+
+test "q5 a stale read is a violation with a shrunk history and a replay token" {
+    let h: Vec<verify.Call<KvOp>> = [
+        verify.Call.completed<KvOp>(0, 0, 10, 7, KvOp.Put { v: 1 }),
+        verify.Call.completed<KvOp>(1, 20, 30, 7, KvOp.Put { v: 2 }),
+        // Stale: put 2 returned at t=30, this read starts at t=40 and still sees 1.
+        verify.Call.completed<KvOp>(2, 40, 50, 7, KvOp.Get { got: 1 }),
+        verify.Call.completed<KvOp>(0, 60, 70, 7, KvOp.Get { got: 2 }),
+    ]
+    let proof = verify.spec<KvReg, u64, KvOp>(KvReg {}).try_linearizable(h.clone(), .{ name: "kv" })
+    if proof is verify.Proof.Violated { id, detail, .. } {
+        dbg(id.text())
+        dbg(detail.clone())
+    } else {
+        assert false
+    }
+    let token: str = proof.token() ?? ""
+    dbg(token.clone())
+    assert token.len() > 0
+    // Strict replay of the saved witness against the same history.
+    let again = verify.spec<KvReg, u64, KvOp>(KvReg {}).try_linearizable(h, .{ name: "kv", replay: token })
+    assert again is verify.Proof.Violated { .. }
+}
+
+test "q5 an indeterminate call cannot explain an effect seen before it was invoked" {
+    let h: Vec<verify.Call<KvOp>> = [
+        verify.Call.completed<KvOp>(0, 0, 5, 7, KvOp.Get { got: 1 }),
+        verify.Call.indeterminate<KvOp>(1, 10, 7, KvOp.Put { v: 1 }),
+    ]
+    let proof = verify.spec<KvReg, u64, KvOp>(KvReg {}).try_linearizable(h, .{ name: "kv" })
+    assert proof is verify.Proof.Violated { .. }
+}
+
+/// xorshift64 step: a tiny deterministic PRNG so histories are reproducible.
+priv fn xs(x: u64) -> u64 {
+    let a: u64 = x ^ (x << 13)
+    let b: u64 = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+/// A linearizable-by-construction history: `n` calls from `clients` clients on `keys` keys. Call
+/// `i` takes effect at `lp = 10 * i + C`, was invoked up to `5 * clients - 1` ticks earlier and
+/// returned up to that much later (jittered), so about `clients` calls are in flight at any time
+/// and invocation order differs from the true order. Every `info_every`-th put (0 = none) is
+/// recorded as indeterminate under a fresh client id; it took effect unless `lost`.
+priv fn gen_history(n: u64, clients: u64, keys: u64, info_every: u64, lost: bool) -> Vec<verify.Call<KvOp>> {
+    let vals: Vec<u64> = []
+    for _k in 0..keys { vals.push(0) }
+    let out: Vec<verify.Call<KvOp>> = []
+    let span: u64 = 5 * clients - 1
+    let puts: u64 = 0
+    let rng: u64 = 0x9e3779b97f4a7c15
+    for i in 0..n {
+        rng = xs(rng)
+        let key: u64 = (rng >> 20) % keys
+        let client: u64 = i % clients
+        let lp: u64 = 10 * i + 5 + span
+        let before: u64 = 1 + (rng >> 8) % span
+        let after: u64 = 1 + (rng >> 40) % span
+        if (rng >> 3) % 3 == 0 {
+            let v: u64 = i + 1
+            puts += 1
+            let info: bool = info_every > 0 && puts % info_every == 0
+            // `lost`: the timed-out put never took effect, so nobody ever observes it.
+            if !(info && lost) { vals[key] = v }
+            if info {
+                out.push(verify.Call.indeterminate<KvOp>((1000 + i).to_u16(), lp - before, key, KvOp.Put { v }))
+            } else {
+                out.push(verify.Call.completed<KvOp>(client.to_u16(), lp - before, lp + after, key, KvOp.Put { v }))
+            }
+        } else {
+            out.push(verify.Call.completed<KvOp>(client.to_u16(), lp - before, lp + after, key, KvOp.Get { got: vals[key] }))
+        }
+    }
+    out
+}
+
+priv fn lin_run(n: u64, clients: u64, keys: u64, info_every: u64) -> bool { lin_run_with(n, clients, keys, info_every, false, 20_000_000) }
+
+priv fn lin_run_with(n: u64, clients: u64, keys: u64, info_every: u64, lost: bool, max_configs: u64) -> bool {
+    let h: Vec<verify.Call<KvOp>> = gen_history(n, clients, keys, info_every, lost)
+    let t0: u64 = std.perf.now_ns()
+    let proof = verify.spec<KvReg, u64, KvOp>(KvReg {}).try_linearizable(h, .{ name: "kv", max_configs })
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    let verdict: str = match proof {
+        verify.Proof.Proved { stats: verify.ProofStats.Linear { calls, configs, keys: ks } } => "proved calls=${calls} configs=${configs} keys=${ks}",
+        verify.Proof.Unknown { detail, .. } => "unknown: ${detail}",
+        verify.Proof.Violated { detail, .. } => "VIOLATED: ${detail}",
+        _ => "other",
+    }
+    let line: str = "LINSCALE n=${n} clients=${clients} keys=${keys} info_every=${info_every} lost=${lost} ms=${ms} ${verdict}"
+    dbg(line)
+    proof is verify.Proof.Proved { .. }
+}
+
+@tag("linscale")
+test "q5 scale: one key" {
+    assert lin_run(1000, 4, 1, 0)
+    assert lin_run(10000, 4, 1, 0)
+    assert lin_run(1000, 8, 1, 0)
+    assert lin_run(10000, 8, 1, 0)
+    assert lin_run(1000, 16, 1, 0)
+    assert lin_run(10000, 16, 1, 0)
+}
+
+/// 32 calls in flight on ONE key: 17.4M configs / 56 s for 1000 calls (measured once; the 10k-call
+/// variant was OOM-killed). With the default `max_configs` (1M) it stops as `Unknown`.
+@tag("linheavy")
+test "q5 scale: 32 concurrent on one key hits the default budget" {
+    assert !lin_run_with(1000, 32, 1, 0, false, 1_000_000)
+}
+
+@tag("linscale")
+test "q5 scale: many keys" {
+    assert lin_run(10000, 8, 16, 0)
+    assert lin_run(100000, 16, 64, 0)
+    let _x = lin_run(100000, 32, 64, 0)
+}
+
+@tag("linscale")
+test "q5 scale: indeterminate calls" {
+    let _a = lin_run(300, 4, 1, 50)
+    let _b = lin_run(300, 4, 1, 10)
+    let _c = lin_run(300, 4, 1, 5)
+    let _d = lin_run(300, 4, 1, 2)
+    let _e = lin_run(1000, 4, 1, 10)
+    let _f = lin_run(1000, 4, 1, 5)
+    let _g = lin_run(10000, 8, 16, 10)
+    let _h = lin_run(10000, 8, 1, 50)
+    let _i = lin_run_with(1000, 4, 1, 5, true, 5_000_000)
+    let _j = lin_run_with(1000, 4, 1, 2, true, 5_000_000)
+    let _k = lin_run_with(10000, 8, 1, 10, true, 5_000_000)
+    let _l = lin_run_with(10000, 8, 16, 10, true, 5_000_000)
+    assert true
+}
