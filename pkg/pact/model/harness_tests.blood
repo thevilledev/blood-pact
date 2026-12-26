@@ -275,29 +275,48 @@ priv fn hidden_of(i: u64, rn: pact.RawNode<pact.MemoryStorage>) -> u64 {
 // The system under test
 // ---------------------------------------------------------------------------
 
-/// What identifies an implementation state: the observation and the hidden
-/// state of the three nodes.
+/// What identifies the state of one real node: what the model sees of it,
+/// and its hidden state.
+@derive(Copy, Eq, Hash)
+pub struct NodeKey {
+    pub id: u8
+    pub term: u8
+    pub vote: u8
+    pub role: u8
+    pub lead: u8
+    pub commit: u8
+    pub votes: u8
+    pub log: u32
+    pub prog: [u16; 3]
+    pub hidden: u64
+}
+
+/// What identifies an implementation state: the observation (which holds
+/// the messages in flight, the budgets and the history) and the three node
+/// states, as indexes into the harness's pool of nodes.
 @derive(Copy, Eq, Hash)
 pub struct Fingerprint {
     pub obs: State
-    pub hidden: [u64; 3]
+    pub nodes: [u32; 3]
 }
 
 /// Three real nodes and the messages in flight.
 ///
-/// Every state the harness has reached is kept in `saved`, once per
-/// fingerprint, and a snapshot is an index into it. `apply` copies the nodes
-/// out of `saved`, gives one of them its input, and files the result. An
-/// action that is not legal is refused before any node is touched.
+/// The harness keeps every node state it has met once, in `pool`, and every
+/// cluster state once, in `states`; a snapshot is an index into `states`.
+/// `apply` copies one node out of the pool, gives it its input, runs it to
+/// quiescence and files the result. An action that is not legal is refused
+/// before any node is touched.
 pub struct Harness {
     pub cfg: Config
-    pub saved: Vec<Vec<pact.RawNode<pact.MemoryStorage>>> = []
-    pub saved_as: Vec<Fingerprint> = []
+    pub pool: Vec<pact.RawNode<pact.MemoryStorage>> = []
+    pub pool_ids: Map<NodeKey, u32> = Map.new()
+    pub states: Vec<Fingerprint> = []
     pub ids: Map<Fingerprint, u64> = Map.new()
-    /// The state the harness is in: an index into `saved`.
+    /// The state the harness is in: an index into `states`.
     pub at: u64 = 0
-    /// Re-observe all three nodes after every input and after every copy out
-    /// of `saved`, instead of only the node that took the input.
+    /// Before every input, observe all three nodes again and compare them
+    /// with the observation the state was filed under.
     pub thorough: bool = false
     pub resets: u64 = 0
     pub applies: u64 = 0
@@ -309,24 +328,39 @@ pub struct Harness {
 
 pub fn Harness.new(cfg: Config) -> Harness { Harness { cfg } }
 
-priv fn hidden_all(nodes: Vec<pact.RawNode<pact.MemoryStorage>>) -> [u64; 3] {
-    let h: [u64; 3] = [0u64; 3]
-    for i in 0..nodes.len() {
-        if i < 3 { h[i] = hidden_of(i, nodes[i]) }
+priv fn node_key(s: State, i: u64, hidden: u64) -> NodeKey {
+    NodeKey {
+        id: i.to_u8() + 1
+        term: s.term[i]
+        vote: s.vote[i]
+        role: s.role[i]
+        lead: s.lead[i]
+        commit: s.commit[i]
+        votes: s.votes[i]
+        log: s.log[i]
+        prog: [s.prog[i * 3], s.prog[i * 3 + 1], s.prog[i * 3 + 2]]
+        hidden
     }
-    h
 }
 
-/// Files `nodes` under its fingerprint and makes it the current state.
-priv fn file_state(mut sut: Harness, move nodes: Vec<pact.RawNode<pact.MemoryStorage>>, obs: State) {
-    let fp = Fingerprint { obs, hidden: hidden_all(nodes) }
+/// Files a node under its key and returns its place in the pool.
+priv fn file_node(mut sut: Harness, s: State, i: u64, move rn: pact.RawNode<pact.MemoryStorage>) -> u32 {
+    let key: NodeKey = node_key(s, i, hidden_of(i, rn))
+    if sut.pool_ids.lookup(key) is .Some(at) { return at }
+    let at: u32 = sut.pool.len().to_u32()
+    sut.pool.push(move rn)
+    sut.pool_ids.insert(key, at)
+    at
+}
+
+/// Files a cluster state and makes it the current one.
+priv fn file_state(mut sut: Harness, fp: Fingerprint) {
     if sut.ids.lookup(fp) is .Some(id) {
         sut.at = id
         return
     }
-    let id: u64 = sut.saved.len()
-    sut.saved.push(move nodes)
-    sut.saved_as.push(fp)
+    let id: u64 = sut.states.len()
+    sut.states.push(fp)
     sut.ids.insert(fp, id)
     sut.at = id
 }
@@ -334,28 +368,31 @@ priv fn file_state(mut sut: Harness, move nodes: Vec<pact.RawNode<pact.MemorySto
 impl verify.Sut<State, Action> for Harness {
     fn reset(mut sut: Self) {
         sut.resets += 1
-        sut.saved = []
-        sut.saved_as = []
+        sut.pool = []
+        sut.pool_ids = Map.new()
+        sut.states = []
         sut.ids = Map.new()
         let obs: State = init()
-        let nodes: Vec<pact.RawNode<pact.MemoryStorage>> = []
+        let nodes: [u32; 3] = [0u32; 3]
         for i in 0..NODES {
             let made: Option<pact.RawNode<pact.MemoryStorage>> = try new_node(sut.cfg, i + 1)
             match move made {
-                .Some(rn) => nodes.push(move rn),
+                .Some(rn) => {
+                    observe_node(mut obs, i, rn)
+                    nodes[i] = file_node(mut sut, obs, i, move rn)
+                },
                 .None => obs.fault = obs.fault | FAULT_HARNESS,
             }
         }
-        if nodes.len() == 3 {
-            for i in 0..NODES { observe_node(mut obs, i, nodes[i]) }
-        }
-        file_state(mut sut, move nodes, obs)
+        file_state(mut sut, Fingerprint { obs, nodes })
     }
 
     fn apply(mut sut: Self, a: Action) fails { verify.Refused } {
         sut.applies += 1
         let c: Config = sut.cfg
-        let was: State = sut.saved_as[sut.at].obs
+        let fp: Fingerprint = sut.states[sut.at]
+        let was: State = fp.obs
+        // A state the model cannot express is the end of the road.
         if (was.fault & FAULT_HARNESS) != 0 { fail verify.Refused {} }
         let next: State = was
 
@@ -393,33 +430,34 @@ impl verify.Sut<State, Action> for Harness {
             },
             Action.Duplicate(w) => {
                 if !duplicate_allowed(c, was.dups) || !bag_has(was, w) { fail verify.Refused {} }
-                next.dups += 1
+                next.dups = duplicates_after(c, was.dups)
                 target = unpack(w).to
                 deliver = w
             },
         }
         sut.accepted += 1
 
-        let nodes = sut.saved[sut.at].clone()
         if sut.thorough {
-            // The copy must be the state it was saved as.
+            // The pooled nodes must be the state they were filed as.
             let again: State = was
-            for i in 0..NODES { observe_node(mut again, i, nodes[i]) }
+            for i in 0..NODES { observe_node(mut again, i, sut.pool[fp.nodes[i].to_u64()]) }
             if again != was { next.fault = next.fault | FAULT_HARNESS }
         }
-        if target != 0 {
+        let nodes: [u32; 3] = fp.nodes
+        if target >= 1 && target <= 3 {
             let i: u64 = (target - 1).to_u64()
+            let rn = sut.pool[fp.nodes[i].to_u64()].clone()
             let stepped: bool = if deliver != 0 {
-                (try nodes[i].step(to_pb(unpack(deliver)))) is .Ok(_)
+                (try rn.step(to_pb(unpack(deliver)))) is .Ok(_)
             } else if value != 0 {
                 let data: Option<Vec<u8>> = .Some([value])
-                (try nodes[i].propose(data)) is .Ok(_)
+                (try rn.propose(data)) is .Ok(_)
             } else {
-                (try nodes[i].campaign()) is .Ok(_)
+                (try rn.campaign()) is .Ok(_)
             }
             if !stepped { next.fault = next.fault | FAULT_HARNESS }
             let out: Vec<pact.pb.Message> = []
-            settle(mut nodes[i], mut out)
+            settle(mut rn, mut out)
             for pm in out {
                 sut.sent += 1
                 // The message must be one the model can say, exactly.
@@ -432,17 +470,14 @@ impl verify.Sut<State, Action> for Harness {
                     .None => next.fault = next.fault | FAULT_HARNESS,
                 }
             }
-            if sut.thorough {
-                for j in 0..NODES { observe_node(mut next, j, nodes[j]) }
-            } else {
-                observe_node(mut next, i, nodes[i])
-            }
+            observe_node(mut next, i, rn)
+            nodes[i] = file_node(mut sut, next, i, move rn)
         }
         note_history(was, mut next)
-        file_state(mut sut, move nodes, next)
+        file_state(mut sut, Fingerprint { obs: next, nodes })
     }
 
-    fn observe(sut: Self) -> State { sut.saved_as[sut.at].obs }
+    fn observe(sut: Self) -> State { sut.states[sut.at].obs }
 }
 
 impl verify.Snapshot<u64> for Harness {
@@ -453,30 +488,41 @@ impl verify.Snapshot<u64> for Harness {
 /// What a refinement run found.
 pub struct Refined {
     pub proved: bool
+    /// States and edges of the model.
+    pub states: u64
+    pub edges: u64
+    /// Distinct states of the three real nodes and the network.
+    pub impl_states: u64
     pub text: str
 }
 
 /// Explores `c`, then checks that the real core refines it: from every
 /// reachable implementation state, every action the model allows is accepted
-/// and leads to the state the model says, and every other action is refused.
+/// and leads to the state the model says, and every other action the model
+/// ever offers is refused and changes nothing.
 priv fn refine_stats(label: str, c: Config, thorough: bool) -> Refined {
     let sp = verify.spec<Config, State, Action>(c)
     let t0: u64 = std.perf.now_ns()
     let found = sp.try_explore(.{ name: "raft" })
     let explore_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
-    let model_states: u64 = found.space.states_len()
     if !(found.verdict is verify.Proof.Proved { .. }) {
-        return Refined { proved: false, text: "refine ${label}: the model itself is not proved" }
+        return Refined { proved: false, states: 0, edges: 0, impl_states: 0, text: "refine ${label}: the model itself is not proved" }
     }
     let sut = Harness.new(c)
     sut.thorough = thorough
     let t1: u64 = std.perf.now_ns()
     let proof: verify.Proof<Action> = sp.try_refine(found.space, mut sut, .{ name: "raft" }) { s: State => s }
     let ms: u64 = (std.perf.now_ns() - t1) / 1_000_000
-    let cost: str = "model_states=${model_states} impl_states=${sut.saved.len()} applies=${sut.applies} accepted=${sut.accepted} sent=${sut.sent} explore_ms=${explore_ms} refine_ms=${ms}"
+    let cost: str = "impl_states=${sut.states.len()} node_states=${sut.pool.len()} applies=${sut.applies} accepted=${sut.accepted} sent=${sut.sent} explore_ms=${explore_ms} refine_ms=${ms}"
     match proof {
         verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
-            Refined { proved: true, text: "refine ${label}: proved concrete=${states} edges=${edges} depth=${depth} ${cost}" }
+            Refined {
+                proved: true
+                states: found.space.states_len()
+                edges
+                impl_states: sut.states.len()
+                text: "refine ${label}: proved model_states=${found.space.states_len()} concrete=${states} edges=${edges} depth=${depth} ${cost}"
+            }
         },
         verify.Proof.Violated { id, detail, witness, .. } => {
             let text: str = "refine ${label}: VIOLATED ${id.text()}: ${detail}\n"
@@ -484,15 +530,15 @@ priv fn refine_stats(label: str, c: Config, thorough: bool) -> Refined {
                 text.push(describe_trace(steps))
                 text.push(disagreement(c, steps))
             }
-            Refined { proved: false, text }
+            Refined { proved: false, states: 0, edges: 0, impl_states: 0, text }
         },
-        verify.Proof.Unknown { detail, .. } => Refined { proved: false, text: "refine ${label}: unknown: ${detail} ${cost}" },
-        _ => Refined { proved: false, text: "refine ${label}: unexpected verdict" },
+        verify.Proof.Unknown { detail, .. } => Refined { proved: false, states: 0, edges: 0, impl_states: 0, text: "refine ${label}: unknown: ${detail} ${cost}" },
+        _ => Refined { proved: false, states: 0, edges: 0, impl_states: 0, text: "refine ${label}: unexpected verdict" },
     }
 }
 
-/// Replays a witness on a fresh harness and on the model, and prints both
-/// sides at the first step where they differ.
+/// Replays a witness on a fresh harness and on the model, and describes
+/// both sides at the first step where they differ.
 priv fn disagreement(c: Config, steps: Vec<Action>) -> str {
     let sut = Harness.new(c)
     verify.Sut.reset(mut sut)
@@ -520,8 +566,12 @@ priv fn disagreement(c: Config, steps: Vec<Action>) -> str {
     "the witness replays without a difference\n"
 }
 
-test "refine: one timeout, no proposals" {
-    let r = refine_stats("1 timeout", Config { max_term: 1, max_log: 1, max_timeouts: 1 }, true)
-    let _ = dbg(r.text.clone())
+/// Refines `c` and requires the verdict `Proved`, with one implementation
+/// state for each of the model's `states` states.
+priv fn expect_refined(label: str, c: Config, states: u64) needs { std.test.Asserts, std.sys.Stdio } {
+    let r = refine_stats(label, c, false)
+    report(r.text)
     assert r.proved
+    assert r.states == states
+    assert r.impl_states == states
 }

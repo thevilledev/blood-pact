@@ -1,0 +1,41 @@
+namespace pact.model
+
+// The refinement proofs: three real `pact.RawNode`s and the messages between
+// them behave exactly as the model says, within each bound. `Spec.refine`
+// walks every reachable implementation state. From each one it applies every
+// action the model allows and compares the state reached with the model's,
+// field for field, messages in flight included; and it applies every other
+// action the model offers anywhere and requires the harness to refuse it.
+
+test "refine: one timeout, no proposals" {
+    // Every node is observed again around every input, to check the
+    // harness's own bookkeeping.
+    let r = refine_stats("one_timeout, thorough", one_timeout(), true)
+    provide { std.sys.Host } { report(r.text) }
+    assert r.proved
+    assert r.impl_states == 628
+}
+
+test "refine: two timeouts, logs of one entry" {
+    provide { std.sys.Host } { expect_refined("two_timeouts_short_log", two_timeouts_short_log(), 27406) }
+}
+
+test "refine: one election, a message lost and a message duplicated" {
+    provide { std.sys.Host } { expect_refined("lossy_election", lossy_election(), 14311) }
+}
+
+@timeout(ms: 120000)
+test "refine: one entry per append" {
+    provide { std.sys.Host } { expect_refined("one_entry_appends", one_entry_appends(), 87795) }
+}
+
+@timeout(ms: 120000)
+test "refine: two elections, node 1 twice" {
+    provide { std.sys.Host } { expect_refined("two_elections_by(1, 1)", two_elections_by(1, 1), 103431) }
+}
+
+// The largest refinement of the default run: about a minute in a dev build.
+@timeout(ms: 300000)
+test "refine: two elections, node 1 then node 2" {
+    provide { std.sys.Host } { expect_refined("two_elections_by(1, 2)", two_elections_by(1, 2), 333891) }
+}

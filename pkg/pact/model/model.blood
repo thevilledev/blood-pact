@@ -34,6 +34,8 @@ pub const BAG_CAP: u64 = 16
 /// real nodes start from a snapshot at this term, while their own term is 0,
 /// as in etcd's interaction tests.
 pub const BASE_TERM: u8 = 1
+/// For `Config.max_dups`: no limit on duplicate deliveries.
+pub const UNLIMITED: u8 = 255
 
 pub const FOLLOWER: u8 = 0
 pub const CANDIDATE: u8 = 1
@@ -239,7 +241,8 @@ pub struct Config {
     pub entries_per_msg: u8 = 0
     /// How many messages may be lost.
     pub max_drops: u8 = 0
-    /// How many times a message may be delivered and stay in flight.
+    /// How many times a message may be delivered and stay in flight;
+    /// `UNLIMITED` for any number of times.
     pub max_dups: u8 = 0
     pub mutant: Mutant = Mutant.None
 }
@@ -343,7 +346,27 @@ pub fn propose_allowed(c: Config, proposed: u8, v: u8, role: u8, len: u8) -> boo
 
 pub fn drop_allowed(c: Config, drops: u8) -> bool { drops < c.max_drops }
 
-pub fn duplicate_allowed(c: Config, dups: u8) -> bool { dups < c.max_dups }
+pub fn duplicate_allowed(c: Config, dups: u8) -> bool { c.max_dups == UNLIMITED || dups < c.max_dups }
+
+/// The duplicate budget used after one more duplicate. Without a limit
+/// nothing is counted, so that a duplicate that changes nothing leaves the
+/// state as it was.
+pub fn duplicates_after(c: Config, dups: u8) -> u8 { if c.max_dups == UNLIMITED { dups } else { dups + 1 } }
+
+/// `c` with an ordered schedule of timeouts: these nodes time out, in this
+/// order, and no others. At most eight.
+pub fn Config.with_schedule(c: Config, ids: Vec<u8>) -> Config {
+    let out: Config = c
+    out.schedule = [0u8; 8]
+    out.schedule_len = 0
+    for id in ids {
+        if out.schedule_len < 8 {
+            out.schedule[out.schedule_len.to_u64()] = id
+            out.schedule_len += 1
+        }
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // The network
@@ -806,7 +829,7 @@ pub fn step(c: Config, s: State, a: Action) -> Option<State> {
         },
         Action.Duplicate(w) => {
             if !duplicate_allowed(c, s.dups) || !bag_has(s, w) { return .None }
-            n.dups += 1
+            n.dups = duplicates_after(c, s.dups)
             handle(c, mut n, unpack(w))
         },
     }
