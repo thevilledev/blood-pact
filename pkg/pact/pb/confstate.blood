@@ -1,0 +1,20 @@
+namespace pact.pb
+
+// A port of etcd-io/raft v3.7.0 raftpb/confstate.go.
+
+priv fn sorted(ids: Vec<u64>) -> Vec<u64> {
+    let out = ids.clone()
+    out.sort()
+    out
+}
+
+/// Whether the two describe the same config: the same members in each list,
+/// in any order, and the same `auto_leave`, where absent means false.
+pub fn ConfState.equivalent(a: ConfState, b: ConfState) -> bool {
+    sorted(a.voters) == sorted(b.voters)
+        && sorted(a.learners) == sorted(b.learners)
+        && sorted(a.voters_outgoing) == sorted(b.voters_outgoing)
+        && sorted(a.learners_next) == sorted(b.learners_next)
+        && a.auto_leave() == b.auto_leave()
+        && a.unknown == b.unknown
+}

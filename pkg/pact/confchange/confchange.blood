@@ -1,0 +1,263 @@
+namespace pact.confchange
+
+// A port of etcd-io/raft v3.7.0 confchange/confchange.go.
+
+/// Why a configuration change was refused; `what` is etcd's message.
+@derive(Eq, Show)
+pub struct Error {
+    pub what: str
+}
+
+/// Applies configuration changes to a copy of a tracker's config and progress.
+/// It never edits its input; each operation answers the new config and
+/// progress map, or an error.
+pub struct Changer {
+    pub tracker: pact.tracker.ProgressTracker
+    pub last_index: u64 = 0
+}
+
+/// Checks the invariants of the current config, then copies it and the
+/// progress map for editing.
+priv fn check_and_copy(c: Changer) -> (pact.tracker.Config, pact.tracker.IdMap<pact.tracker.Progress>) fails { Error } {
+    let cfg = c.tracker.config.clone()
+    let trk = c.tracker.progress.clone()
+    check_invariants(cfg, trk)?
+    (cfg, trk)
+}
+
+priv fn joint(cfg: pact.tracker.Config) -> bool {
+    cfg.voters.outgoing.len() > 0
+}
+
+/// Checks that the config and the progress map agree with each other and with
+/// what this package assumes.
+priv fn check_invariants(cfg: pact.tracker.Config, trk: pact.tracker.IdMap<pact.tracker.Progress>) fails { Error } {
+    // Every node in the config has a Progress. The reverse does not hold: a
+    // node being removed keeps its Progress until the joint config is left.
+    for id in cfg.voters.ids().ids() {
+        if !trk.contains(id) { fail Error { what: "no progress for $id" } }
+    }
+    for id in cfg.learners.ids() {
+        if !trk.contains(id) { fail Error { what: "no progress for $id" } }
+    }
+    for id in cfg.learners_next.ids() {
+        if !trk.contains(id) { fail Error { what: "no progress for $id" } }
+    }
+
+    // A LearnersNext node is still an outgoing voter and not yet a learner.
+    for id in cfg.learners_next.ids() {
+        if !cfg.voters.outgoing.contains(id) {
+            fail Error { what: "$id is in LearnersNext, but not Voters[1]" }
+        }
+        if trk.position(id) is .Some(i) && trk.vals[i].is_learner {
+            fail Error { what: "$id is in LearnersNext, but is already marked as learner" }
+        }
+    }
+    // A learner is in neither half of the voters, and is marked as a learner.
+    for id in cfg.learners.ids() {
+        if cfg.voters.outgoing.contains(id) {
+            fail Error { what: "$id is in Learners and Voters[1]" }
+        }
+        if cfg.voters.incoming.contains(id) {
+            fail Error { what: "$id is in Learners and Voters[0]" }
+        }
+        if trk.position(id) is .Some(i) && !trk.vals[i].is_learner {
+            fail Error { what: "$id is in Learners, but is not marked as learner" }
+        }
+    }
+
+    if !joint(cfg) {
+        // Go also checks that the outgoing voters and LearnersNext are nil
+        // rather than empty; an empty set is the only empty there is here.
+        if cfg.auto_leave {
+            fail Error { what: "AutoLeave must be false when not joint" }
+        }
+    }
+}
+
+/// Enters a joint configuration: the current voters become the outgoing half
+/// and `ccs` is applied to the incoming half. Decisions then need a majority
+/// of both halves until `leave_joint`. Both steps must be committed by the
+/// joint quorum.
+///
+/// `auto_leave` asks Raft to leave the joint config by itself once it can.
+pub fn Changer.enter_joint(c: Changer, auto_leave: bool, ccs: [pact.pb.ConfChangeSingle]) -> (pact.tracker.Config, pact.tracker.IdMap<pact.tracker.Progress>) fails { Error } {
+    let ct = check_and_copy(c)?
+    let cfg = ct.0
+    let trk = ct.1
+    if joint(cfg) {
+        fail Error { what: "config is already joint" }
+    }
+    if cfg.voters.incoming.is_empty() {
+        // Adding nodes to an empty config is allowed, to bootstrap, but an
+        // empty config cannot become joint.
+        fail Error { what: "can't make a zero-voter config joint" }
+    }
+    // Copy the incoming voters to the outgoing half.
+    cfg.voters.outgoing = cfg.voters.incoming.clone()
+
+    apply(c, mut cfg, mut trk, ccs)?
+    cfg.auto_leave = auto_leave
+    check_invariants(cfg, trk)?
+    (cfg, trk)
+}
+
+/// Leaves a joint configuration: the outgoing half is dropped, nodes waiting
+/// in `learners_next` become learners, and nodes left in neither half lose
+/// their progress.
+pub fn Changer.leave_joint(c: Changer) -> (pact.tracker.Config, pact.tracker.IdMap<pact.tracker.Progress>) fails { Error } {
+    let ct = check_and_copy(c)?
+    let cfg = ct.0
+    let trk = ct.1
+    if !joint(cfg) {
+        fail Error { what: "can't leave a non-joint config" }
+    }
+    for id in cfg.learners_next.ids() {
+        cfg.learners.insert(id)
+        if trk.position(id) is .Some(i) { trk.vals[i].is_learner = true }
+    }
+    cfg.learners_next = pact.quorum.MajorityConfig.new()
+
+    for id in cfg.voters.outgoing.ids() {
+        let is_voter = cfg.voters.incoming.contains(id)
+        let is_learner = cfg.learners.contains(id)
+        if !is_voter && !is_learner { trk.remove(id) }
+    }
+    cfg.voters.outgoing = pact.quorum.MajorityConfig.new()
+    cfg.auto_leave = false
+
+    check_invariants(cfg, trk)?
+    (cfg, trk)
+}
+
+/// Applies changes that alter the incoming voters by at most one. Refused in
+/// a joint config, and when more than one voter would change.
+pub fn Changer.simple(c: Changer, ccs: [pact.pb.ConfChangeSingle]) -> (pact.tracker.Config, pact.tracker.IdMap<pact.tracker.Progress>) fails { Error } {
+    let ct = check_and_copy(c)?
+    let cfg = ct.0
+    let trk = ct.1
+    if joint(cfg) {
+        fail Error { what: "can't apply simple config change in joint config" }
+    }
+    apply(c, mut cfg, mut trk, ccs)?
+    if symdiff(c.tracker.config.voters.incoming, cfg.voters.incoming) > 1 {
+        fail Error { what: "more than one voter changed without entering joint config" }
+    }
+    check_invariants(cfg, trk)?
+    (cfg, trk)
+}
+
+/// Applies each change to the incoming half. The outgoing half is never
+/// touched here.
+priv fn apply(c: Changer, mut cfg: pact.tracker.Config, mut trk: pact.tracker.IdMap<pact.tracker.Progress>, ccs: [pact.pb.ConfChangeSingle]) fails { Error } {
+    for cc in ccs {
+        let id = cc.node_id()
+        // etcd zeroes the node id when it decides, downstream of Raft, not to
+        // apply a change.
+        if id == 0 { continue }
+        match cc.kind() {
+            .ConfChangeAddNode => make_voter(c, mut cfg, mut trk, id),
+            .ConfChangeAddLearnerNode => make_learner(c, mut cfg, mut trk, id),
+            .ConfChangeRemoveNode => remove(mut cfg, mut trk, id),
+            .ConfChangeUpdateNode => (),
+            .Unknown(v) => fail Error { what: "unexpected conf type $v" },
+        }
+    }
+    if cfg.voters.incoming.is_empty() {
+        fail Error { what: "removed all voters" }
+    }
+}
+
+/// Adds `id` as a voter in the incoming half, or promotes it if it is tracked.
+priv fn make_voter(c: Changer, mut cfg: pact.tracker.Config, mut trk: pact.tracker.IdMap<pact.tracker.Progress>, id: u64) {
+    let .Some(i) = trk.position(id) else {
+        init_progress(c, mut cfg, mut trk, id, false)
+        return
+    }
+    trk.vals[i].is_learner = false
+    cfg.learners.remove(id)
+    cfg.learners_next.remove(id)
+    cfg.voters.incoming.insert(id)
+}
+
+/// Makes `id` a learner, or records that it becomes one when the joint config
+/// is left. A no-op if it already is a learner.
+///
+/// A voter that is being demoted while it is still in the outgoing half
+/// cannot be a learner yet, because voters and learners must not overlap. It
+/// goes to `learners_next` and becomes a learner in `leave_joint`.
+priv fn make_learner(c: Changer, mut cfg: pact.tracker.Config, mut trk: pact.tracker.IdMap<pact.tracker.Progress>, id: u64) {
+    let .Some(i) = trk.position(id) else {
+        init_progress(c, mut cfg, mut trk, id, true)
+        return
+    }
+    if trk.vals[i].is_learner { return }
+    // Remove any existing voter in the incoming half, then put the progress
+    // back in case removing dropped it.
+    let pr = trk.vals[i].clone()
+    remove(mut cfg, mut trk, id)
+    if cfg.voters.outgoing.contains(id) {
+        cfg.learners_next.insert(id)
+    } else {
+        pr.is_learner = true
+        cfg.learners.insert(id)
+    }
+    trk.insert(id, move pr)
+}
+
+/// Removes `id` from the incoming half and the learner sets. Its progress
+/// stays while it is still an outgoing voter.
+priv fn remove(mut cfg: pact.tracker.Config, mut trk: pact.tracker.IdMap<pact.tracker.Progress>, id: u64) {
+    if !trk.contains(id) { return }
+
+    cfg.voters.incoming.remove(id)
+    cfg.learners.remove(id)
+    cfg.learners_next.remove(id)
+
+    if !cfg.voters.outgoing.contains(id) { trk.remove(id) }
+}
+
+/// Starts tracking `id` as a voter or a learner.
+priv fn init_progress(c: Changer, mut cfg: pact.tracker.Config, mut trk: pact.tracker.IdMap<pact.tracker.Progress>, id: u64, is_learner: bool) {
+    if !is_learner {
+        cfg.voters.incoming.insert(id)
+    } else {
+        cfg.learners.insert(id)
+    }
+    trk.insert(id, pact.tracker.Progress {
+        // The follower is probed from the leader's last index. `last_index`
+        // is often off by a config-change entry or two, which is harmless:
+        // the leader notices when it replicates.
+        matched: 0
+        next: std.num.max(c.last_index, 1)
+        inflights: pact.tracker.Inflights.new(c.tracker.max_inflight, c.tracker.max_inflight_bytes)
+        is_learner
+        // A new node counts as recently active. Otherwise CheckQuorum could
+        // make the leader step down before the node has had a chance to
+        // answer.
+        recent_active: true
+    })
+}
+
+/// How many ids are in exactly one of `l` and `r`.
+priv fn symdiff(l: pact.quorum.MajorityConfig, r: pact.quorum.MajorityConfig) -> u64 {
+    let n: u64 = 0
+    for id in l.ids() {
+        if !r.contains(id) { n += 1 }
+    }
+    for id in r.ids() {
+        if !l.contains(id) { n += 1 }
+    }
+    n
+}
+
+/// `ConfChangeAddNode(1) ConfChangeRemoveNode(2)`: the changes, as etcd logs
+/// them.
+pub fn describe(ccs: [pact.pb.ConfChangeSingle]) -> str {
+    let out: str = ""
+    for cc in ccs {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${cc.kind().name()}(${cc.node_id()})")
+    }
+    out
+}

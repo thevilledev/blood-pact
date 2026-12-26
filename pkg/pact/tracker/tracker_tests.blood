@@ -1,0 +1,267 @@
+namespace pact.tracker
+
+// Ported from etcd-io/raft v3.7.0 tracker/inflights_test.go and
+// tracker/progress_test.go.
+
+priv fn fill(mut in_: Inflights, from: u64, to: u64, bytes: u64) {
+    for i in from..to { in_.add(i, bytes) }
+}
+
+test "inflights add fills the window in order" {
+    let in_ = Inflights.new(10, 0)
+    fill(mut in_, 0, 5, 1)
+    assert in_.count() == 5
+    assert !in_.full()
+    fill(mut in_, 5, 10, 1)
+    assert in_.count() == 10
+    assert in_.full()
+}
+
+test "inflights free_le releases acknowledged appends" {
+    let in_ = Inflights.new(10, 0)
+    fill(mut in_, 0, 10, 1)
+    in_.free_le(0)
+    assert in_.count() == 9
+    in_.free_le(4)
+    assert in_.count() == 5
+    in_.free_le(4)
+    assert in_.count() == 5
+    in_.free_le(8)
+    assert in_.count() == 1
+    assert !in_.full()
+    in_.free_le(100)
+    assert in_.count() == 0
+}
+
+test "inflights wraps around its ring buffer" {
+    let in_ = Inflights.new(10, 0)
+    fill(mut in_, 0, 10, 1)
+    in_.free_le(4)
+    // Indexes 10..15 wrap to the front of the buffer.
+    fill(mut in_, 10, 15, 1)
+    assert in_.count() == 10
+    assert in_.full()
+    in_.free_le(12)
+    assert in_.count() == 2
+    in_.free_le(14)
+    assert in_.count() == 0
+    // An empty window restarts at the front.
+    fill(mut in_, 15, 25, 1)
+    assert in_.full()
+    in_.free_le(24)
+    assert in_.count() == 0
+}
+
+test "inflights free_le ignores an index left of the window" {
+    let in_ = Inflights.new(10, 0)
+    fill(mut in_, 5, 10, 1)
+    in_.free_le(4)
+    assert in_.count() == 5
+}
+
+test "inflights byte limit is soft" {
+    let in_ = Inflights.new(100, 1000)
+    in_.add(1, 400)
+    assert !in_.full()
+    in_.add(2, 599)
+    assert !in_.full()
+    // One append may take the total past the limit.
+    in_.add(3, 500)
+    assert in_.full()
+    in_.free_le(1)
+    assert in_.full()
+    in_.free_le(2)
+    assert !in_.full()
+    assert in_.count() == 1
+}
+
+test "inflights reset frees everything" {
+    let in_ = Inflights.new(4, 0)
+    fill(mut in_, 0, 4, 1)
+    assert in_.full()
+    in_.reset()
+    assert in_.count() == 0
+    assert !in_.full()
+    fill(mut in_, 0, 4, 1)
+    assert in_.full()
+}
+
+@derive(Copy)
+priv struct PausedCase { state: StateType, paused: bool, want: bool }
+
+test "progress is_paused" {
+    let cases: Vec<PausedCase> = [
+        PausedCase { state: .StateProbe, paused: false, want: false },
+        PausedCase { state: .StateProbe, paused: true, want: true },
+        PausedCase { state: .StateReplicate, paused: false, want: false },
+        PausedCase { state: .StateReplicate, paused: true, want: true },
+        PausedCase { state: .StateSnapshot, paused: false, want: true },
+        PausedCase { state: .StateSnapshot, paused: true, want: true },
+    ]
+    for c in cases {
+        let p = Progress { state: c.state, msg_app_flow_paused: c.paused, inflights: Inflights.new(256, 0) }
+        assert p.is_paused() == c.want
+    }
+}
+
+test "progress become_probe" {
+    let a = Progress { state: .StateReplicate, matched: 1, next: 5, inflights: Inflights.new(256, 0) }
+    a.become_probe()
+    assert a.state == .StateProbe && a.matched == 1 && a.next == 2
+
+    let b = Progress { state: .StateSnapshot, matched: 1, next: 5, pending_snapshot: 10, inflights: Inflights.new(256, 0) }
+    b.become_probe()
+    assert b.state == .StateProbe && b.matched == 1 && b.next == 11
+
+    let c = Progress { state: .StateSnapshot, matched: 1, next: 5, pending_snapshot: 0, inflights: Inflights.new(256, 0) }
+    c.become_probe()
+    assert c.state == .StateProbe && c.matched == 1 && c.next == 2
+}
+
+test "progress become_replicate and become_snapshot" {
+    let p = Progress { state: .StateProbe, matched: 1, next: 5, inflights: Inflights.new(256, 0) }
+    p.become_replicate()
+    assert p.state == .StateReplicate && p.matched == 1 && p.next == 2
+
+    let q = Progress { state: .StateProbe, matched: 1, next: 5, inflights: Inflights.new(256, 0) }
+    q.become_snapshot(10)
+    assert q.state == .StateSnapshot && q.matched == 1 && q.pending_snapshot == 10
+    assert q.next == 11 && q.sent_commit == 10
+}
+
+@derive(Copy)
+priv struct UpdateCase { update: u64, wm: u64, wn: u64, wok: bool }
+
+test "progress maybe_update never moves backwards" {
+    let cases: Vec<UpdateCase> = [
+        UpdateCase { update: 2, wm: 3, wn: 5, wok: false },
+        UpdateCase { update: 3, wm: 3, wn: 5, wok: false },
+        UpdateCase { update: 4, wm: 4, wn: 5, wok: true },
+        UpdateCase { update: 5, wm: 5, wn: 6, wok: true },
+    ]
+    for c in cases {
+        let p = Progress { matched: 3, next: 5 }
+        assert p.maybe_update(c.update) == c.wok
+        assert p.matched == c.wm
+        assert p.next == c.wn
+    }
+}
+
+@derive(Copy)
+priv struct DecrCase { state: StateType, m: u64, n: u64, rejected: u64, last: u64, w: bool, wn: u64 }
+
+test "progress maybe_decr_to" {
+    let cases: Vec<DecrCase> = [
+        // In replicate state a rejection at or below match is stale.
+        DecrCase { state: .StateReplicate, m: 5, n: 10, rejected: 5, last: 5, w: false, wn: 10 },
+        DecrCase { state: .StateReplicate, m: 5, n: 10, rejected: 4, last: 4, w: false, wn: 10 },
+        // Otherwise fall straight back to match + 1.
+        DecrCase { state: .StateReplicate, m: 5, n: 10, rejected: 9, last: 9, w: true, wn: 6 },
+        // In probe state the rejection must answer next - 1.
+        DecrCase { state: .StateProbe, m: 0, n: 0, rejected: 0, last: 0, w: false, wn: 0 },
+        DecrCase { state: .StateProbe, m: 0, n: 10, rejected: 5, last: 5, w: false, wn: 10 },
+        DecrCase { state: .StateProbe, m: 0, n: 10, rejected: 9, last: 9, w: true, wn: 9 },
+        DecrCase { state: .StateProbe, m: 0, n: 2, rejected: 1, last: 1, w: true, wn: 1 },
+        DecrCase { state: .StateProbe, m: 0, n: 1, rejected: 0, last: 0, w: true, wn: 1 },
+        DecrCase { state: .StateProbe, m: 0, n: 10, rejected: 9, last: 2, w: true, wn: 3 },
+        DecrCase { state: .StateProbe, m: 0, n: 10, rejected: 9, last: 0, w: true, wn: 1 },
+    ]
+    for c in cases {
+        let p = Progress { state: c.state, matched: c.m, next: c.n }
+        assert p.maybe_decr_to(c.rejected, c.last) == c.w
+        assert p.matched == c.m
+        assert p.next == c.wn
+    }
+}
+
+test "progress prints as etcd does" {
+    let p = Progress { state: .StateReplicate, matched: 3, next: 6, recent_active: true, inflights: Inflights.new(2, 0) }
+    assert p.to_str() == "StateReplicate match=3 next=6"
+    p.inflights.add(4, 10)
+    p.inflights.add(5, 10)
+    p.msg_app_flow_paused = true
+    p.is_learner = true
+    assert p.to_str() == "StateReplicate match=3 next=6 learner paused inflight=2[full]"
+    let q = Progress { matched: 0, next: 1, inflights: Inflights.new(2, 0) }
+    q.become_snapshot(7)
+    assert q.to_str() == "StateSnapshot match=0 next=8 paused pendingSnap=7 inactive"
+}
+
+test "id map stays sorted and replaces on insert" {
+    let m: IdMap<u64> = IdMap.new()
+    m.insert(3, 30)
+    m.insert(1, 10)
+    m.insert(2, 20)
+    m.insert(3, 33)
+    assert m.ids == [1, 2, 3]
+    assert m.vals == [10, 20, 33]
+    assert m.position(2) == .Some(1)
+    assert m.position(9) == .None
+    m.remove(2)
+    m.remove(9)
+    assert m.ids == [1, 3]
+    assert m.contains(3) && !m.contains(2)
+}
+
+priv fn tracker_of(voters: [u64], matched: [u64]) -> ProgressTracker {
+    let t = ProgressTracker.new(8, 0)
+    for i in 0..voters.len() {
+        t.config.voters.incoming.insert(voters[i])
+        t.progress.insert(voters[i], Progress { matched: matched[i], next: matched[i] + 1, inflights: Inflights.new(8, 0) })
+    }
+    t
+}
+
+test "tracker committed is the majority match index" {
+    let t = tracker_of([1, 2, 3], [5, 3, 1])
+    assert t.committed() == 3
+    assert !t.is_singleton()
+    assert tracker_of([7], [9]).is_singleton()
+    assert tracker_of([7], [9]).committed() == 9
+}
+
+test "tracker tallies votes over voters only" {
+    let t = tracker_of([1, 2, 3], [0, 0, 0])
+    t.config.learners.insert(4)
+    t.progress.insert(4, Progress { is_learner: true, next: 1, inflights: Inflights.new(8, 0) })
+    t.record_vote(1, true)
+    t.record_vote(4, true)
+    let a = t.tally_votes()
+    assert a.0 == 1 && a.1 == 0 && a.2 == .VotePending
+    t.record_vote(2, false)
+    // A node's first vote stands.
+    t.record_vote(2, true)
+    let b = t.tally_votes()
+    assert b.0 == 1 && b.1 == 1 && b.2 == .VotePending
+    t.record_vote(3, true)
+    let c = t.tally_votes()
+    assert c.0 == 2 && c.1 == 1 && c.2 == .VoteWon
+    t.reset_votes()
+    assert t.tally_votes().2 == .VotePending
+}
+
+test "tracker quorum_active follows recent activity" {
+    let t = tracker_of([1, 2, 3], [0, 0, 0])
+    assert !t.quorum_active()
+    t.progress.vals[0].recent_active = true
+    assert !t.quorum_active()
+    t.progress.vals[2].recent_active = true
+    assert t.quorum_active()
+}
+
+test "tracker conf_state and config print as etcd does" {
+    let t = tracker_of([3, 1, 2], [0, 0, 0])
+    t.config.voters.outgoing.insert(1)
+    t.config.learners.insert(4)
+    t.config.learners_next.insert(2)
+    t.config.auto_leave = true
+    assert t.config.to_str() == "voters=(1 2 3)&&(1) learners=(4) learners_next=(2) autoleave"
+    let cs = t.conf_state()
+    assert cs.voters == [1, 2, 3]
+    assert cs.voters_outgoing == [1]
+    assert cs.learners == [4]
+    assert cs.learners_next == [2]
+    assert cs.auto_leave == .Some(true)
+    assert t.voter_nodes() == [1, 2, 3]
+    assert t.learner_nodes() == [4]
+}

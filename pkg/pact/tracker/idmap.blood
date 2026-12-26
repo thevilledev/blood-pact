@@ -1,0 +1,62 @@
+namespace pact.tracker
+
+/// A small map keyed by node id, kept sorted by id. Go uses `map[uint64]T` and
+/// sorts the keys whenever order matters; keeping them sorted makes every
+/// iteration deterministic and gives equal maps equal representations.
+///
+/// Go holds `*Progress` values and mutates through the pointer. Here a lookup
+/// answers a position, and the caller edits `vals[i]` in place.
+@derive(Eq)
+pub struct IdMap<V> {
+    /// Ascending, unique.
+    pub ids: Vec<u64> = []
+    /// `vals[i]` belongs to `ids[i]`.
+    pub vals: Vec<V> = []
+}
+
+pub fn IdMap.new<V>() -> IdMap<V> {
+    IdMap { ids: [], vals: [] }
+}
+
+pub fn IdMap.len<V>(m: IdMap<V>) -> u64 { m.ids.len() }
+
+pub fn IdMap.is_empty<V>(m: IdMap<V>) -> bool { m.ids.is_empty() }
+
+/// Where `id` is stored, or `.None`.
+pub fn IdMap.position<V>(m: IdMap<V>, id: u64) -> Option<u64> {
+    for i in 0..m.ids.len() {
+        if m.ids[i] == id { return .Some(i) }
+        if m.ids[i] > id { return .None }
+    }
+    .None
+}
+
+pub fn IdMap.contains<V>(m: IdMap<V>, id: u64) -> bool {
+    m.position(id) is .Some(_)
+}
+
+/// Stores `v` under `id`, replacing any earlier value.
+pub fn IdMap.insert<V>(mut m: IdMap<V>, id: u64, move v: V) {
+    let n = m.ids.len()
+    let at: u64 = 0
+    while at < n && m.ids[at] < id { at += 1 }
+    if at < n && m.ids[at] == id {
+        m.vals[at] = v
+        return
+    }
+    // In bounds: `at <= n`.
+    m.ids.insert(at, id) ?? ()
+    m.vals.insert(at, move v) ?? ()
+}
+
+/// Drops `id`; a no-op when it is absent.
+pub fn IdMap.remove<V>(mut m: IdMap<V>, id: u64) {
+    let .Some(at) = m.position(id) else { return }
+    let _ = m.ids.try_remove(at)
+    let _ = m.vals.try_remove(at)
+}
+
+pub fn IdMap.clear<V>(mut m: IdMap<V>) {
+    m.ids.clear()
+    m.vals.clear()
+}
