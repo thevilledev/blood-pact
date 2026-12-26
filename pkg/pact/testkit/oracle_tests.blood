@@ -1,0 +1,37 @@
+namespace pact.testkit
+
+// Replays the oracle corpus: random interaction scripts with the output
+// etcd-io/raft v3.7.0 gave for them, recorded by interop/go/oracle. See
+// testdata/oracle/README.md. The corpus is the seeds 0..199.
+
+const ORACLE_SEEDS: u64 = 200
+
+priv fn oracle_range(first: u64, last: u64) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Malformed, pact.datadriven.ParseError } {
+    let cases: u64 = 0
+    let seed = first
+    while seed < last {
+        let n = check_file("testdata/oracle", "oracle_$seed.txt")?
+        assert n > 0
+        cases += n
+        seed += 1
+    }
+    cases
+}
+
+test "oracle corpus: seeds 0 to 49" {
+    provide { std.sys.Host } { assert oracle_range(0, 50)? > 0 }
+}
+
+test "oracle corpus: seeds 50 to 99" {
+    provide { std.sys.Host } { assert oracle_range(50, 100)? > 0 }
+}
+
+test "oracle corpus: seeds 100 to 149" {
+    provide { std.sys.Host } { assert oracle_range(100, 150)? > 0 }
+}
+
+test "oracle corpus: seeds 150 to 199" {
+    provide { std.sys.Host } { assert oracle_range(150, ORACLE_SEEDS)? > 0 }
+}

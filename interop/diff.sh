@@ -1,11 +1,12 @@
 #!/bin/sh
-# Generates fresh oracle files for the port to be compared against.
+# Differential test of the Blood port against etcd-io/raft.
 #
 # usage: interop/diff.sh N [FIRST_SEED]
 #
 # Writes the files for the N seeds FIRST_SEED..FIRST_SEED+N-1 into
-# testdata/oracle-gen/ (not checked in; emptied first) and prints that
-# directory. Each file is a random interaction script with the output real
+# testdata/oracle-gen/ (not checked in; emptied first), replays each through
+# the Blood port and compares the output byte for byte. Prints a summary
+# line; exits 1 if any output differs. Each file is a random interaction script with the output real
 # etcd-io/raft v3.7.0 gives for it; see testdata/oracle/README.md. Seeds whose
 # script makes etcd raft panic have no file.
 #
@@ -30,10 +31,10 @@ mkdir -p "$out"
 rm -f "$out"/oracle_*.txt
 (cd "$root/interop/go" && go run ./cmd/oracle -seed "$first" -n "$n" -out "$out") >&2
 
-# ---- REPLAY PLACEHOLDER ------------------------------------------------------
-# The command that replays every file in "$out" through the Blood port and
-# fails on the first output that differs goes on the next line.
-: "REPLAY COMMAND GOES HERE: $out"
-# ------------------------------------------------------------------------------
-
-echo "$out"
+# Replay every file through the Blood port. The replay tool prints the first
+# differences on stderr and a summary line on stdout, and exits 1 if any
+# output differs.
+(cd "$out" && ls | grep '^oracle_[0-9]*\.txt$' > index.txt)
+bin=$out/replay
+(cd "$root" && blood build pact.replay.main -o "$bin") >&2
+"$bin" --list "$out/index.txt"

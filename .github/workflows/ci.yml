@@ -82,3 +82,42 @@ jobs:
           git clone --depth 1 --branch v3.7.0 https://github.com/etcd-io/raft "$RUNNER_TEMP/etcd-raft"
           test "$(git -C "$RUNNER_TEMP/etcd-raft" rev-parse HEAD)" = b867cf13f6bc0dae21204302df97bc2355c3af55
           scripts/check_testdata.sh "$RUNNER_TEMP/etcd-raft"
+
+  # Differential test: random interaction scripts are run through the real
+  # etcd-io/raft, then replayed through the Blood port. Every output must
+  # match byte for byte.
+  diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      - name: 10,000 random scripts match etcd-io/raft
+        run: ./interop/diff.sh 10000
