@@ -1,0 +1,237 @@
+namespace pact.model
+
+// Liveness: what must eventually happen. `verify` assumes no stuttering: a
+// run goes on while any action is enabled, and stops for good only in a
+// state with none. Fairness laws say which actions cannot be put off
+// forever. A bounded model without duplicates has only finite runs and needs
+// no law; `duplicates_forever` has cycles and does.
+
+/// What a liveness property talks about.
+@derive(Copy)
+pub enum Pred {
+    /// Some node is leader.
+    HasLeader
+    /// The client value has been proposed.
+    Proposed
+    /// Every node holds the client value in its log.
+    StoredEverywhere
+    /// Two nodes have committed the client value.
+    CommittedByQuorum
+    /// Every node has committed the client value.
+    CommittedEverywhere
+    /// Every node has committed the first entry: the leader's empty one.
+    FirstEntryCommittedEverywhere
+}
+
+/// The fairness laws: which kind of step cannot be postponed forever.
+@derive(Copy, Eq)
+pub enum Law {
+    /// Some message is eventually delivered and leaves the network.
+    Delivery
+    /// On this channel, `(from - 1) * 3 + (to - 1)`, some message is
+    /// eventually delivered and leaves the network.
+    Channel(u8)
+    /// A leader that can take the client's value eventually does.
+    Proposal
+}
+
+/// A fairness scheme: which law a delivery answers to.
+@derive(Copy, Eq)
+pub enum Scheme {
+    /// All deliveries answer to one law.
+    OneLaw
+    /// Each of the six channels has its own law.
+    PerChannel
+}
+
+/// A model with the temporal vocabulary above.
+@derive(Copy)
+pub struct Live {
+    pub cfg: Config
+    pub scheme: Scheme
+}
+
+impl verify.Model<State, Action> for Live {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(init()) }
+    fn actions(m: Self, s: State, mut out: Vec<Action>) { actions(m.cfg, s, mut out) }
+    fn step(m: Self, s: State, a: Action) -> Option<State> { step(m.cfg, s, a) }
+    fn check(m: Self, s: State, mut out: Vec<verify.FailureId>) { verify.Model.check(m.cfg, s, mut out) }
+}
+
+/// Whether node `i` holds client value `v` at or below index `upto`.
+priv fn holds_value(s: State, i: u64, v: u8, upto: u8) -> bool {
+    let k: u8 = 1
+    while k <= upto {
+        if entry_val(log_at(s.log[i], k)) == v { return true }
+        k += 1
+    }
+    false
+}
+
+priv fn committed_value(s: State, i: u64) -> bool { holds_value(s, i, 1, s.commit[i]) }
+
+impl verify.Temporal<State, Action, Pred, Law> for Live {
+    fn holds(_m: Self, p: Pred, s: State) -> bool {
+        match p {
+            Pred.HasLeader => s.role[0] == LEADER || s.role[1] == LEADER || s.role[2] == LEADER,
+            Pred.Proposed => s.proposed >= 1,
+            Pred.StoredEverywhere => holds_value(s, 0, 1, LOG_CAP) && holds_value(s, 1, 1, LOG_CAP) && holds_value(s, 2, 1, LOG_CAP),
+            Pred.CommittedByQuorum => {
+                let n: u8 = 0
+                for i in 0..NODES {
+                    if committed_value(s, i) { n += 1 }
+                }
+                n >= 2
+            },
+            Pred.CommittedEverywhere => committed_value(s, 0) && committed_value(s, 1) && committed_value(s, 2),
+            Pred.FirstEntryCommittedEverywhere => s.commit[0] >= 1 && s.commit[1] >= 1 && s.commit[2] >= 1,
+        }
+    }
+    fn law(m: Self, a: Action) -> Option<Law> {
+        match a {
+            Action.Deliver(w) => {
+                if m.scheme == Scheme.OneLaw { return .Some(Law.Delivery) }
+                let msg: Msg = unpack(w)
+                .Some(Law.Channel((msg.from - 1) * 3 + (msg.to - 1)))
+            },
+            Action.Propose { .. } => .Some(Law.Proposal),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 {
+        match law {
+            Law.Channel(c) => c,
+            Law.Delivery => 9,
+            Law.Proposal => 10,
+        }
+    }
+}
+
+/// Weak fairness for every channel between two different nodes.
+priv fn fair_channels() -> Vec<verify.Fairness<Law>> {
+    let out: Vec<verify.Fairness<Law>> = []
+    for from in 0..3u8 {
+        for to in 0..3u8 {
+            if from != to { out.push(verify.Fairness.Weak { law: Law.Channel(from * 3 + to) }) }
+        }
+    }
+    out
+}
+
+/// The verdict of a liveness check, in one line, with the run that breaks
+/// the property if there is one.
+priv fn live(label: str, c: Config, scheme: Scheme, props: Vec<verify.Property<Pred>>, fair: Vec<verify.Fairness<Law>>) -> bool needs { std.sys.Stdio } {
+    let sp = verify.spec<Live, State, Action>(Live { cfg: c, scheme })
+    let t0: u64 = std.perf.now_ns()
+    let found = sp.try_explore(.{ name: "raft" })
+    if !(found.verdict is verify.Proof.Proved { .. }) {
+        report("liveness ${label}: the model's safety is not proved")
+        return false
+    }
+    let proof: verify.Proof<Action> = sp.try_liveness_of(found.space, props, fair, .{ name: "raft" })
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    match proof {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, sccs, .. } } => {
+            report("liveness ${label}: proved states=${states} edges=${edges} sccs=${sccs} ms=${ms}")
+            true
+        },
+        verify.Proof.Violated { id, detail, witness, .. } => {
+            let text: str = "liveness ${label}: violated ${id.text()}: ${detail} ms=${ms}\n"
+            if witness is verify.Witness.Lasso { stem, cycle } {
+                text.push(" stem:\n")
+                text.push(describe_trace(stem))
+                if cycle.len() == 0 {
+                    text.push(" then nothing more can happen\n")
+                } else {
+                    text.push(" then forever:\n")
+                    text.push(describe_trace(cycle))
+                }
+            }
+            report(text)
+            false
+        },
+        verify.Proof.Unknown { detail, .. } => {
+            report("liveness ${label}: unknown: ${detail}")
+            false
+        },
+        _ => {
+            report("liveness ${label}: unexpected verdict")
+            false
+        },
+    }
+}
+
+priv fn eventually(p: Pred) -> verify.Property<Pred> { verify.Property.Eventually { pred: p } }
+
+priv fn leads_to(trigger: Pred, response: Pred) -> verify.Property<Pred> { verify.Property.LeadsTo { trigger, response } }
+
+test "liveness: a lone candidate becomes leader, and its value is stored everywhere and committed by a quorum" {
+    // Every run of this bound ends, so no fairness law is needed: with no
+    // stuttering, a run goes on until nothing is enabled.
+    provide { std.sys.Host } {
+        let none: Vec<verify.Fairness<Law>> = []
+        let props: Vec<verify.Property<Pred>> = [
+            eventually(Pred.HasLeader),
+            eventually(Pred.StoredEverywhere),
+            eventually(Pred.CommittedByQuorum),
+            leads_to(Pred.Proposed, Pred.CommittedByQuorum),
+        ]
+        assert live("single_candidate: leader, stored everywhere, committed by a quorum", single_candidate(), Scheme.OneLaw, props, none)
+    }
+}
+
+test "liveness: without heartbeats a follower's commit index can stay behind for good" {
+    // The leader tells a follower of a new commit index once. If that
+    // append overtakes the entry it follows, the follower rejects it, the
+    // leader takes the rejection for a stale one, and nothing is sent again.
+    // etcd's heartbeat carries the commit index and repairs this; the model
+    // has no heartbeats, so the property is false in it, and the checker
+    // says so.
+    provide { std.sys.Host } {
+        let none: Vec<verify.Fairness<Law>> = []
+        assert !live("single_candidate: committed on every node", single_candidate(), Scheme.OneLaw, [eventually(Pred.CommittedEverywhere)], none)
+    }
+}
+
+test "liveness: with duplicates forever, a leader needs fair delivery" {
+    provide { std.sys.Host } {
+        let none: Vec<verify.Fairness<Law>> = []
+        let c = duplicates_forever()
+        assert !live("duplicates_forever: a leader, no fairness", c, Scheme.OneLaw, [eventually(Pred.HasLeader)], none)
+        assert live("duplicates_forever: a leader, WF(delivery)", c, Scheme.OneLaw, [eventually(Pred.HasLeader)], [verify.Fairness.Weak { law: Law.Delivery }])
+    }
+}
+
+test "liveness: with duplicates forever, commit on every node needs fair delivery on every channel" {
+    provide { std.sys.Host } {
+        let c = duplicates_forever()
+        let goal: Vec<verify.Property<Pred>> = [eventually(Pred.FirstEntryCommittedEverywhere)]
+        // One law for all deliveries is not enough, weak or strong: the
+        // messages between two nodes can go round forever while a third
+        // waits.
+        assert !live("duplicates_forever: first entry committed everywhere, WF(delivery)", c, Scheme.OneLaw, goal, [verify.Fairness.Weak { law: Law.Delivery }])
+        assert !live("duplicates_forever: first entry committed everywhere, SF(delivery)", c, Scheme.OneLaw, goal, [verify.Fairness.Strong { law: Law.Delivery }])
+        assert live("duplicates_forever: first entry committed everywhere, WF(each channel)", c, Scheme.PerChannel, goal, fair_channels())
+    }
+}
+
+test "liveness: three candidates can split the vote" {
+    provide { std.sys.Host } {
+        let none: Vec<verify.Fairness<Law>> = []
+        let c = Config { max_term: 1, max_log: 1, max_timeouts: 3 }
+        assert !live("three candidates in one term: a leader", c, Scheme.OneLaw, [eventually(Pred.HasLeader)], none)
+    }
+}
+
+test "liveness: one lost message cannot stop an election, two can" {
+    provide { std.sys.Host } {
+        let none: Vec<verify.Fairness<Law>> = []
+        let one = single_candidate()
+        one.max_drops = 1
+        let two = single_candidate()
+        two.max_drops = 2
+        assert live("single_candidate, one message lost: a leader", one, Scheme.OneLaw, [eventually(Pred.HasLeader)], none)
+        assert !live("single_candidate, one message lost: committed by a quorum", one, Scheme.OneLaw, [eventually(Pred.CommittedByQuorum)], none)
+        assert !live("single_candidate, two messages lost: a leader", two, Scheme.OneLaw, [eventually(Pred.HasLeader)], none)
+    }
+}

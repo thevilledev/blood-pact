@@ -247,28 +247,62 @@ priv fn observe_node(mut s: State, i: u64, rn: pact.RawNode<pact.MemoryStorage>)
     let fresh: bool = r.term == 0 && r.vote == 0 && r.raft_log.committed == BASE_INDEX
     if !fresh && (hs.term() != r.term || hs.vote() != r.vote || hs.commit() != r.raft_log.committed) { ok = false }
     if r.lead_transferee != 0 || r.is_learner || r.read_states.len() != 0 || r.pending_read_index_messages.len() != 0 { ok = false }
+    if r.heartbeat_elapsed != 0 || r.raft_log.applying_ents_paused { ok = false }
     if !ok { s.fault = s.fault | FAULT_HARNESS }
 }
 
+/// The appends in flight to one follower, as the leader's window has them:
+/// four bits for each index from the base on, counting the appends that end
+/// there. The window is a ring buffer whose raw fields differ between equal
+/// queues, so it is read by freeing a copy step by step.
+priv fn inflight_digest(pr: pact.tracker.Progress) -> u32 {
+    if pr.inflights.count() == 0 { return 0 }
+    let probe = pr.inflights.clone()
+    let left: u64 = probe.count()
+    let out: u32 = 0
+    for k in 0..7u32 {
+        probe.free_le(BASE_INDEX + k.to_u64())
+        let now: u64 = probe.count()
+        let freed: u64 = left - now
+        left = now
+        out = out | ((if freed > 15 { 15u32 } else { freed.to_u32() }) << (k * 4))
+    }
+    // Anything still in flight is past every index the model can hold.
+    if left != 0 { out = out | 0xf000_0000 }
+    out
+}
+
 /// State of node `i` that the model does not have and that is not provably
-/// dead: whether the leader has heard from each follower, how many appends
-/// are in flight to each, the size of the uncommitted tail, the index up to
-/// which a configuration change may be pending, and the election clock.
-/// Two implementation states that differ here are kept apart and both
-/// explored, although they look the same to the model.
+/// dead: whether the leader has heard from each follower, the size of the
+/// uncommitted tail, the index up to which a configuration change may be
+/// pending, and the election clock. With `inflight_digest` for each
+/// follower it is part of a node's key: two implementation states that
+/// differ here are kept apart and both explored, although they look the same
+/// to the model.
 priv fn hidden_of(i: u64, rn: pact.RawNode<pact.MemoryStorage>) -> u64 {
     let r = rn.raft
     let h: u64 = (r.uncommitted_size & 0xffff) | ((r.pending_conf_index & 0xff) << 16u64) | ((r.election_elapsed & 0xff) << 24u64)
     if r.state is .Leader {
         for p in 0..r.trk.progress.ids.len() {
             if p != i && p < 3 {
-                let pr = r.trk.progress.vals[p]
-                if pr.recent_active { h = h | (1u64 << (32 + p)) }
-                h = h | ((pr.inflights.count() & 0xff) << (40 + p * 8))
+                if r.trk.progress.vals[p].recent_active { h = h | (1u64 << (32 + p)) }
             }
         }
     }
     h
+}
+
+/// The in-flight windows of a leader, by follower; zero for other nodes,
+/// whose progress `reset` replaces before it is next used.
+priv fn inflight_of(i: u64, rn: pact.RawNode<pact.MemoryStorage>) -> [u32; 3] {
+    let out: [u32; 3] = [0u32; 3]
+    let r = rn.raft
+    if r.state is .Leader {
+        for p in 0..r.trk.progress.ids.len() {
+            if p != i && p < 3 { out[p] = inflight_digest(r.trk.progress.vals[p]) }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +323,7 @@ pub struct NodeKey {
     pub log: u32
     pub prog: [u16; 3]
     pub hidden: u64
+    pub inflight: [u32; 3]
 }
 
 /// What identifies an implementation state: the observation (which holds
@@ -328,7 +363,7 @@ pub struct Harness {
 
 pub fn Harness.new(cfg: Config) -> Harness { Harness { cfg } }
 
-priv fn node_key(s: State, i: u64, hidden: u64) -> NodeKey {
+priv fn node_key(s: State, i: u64, rn: pact.RawNode<pact.MemoryStorage>) -> NodeKey {
     NodeKey {
         id: i.to_u8() + 1
         term: s.term[i]
@@ -339,14 +374,36 @@ priv fn node_key(s: State, i: u64, hidden: u64) -> NodeKey {
         votes: s.votes[i]
         log: s.log[i]
         prog: [s.prog[i * 3], s.prog[i * 3 + 1], s.prog[i * 3 + 2]]
-        hidden
+        hidden: hidden_of(i, rn)
+        inflight: inflight_of(i, rn)
     }
 }
 
-/// Files a node under its key and returns its place in the pool.
-priv fn file_node(mut sut: Harness, s: State, i: u64, move rn: pact.RawNode<pact.MemoryStorage>) -> u32 {
-    let key: NodeKey = node_key(s, i, hidden_of(i, rn))
-    if sut.pool_ids.lookup(key) is .Some(at) { return at }
+/// Whether two nodes filed under one key agree in state the key does not
+/// hold: the votes and the configuration as the tracker has them, and the
+/// counters around applying entries. What is left out of both is state that
+/// no input of this harness can read: the random election timeout and its
+/// generator, which only a tick consults; the log lines; the progress of a
+/// node that is not leader, which `reset` replaces before it is next used;
+/// and the raw layout of an in-flight window, of which only the queue
+/// matters. The byte counts of a window matter only with a byte limit, and
+/// the harness sets none.
+priv fn same_node(a: pact.RawNode<pact.MemoryStorage>, b: pact.RawNode<pact.MemoryStorage>) -> bool {
+    let x = a.raft
+    let y = b.raft
+    if x.trk.votes != y.trk.votes || x.trk.config != y.trk.config { return false }
+    x.heartbeat_elapsed == y.heartbeat_elapsed && x.raft_log.applying_ents_size == y.raft_log.applying_ents_size && x.raft_log.applying_ents_paused == y.raft_log.applying_ents_paused
+}
+
+/// Files a node under its key and returns its place in the pool. A node
+/// that has the key of a pooled one but is not the same sets
+/// `FAULT_HARNESS` in `s`: the key would be too coarse.
+priv fn file_node(mut sut: Harness, mut s: State, i: u64, move rn: pact.RawNode<pact.MemoryStorage>) -> u32 {
+    let key: NodeKey = node_key(s, i, rn)
+    if sut.pool_ids.lookup(key) is .Some(at) {
+        if !same_node(sut.pool[at.to_u64()], rn) { s.fault = s.fault | FAULT_HARNESS }
+        return at
+    }
     let at: u32 = sut.pool.len().to_u32()
     sut.pool.push(move rn)
     sut.pool_ids.insert(key, at)
@@ -379,7 +436,7 @@ impl verify.Sut<State, Action> for Harness {
             match move made {
                 .Some(rn) => {
                     observe_node(mut obs, i, rn)
-                    nodes[i] = file_node(mut sut, obs, i, move rn)
+                    nodes[i] = file_node(mut sut, mut obs, i, move rn)
                 },
                 .None => obs.fault = obs.fault | FAULT_HARNESS,
             }
@@ -471,7 +528,7 @@ impl verify.Sut<State, Action> for Harness {
                 }
             }
             observe_node(mut next, i, rn)
-            nodes[i] = file_node(mut sut, next, i, move rn)
+            nodes[i] = file_node(mut sut, mut next, i, move rn)
         }
         note_history(was, mut next)
         file_state(mut sut, Fingerprint { obs: next, nodes })

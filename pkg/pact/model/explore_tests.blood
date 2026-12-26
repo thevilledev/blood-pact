@@ -104,6 +104,10 @@ test "explore: one leader and one value, a message lost and a message duplicated
     provide { std.sys.Host } { expect_explored("lossy_replication", lossy_replication(), 392288, 2492927) }
 }
 
+test "explore: one election, duplicates without limit" {
+    provide { std.sys.Host } { expect_explored("duplicates_forever", duplicates_forever(), 26690, 318769) }
+}
+
 test "explore: three timeouts, logs of one entry" {
     provide { std.sys.Host } { expect_explored("three_timeouts(1)", three_timeouts(1), 407710, 2003496) }
 }

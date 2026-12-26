@@ -70,3 +70,9 @@ pub fn three_elections_by(first: u8, second: u8, third: u8) -> Config {
 pub fn single_candidate() -> Config {
     Config { max_term: 1, max_log: 2, max_values: 1, max_timeouts: 1, may_time_out: 1 }
 }
+
+/// Only node 1 times out, once; no proposals; any message may be delivered
+/// again any number of times. The only bound with runs that never end.
+pub fn duplicates_forever() -> Config {
+    Config { max_term: 1, max_log: 1, max_timeouts: 1, may_time_out: 1, max_dups: UNLIMITED }
+}

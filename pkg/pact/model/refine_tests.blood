@@ -24,6 +24,10 @@ test "refine: one election, a message lost and a message duplicated" {
     provide { std.sys.Host } { expect_refined("lossy_election", lossy_election(), 14311) }
 }
 
+test "refine: one election, duplicates without limit" {
+    provide { std.sys.Host } { expect_refined("duplicates_forever", duplicates_forever(), 26690) }
+}
+
 @timeout(ms: 120000)
 test "refine: one entry per append" {
     provide { std.sys.Host } { expect_refined("one_entry_appends", one_entry_appends(), 87795) }
@@ -38,4 +42,51 @@ test "refine: two elections, node 1 twice" {
 @timeout(ms: 300000)
 test "refine: two elections, node 1 then node 2" {
     provide { std.sys.Host } { expect_refined("two_elections_by(1, 2)", two_elections_by(1, 2), 333891) }
+}
+
+// ---------------------------------------------------------------------------
+// Slow: the rest of the main bound, and two larger shapes
+// ---------------------------------------------------------------------------
+
+// `two_elections` is the union of nine schedules, one for each ordered pair
+// of nodes that time out. The default run refines (1, 1) and (1, 2); these
+// are the other seven. Together they prove the bound for timeouts at any
+// nodes, without assuming that the core treats the three ids alike.
+
+@tag("slow")
+@timeout(ms: 600000)
+test "refine: two elections, node 1 then node 3" {
+    provide { std.sys.Host } { expect_refined("two_elections_by(1, 3)", two_elections_by(1, 3), 333891) }
+}
+
+@tag("slow")
+@timeout(ms: 900000)
+test "refine: two elections, node 2 first" {
+    provide { std.sys.Host } {
+        expect_refined("two_elections_by(2, 1)", two_elections_by(2, 1), 333891)
+        expect_refined("two_elections_by(2, 2)", two_elections_by(2, 2), 103431)
+        expect_refined("two_elections_by(2, 3)", two_elections_by(2, 3), 333891)
+    }
+}
+
+@tag("slow")
+@timeout(ms: 900000)
+test "refine: two elections, node 3 first" {
+    provide { std.sys.Host } {
+        expect_refined("two_elections_by(3, 1)", two_elections_by(3, 1), 333891)
+        expect_refined("two_elections_by(3, 2)", two_elections_by(3, 2), 333891)
+        expect_refined("two_elections_by(3, 3)", two_elections_by(3, 3), 103431)
+    }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "refine: one entry per append, with a value" {
+    provide { std.sys.Host } { expect_refined("one_entry_appends_with_value", one_entry_appends_with_value(), 380247) }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "refine: three timeouts, logs of one entry" {
+    provide { std.sys.Host } { expect_refined("three_timeouts(1)", three_timeouts(1), 407710) }
 }
