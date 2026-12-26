@@ -1,0 +1,115 @@
+add-nodes 1 voters=(1) index=4 step-down-on-removal=true max-committed-size-per-ready=1
+----
+INFO 1 switched to configuration voters=(1)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [1], term: 0, commit: 4, applied: 4, lastindex: 4, lastterm: 1]
+
+campaign 1
+----
+INFO 1 is starting a new election at term 0
+INFO 1 became candidate at term 1
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:1 Vote:1 Commit:4
+  INFO 1 received MsgVoteResp from 1 at term 1
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+  INFO 1 became leader at term 1
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateLeader
+  Entries:
+  1/5 EntryNormal ""
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:5
+  CommittedEntries:
+  1/5 EntryNormal ""
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-election 1
+----
+ok
+
+propose 1 prop_1_bcdefghijklmnopqrstuvwxyz01234
+----
+ok
+
+compact 1 5
+----
+log is empty: first index=6, last index=5
+
+propose 1 prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqr
+----
+ok
+
+log-level NONE
+----
+ok
+
+stabilize
+----
+ok
+
+propose 1 prop_3
+----
+ok
+
+stabilize
+----
+ok
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-election 1
+----
+ok
+
+propose 1 prop_4
+----
+ok
+
+propose-conf-change 1 transition=explicit
+v1
+----
+ok
+
+propose 1 prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuv
+----
+ok
+
+stabilize
+----
+ok
+
+log-level debug
+----
+ok
+
+propose 1 prop_6
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok

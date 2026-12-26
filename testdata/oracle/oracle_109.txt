@@ -1,0 +1,588 @@
+log-level none
+----
+ok
+
+add-nodes 2 async-storage-writes=true step-down-on-removal=true
+----
+ok
+
+log-level debug
+----
+ok
+
+stabilize log-level=debug
+----
+ok
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:0 Lead:0
+2: StateFollower (Non-Voter) Term:0 Lead:0
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+stabilize
+----
+ok
+
+add-nodes 1 checkquorum=false async-storage-writes=true step-down-on-removal=true
+----
+INFO 3 switched to configuration voters=()
+INFO 3 became follower at term 0
+INFO newRaft 3 [peers: [], term: 0, commit: 0, applied: 0, lastindex: 0, lastterm: 0]
+
+raft-log 2
+----
+log is empty: first index=1, last index=0
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+set-randomized-election-timeout 3 timeout=5
+----
+ok
+
+tick-election 3
+----
+ok
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+compact 1 0
+----
+requested index is unavailable due to compaction
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+deliver-msgs
+----
+no messages
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-election 1
+----
+ok
+
+compact 3 0
+----
+requested index is unavailable due to compaction
+
+raft-log 2
+----
+log is empty: first index=1, last index=0
+
+process-append-thread 1
+----
+no append work to perform
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+process-apply-thread 2
+----
+no apply work to perform
+
+propose 2 prop_1_bcdefghijklmnopqrstuvwxyz0123456789abcdefg
+----
+INFO 2 no leader at term 0; dropping proposal
+raft proposal dropped
+
+propose 2 prop_2
+----
+INFO 2 no leader at term 0; dropping proposal
+raft proposal dropped
+
+propose 2 prop_3
+----
+INFO 2 no leader at term 0; dropping proposal
+raft proposal dropped
+
+propose 1 prop_4_efghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789a
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+propose 1 prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmno
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+set-randomized-election-timeout 3 timeout=5
+----
+ok
+
+tick-election 3
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+raft-log 2
+----
+log is empty: first index=1, last index=0
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+compact 1 0
+----
+requested index is unavailable due to compaction
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+propose 1 prop_6
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+stabilize log-level=debug
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-election 2
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+stabilize log-level=fatal
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+compact 1 0
+----
+requested index is unavailable due to compaction
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+propose 2 prop_7
+----
+INFO 2 no leader at term 0; dropping proposal
+raft proposal dropped
+
+stabilize
+----
+ok
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+propose-conf-change 1 v1=true
+v3
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+compact 3 0
+----
+requested index is unavailable due to compaction
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+set-randomized-election-timeout 3 timeout=5
+----
+ok
+
+tick-heartbeat 3
+----
+ok
+
+forget-leader 2
+----
+ok
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-election 1
+----
+ok
+
+deliver-msgs drop=(2)
+----
+no messages
+
+stabilize
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+process-apply-thread 2
+----
+no apply work to perform
+
+raft-log 1
+----
+log is empty: first index=1, last index=0
+
+restart 3
+----
+unknown command
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+compact 3 0
+----
+requested index is unavailable due to compaction
+
+propose 1 prop_8
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+stabilize 1 2
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-election 2
+----
+ok
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+set-randomized-election-timeout 3 timeout=3
+----
+ok
+
+tick-election 3
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+transfer-leadership from=1 to=1
+----
+INFO 1 no leader at term 0; dropping leader transfer msg
+
+compact 2 0
+----
+requested index is unavailable due to compaction
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+forget-leader 3
+----
+ok
+
+process-apply-thread 2
+----
+no apply work to perform
+
+log-level debug
+----
+ok
+
+stabilize
+----
+ok
+
+status 1
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+process-append-thread 1
+----
+no append work to perform
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+compact 3 0
+----
+requested index is unavailable due to compaction
+
+raft-log 3
+----
+log is empty: first index=1, last index=0
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+transfer-leadership from=2 to=2
+----
+INFO 2 no leader at term 0; dropping leader transfer msg
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+forget-leader 1
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+set-randomized-election-timeout 3 timeout=3
+----
+ok
+
+tick-heartbeat 3
+----
+ok
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+set-randomized-election-timeout 3 timeout=3
+----
+ok
+
+tick-election 3
+----
+ok
+
+process-apply-thread 3
+----
+no apply work to perform
+
+set-randomized-election-timeout 2 timeout=4
+----
+ok
+
+tick-election 2
+----
+ok
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+set-randomized-election-timeout 3 timeout=4
+----
+ok
+
+tick-election 3
+----
+ok
+
+campaign 2
+----
+WARN 2 is unpromotable and can not campaign
+
+log-level warn
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+stabilize
+----
+ok
+
+compact 2 0
+----
+requested index is unavailable due to compaction
+
+compact 1 0
+----
+requested index is unavailable due to compaction
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+forget-leader 1
+----
+ok
+
+propose 2 prop_9
+----
+raft proposal dropped
+
+stabilize 2 3
+----
+ok
+
+propose 2 prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghi
+----
+raft proposal dropped
+
+stabilize 2 3
+----
+ok
+
+stabilize
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+process-append-thread 2
+----
+no append work to perform
+
+stabilize 3
+----
+ok
+
+propose 1 prop_11_lmnopqrstuvwxyz0123456789abcde
+----
+raft proposal dropped
+
+campaign 3
+----
+WARN 3 is unpromotable and can not campaign
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+stabilize
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+propose 2 prop_12
+----
+raft proposal dropped
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign

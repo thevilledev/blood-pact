@@ -1,0 +1,459 @@
+add-nodes 1 voters=(1) index=5 prevote=true checkquorum=true
+----
+INFO 1 switched to configuration voters=(1)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [1], term: 0, commit: 5, applied: 5, lastindex: 5, lastterm: 1]
+
+campaign 1
+----
+INFO 1 is starting a new election at term 0
+INFO 1 became pre-candidate at term 0
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StatePreCandidate
+  INFO 1 received MsgPreVoteResp from 1 at term 0
+  INFO 1 has received 1 MsgPreVoteResp votes and 0 vote rejections
+  INFO 1 became candidate at term 1
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:1 Vote:1 Commit:5
+  INFO 1 received MsgVoteResp from 1 at term 1
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+  INFO 1 became leader at term 1
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateLeader
+  Entries:
+  1/6 EntryNormal ""
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:6
+  CommittedEntries:
+  1/6 EntryNormal ""
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+process-ready 1
+----
+<empty Ready>
+
+process-ready 1
+----
+<empty Ready>
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+
+propose-conf-change 1
+----
+INFO 1 ignoring conf change transition:ConfChangeTransitionAuto at config voters=(1): not in joint state; refusing empty conf change
+
+propose 1 prop_1
+----
+ok
+
+propose 1 prop_2
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/7 EntryNormal ""
+  1/8 EntryNormal "prop_1"
+  1/9 EntryNormal "prop_2"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:9
+  CommittedEntries:
+  1/7 EntryNormal ""
+  1/8 EntryNormal "prop_1"
+  1/9 EntryNormal "prop_2"
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-election 1
+----
+ok
+
+propose 1 prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789ab
+----
+ok
+
+propose-conf-change 1
+u1
+----
+ok
+
+propose 1 prop_4
+----
+ok
+
+propose 1 prop_5
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/10 EntryNormal "prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789ab"
+  1/11 EntryConfChangeV2 u1
+  1/12 EntryNormal "prop_4"
+  1/13 EntryNormal "prop_5"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:13
+  CommittedEntries:
+  1/10 EntryNormal "prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789ab"
+  1/11 EntryConfChangeV2 u1
+  1/12 EntryNormal "prop_4"
+  1/13 EntryNormal "prop_5"
+  INFO 1 switched to configuration voters=(1)
+
+propose 1 prop_6
+----
+ok
+
+process-ready 1
+----
+Ready MustSync=true:
+Entries:
+1/14 EntryNormal "prop_6"
+
+propose 1 prop_7
+----
+ok
+
+propose-conf-change 1 transition=explicit
+v1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-election 1
+----
+ok
+
+propose 1 prop_8
+----
+ok
+
+propose 1 prop_9
+----
+ok
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+
+propose-conf-change 1 v1=true
+u1
+----
+INFO 1 ignoring conf change transition:ConfChangeTransitionAuto changes:{type:ConfChangeUpdateNode node_id:1} at config voters=(1): possible unapplied conf change at index 16 (applied to 13)
+
+propose 1 prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghi
+----
+ok
+
+propose 1 prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0
+----
+ok
+
+propose 1 prop_12
+----
+ok
+
+propose 1 prop_13
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+
+propose 1 prop_14
+----
+ok
+
+propose 1 prop_15_pqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx
+----
+ok
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+
+stabilize log-level=fatal
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  HardState Term:1 Vote:1 Commit:14
+  Entries:
+  1/15 EntryNormal "prop_7"
+  1/16 EntryConfChangeV2 v1
+  1/17 EntryNormal "prop_8"
+  1/18 EntryNormal "prop_9"
+  1/19 EntryNormal ""
+  1/20 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghi"
+  1/21 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"
+  1/22 EntryNormal "prop_12"
+  1/23 EntryNormal "prop_13"
+  1/24 EntryNormal "prop_14"
+  1/25 EntryNormal "prop_15_pqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx"
+  CommittedEntries:
+  1/14 EntryNormal "prop_6"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:25
+  CommittedEntries:
+  1/15 EntryNormal "prop_7"
+  1/16 EntryConfChangeV2 v1
+  1/17 EntryNormal "prop_8"
+  1/18 EntryNormal "prop_9"
+  1/19 EntryNormal ""
+  1/20 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghi"
+  1/21 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"
+  1/22 EntryNormal "prop_12"
+  1/23 EntryNormal "prop_13"
+  1/24 EntryNormal "prop_14"
+  1/25 EntryNormal "prop_15_pqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx"
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+propose 1 prop_16
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/26 EntryNormal "prop_16"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:26
+  CommittedEntries:
+  1/26 EntryNormal "prop_16"
+
+raft-log 1
+----
+1/6 EntryNormal ""
+1/7 EntryNormal ""
+1/8 EntryNormal "prop_1"
+1/9 EntryNormal "prop_2"
+1/10 EntryNormal "prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789ab"
+1/11 EntryConfChangeV2 u1
+1/12 EntryNormal "prop_4"
+1/13 EntryNormal "prop_5"
+1/14 EntryNormal "prop_6"
+1/15 EntryNormal "prop_7"
+1/16 EntryConfChangeV2 v1
+1/17 EntryNormal "prop_8"
+1/18 EntryNormal "prop_9"
+1/19 EntryNormal ""
+1/20 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghi"
+1/21 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"
+1/22 EntryNormal "prop_12"
+1/23 EntryNormal "prop_13"
+1/24 EntryNormal "prop_14"
+1/25 EntryNormal "prop_15_pqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx"
+1/26 EntryNormal "prop_16"
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-election 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-election 1
+----
+ok
+
+propose 1 prop_17_rstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01
+----
+ok
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-election 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-election 1
+----
+ok
+
+process-ready 1
+----
+Ready MustSync=true:
+Entries:
+1/27 EntryNormal "prop_17_rstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01"
+
+propose-conf-change 1
+----
+ok
+
+propose 1 prop_18
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  HardState Term:1 Vote:1 Commit:27
+  Entries:
+  1/28 EntryConfChangeV2
+  1/29 EntryNormal "prop_18"
+  CommittedEntries:
+  1/27 EntryNormal "prop_17_rstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:29
+  CommittedEntries:
+  1/28 EntryConfChangeV2
+  1/29 EntryNormal "prop_18"
+  INFO 1 switched to configuration voters=(1)
+
+propose 1 prop_19
+----
+ok
+
+log-level DEBUG
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/30 EntryNormal "prop_19"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:30
+  CommittedEntries:
+  1/30 EntryNormal "prop_19"
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+
+raft-log 1
+----
+1/6 EntryNormal ""
+1/7 EntryNormal ""
+1/8 EntryNormal "prop_1"
+1/9 EntryNormal "prop_2"
+1/10 EntryNormal "prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789ab"
+1/11 EntryConfChangeV2 u1
+1/12 EntryNormal "prop_4"
+1/13 EntryNormal "prop_5"
+1/14 EntryNormal "prop_6"
+1/15 EntryNormal "prop_7"
+1/16 EntryConfChangeV2 v1
+1/17 EntryNormal "prop_8"
+1/18 EntryNormal "prop_9"
+1/19 EntryNormal ""
+1/20 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghi"
+1/21 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"
+1/22 EntryNormal "prop_12"
+1/23 EntryNormal "prop_13"
+1/24 EntryNormal "prop_14"
+1/25 EntryNormal "prop_15_pqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx"
+1/26 EntryNormal "prop_16"
+1/27 EntryNormal "prop_17_rstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01"
+1/28 EntryConfChangeV2
+1/29 EntryNormal "prop_18"
+1/30 EntryNormal "prop_19"

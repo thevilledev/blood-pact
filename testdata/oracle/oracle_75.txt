@@ -1,0 +1,1310 @@
+log-level info
+----
+ok
+
+add-nodes 1 voters=(1) index=2 step-down-on-removal=true prevote=true
+----
+INFO 1 switched to configuration voters=(1)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [1], term: 0, commit: 2, applied: 2, lastindex: 2, lastterm: 1]
+
+campaign 1
+----
+INFO 1 is starting a new election at term 0
+INFO 1 became pre-candidate at term 0
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StatePreCandidate
+  INFO 1 received MsgPreVoteResp from 1 at term 0
+  INFO 1 has received 1 MsgPreVoteResp votes and 0 vote rejections
+  INFO 1 became candidate at term 1
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:1 Vote:1 Commit:2
+  INFO 1 received MsgVoteResp from 1 at term 1
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+  INFO 1 became leader at term 1
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateLeader
+  Entries:
+  1/3 EntryNormal ""
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:3
+  CommittedEntries:
+  1/3 EntryNormal ""
+
+propose 1 prop_1
+----
+ok
+
+process-ready 1
+----
+Ready MustSync=true:
+Entries:
+1/4 EntryNormal "prop_1"
+
+propose 1 prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklm
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  HardState Term:1 Vote:1 Commit:4
+  Entries:
+  1/5 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklm"
+  CommittedEntries:
+  1/4 EntryNormal "prop_1"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:5
+  CommittedEntries:
+  1/5 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklm"
+
+status 1
+----
+1: StateReplicate match=5 next=6
+
+propose 1 prop_3
+----
+ok
+
+propose 1 prop_4
+----
+ok
+
+status 1
+----
+1: StateReplicate match=5 next=6
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/6 EntryNormal "prop_3"
+  1/7 EntryNormal "prop_4"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:7
+  CommittedEntries:
+  1/6 EntryNormal "prop_3"
+  1/7 EntryNormal "prop_4"
+
+log-level info
+----
+ok
+
+stabilize
+----
+ok
+
+propose 1 prop_5
+----
+ok
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+propose-conf-change 1 transition=explicit
+v2 u1
+----
+ok
+
+propose 1 prop_6
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/8 EntryNormal "prop_5"
+  1/9 EntryConfChangeV2 v2 u1
+  1/10 EntryNormal "prop_6"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:10
+  CommittedEntries:
+  1/8 EntryNormal "prop_5"
+  1/9 EntryConfChangeV2 v2 u1
+  1/10 EntryNormal "prop_6"
+  INFO 1 switched to configuration voters=(1 2)&&(1)
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgApp Term:1 Log:1/9 Commit:10 Entries:[1/10 EntryNormal "prop_6"]
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+add-nodes 1 prevote=true
+----
+INFO 2 switched to configuration voters=()
+INFO 2 became follower at term 0
+INFO newRaft 2 [peers: [], term: 0, commit: 0, applied: 0, lastindex: 0, lastterm: 0]
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgHeartbeat Term:1 Log:0/0
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/9 Commit:10 Entries:[1/10 EntryNormal "prop_6"]
+  INFO 2 [term: 0] received a MsgApp message with higher term from 1 [term: 1]
+  INFO 2 became follower at term 1
+  1->2 MsgHeartbeat Term:1 Log:0/0
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateFollower
+  HardState Term:1 Commit:0
+  Messages:
+  2->1 MsgHeartbeatResp Term:1 Log:0/0
+  2->1 MsgAppResp Term:1 Log:0/9 Rejected (Hint: 0)
+> 1 receiving messages
+  2->1 MsgHeartbeatResp Term:1 Log:0/0
+  2->1 MsgAppResp Term:1 Log:0/9 Rejected (Hint: 0)
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgApp Term:1 Log:1/9 Commit:10 Entries:[1/10 EntryNormal "prop_6"]
+  1->2 MsgSnap Term:1 Log:0/0
+    Snapshot: Index:10 Term:1 ConfState:Voters:[1 2] VotersOutgoing:[1] Learners:[] LearnersNext:[] AutoLeave:false
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/9 Commit:10 Entries:[1/10 EntryNormal "prop_6"]
+  1->2 MsgSnap Term:1 Log:0/0
+    Snapshot: Index:10 Term:1 ConfState:Voters:[1 2] VotersOutgoing:[1] Learners:[] LearnersNext:[] AutoLeave:false
+  INFO log [committed=0, applied=0, applying=0, unstable.offset=1, unstable.offsetInProgress=1, len(unstable.Entries)=0] starts to restore snapshot [index: 10, term: 1]
+  INFO 2 switched to configuration voters=(1 2)&&(1)
+  INFO 2 [commit: 10, lastindex: 10, lastterm: 1] restored snapshot [index: 10, term: 1]
+  INFO 2 [commit: 10] restored snapshot [index: 10, term: 1]
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Commit:10
+  Snapshot Index:10 Term:1 ConfState:Voters:[1 2] VotersOutgoing:[1] Learners:[] LearnersNext:[] AutoLeave:false
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/9 Rejected (Hint: 0)
+  2->1 MsgAppResp Term:1 Log:0/10
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/9 Rejected (Hint: 0)
+  2->1 MsgAppResp Term:1 Log:0/10
+
+log-level debug
+----
+ok
+
+raft-log 2
+----
+log is empty: first index=11, last index=10
+
+propose 1 prop_7
+----
+ok
+
+stabilize log-level=error
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/11 EntryNormal "prop_7"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/10 Commit:10 Entries:[1/11 EntryNormal "prop_7"]
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/10 Commit:10 Entries:[1/11 EntryNormal "prop_7"]
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/11 EntryNormal "prop_7"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/11
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/11
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:11
+  CommittedEntries:
+  1/11 EntryNormal "prop_7"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/11 Commit:11
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/11 Commit:11
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Commit:11
+  CommittedEntries:
+  1/11 EntryNormal "prop_7"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/11
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/11
+
+propose 1 prop_8
+----
+ok
+
+propose 1 prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij
+----
+ok
+
+propose 1 prop_10
+----
+ok
+
+propose 1 prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345
+----
+ok
+
+process-ready 1
+----
+Ready MustSync=true:
+Entries:
+1/12 EntryNormal "prop_8"
+1/13 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"
+1/14 EntryNormal "prop_10"
+1/15 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+Messages:
+1->2 MsgApp Term:1 Log:1/11 Commit:11 Entries:[1/12 EntryNormal "prop_8"]
+1->2 MsgApp Term:1 Log:1/12 Commit:11 Entries:[1/13 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"]
+1->2 MsgApp Term:1 Log:1/13 Commit:11 Entries:[1/14 EntryNormal "prop_10"]
+1->2 MsgApp Term:1 Log:1/14 Commit:11 Entries:[1/15 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+
+propose 1 prop_12
+----
+ok
+
+propose 1 prop_13_nopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg
+----
+ok
+
+process-ready 1
+----
+Ready MustSync=true:
+Entries:
+1/16 EntryNormal "prop_12"
+1/17 EntryNormal "prop_13_nopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"
+Messages:
+1->2 MsgApp Term:1 Log:1/15 Commit:11 Entries:[1/16 EntryNormal "prop_12"]
+1->2 MsgApp Term:1 Log:1/16 Commit:11 Entries:[1/17 EntryNormal "prop_13_nopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"]
+
+stabilize
+----
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/11 Commit:11 Entries:[1/12 EntryNormal "prop_8"]
+  1->2 MsgApp Term:1 Log:1/12 Commit:11 Entries:[1/13 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"]
+  1->2 MsgApp Term:1 Log:1/13 Commit:11 Entries:[1/14 EntryNormal "prop_10"]
+  1->2 MsgApp Term:1 Log:1/14 Commit:11 Entries:[1/15 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  1->2 MsgApp Term:1 Log:1/15 Commit:11 Entries:[1/16 EntryNormal "prop_12"]
+  1->2 MsgApp Term:1 Log:1/16 Commit:11 Entries:[1/17 EntryNormal "prop_13_nopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"]
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/12 EntryNormal "prop_8"
+  1/13 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"
+  1/14 EntryNormal "prop_10"
+  1/15 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  1/16 EntryNormal "prop_12"
+  1/17 EntryNormal "prop_13_nopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/12
+  2->1 MsgAppResp Term:1 Log:0/13
+  2->1 MsgAppResp Term:1 Log:0/14
+  2->1 MsgAppResp Term:1 Log:0/15
+  2->1 MsgAppResp Term:1 Log:0/16
+  2->1 MsgAppResp Term:1 Log:0/17
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/12
+  2->1 MsgAppResp Term:1 Log:0/13
+  2->1 MsgAppResp Term:1 Log:0/14
+  2->1 MsgAppResp Term:1 Log:0/15
+  2->1 MsgAppResp Term:1 Log:0/16
+  2->1 MsgAppResp Term:1 Log:0/17
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:17
+  CommittedEntries:
+  1/12 EntryNormal "prop_8"
+  1/13 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"
+  1/14 EntryNormal "prop_10"
+  1/15 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  1/16 EntryNormal "prop_12"
+  1/17 EntryNormal "prop_13_nopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/17 Commit:12
+  1->2 MsgApp Term:1 Log:1/17 Commit:13
+  1->2 MsgApp Term:1 Log:1/17 Commit:14
+  1->2 MsgApp Term:1 Log:1/17 Commit:15
+  1->2 MsgApp Term:1 Log:1/17 Commit:16
+  1->2 MsgApp Term:1 Log:1/17 Commit:17
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/17 Commit:12
+  1->2 MsgApp Term:1 Log:1/17 Commit:13
+  1->2 MsgApp Term:1 Log:1/17 Commit:14
+  1->2 MsgApp Term:1 Log:1/17 Commit:15
+  1->2 MsgApp Term:1 Log:1/17 Commit:16
+  1->2 MsgApp Term:1 Log:1/17 Commit:17
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Commit:17
+  CommittedEntries:
+  1/12 EntryNormal "prop_8"
+  1/13 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"
+  1/14 EntryNormal "prop_10"
+  1/15 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  1/16 EntryNormal "prop_12"
+  1/17 EntryNormal "prop_13_nopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/17
+
+stabilize
+----
+ok
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+2: StateFollower (Voter) Term:1 Lead:1
+
+send-snapshot 1 2
+----
+1->2 MsgSnap Term:1 Log:0/0
+  Snapshot: Index:17 Term:1 ConfState:Voters:[1 2] VotersOutgoing:[1] Learners:[] LearnersNext:[] AutoLeave:false
+
+stabilize
+----
+> 2 receiving messages
+  1->2 MsgSnap Term:1 Log:0/0
+    Snapshot: Index:17 Term:1 ConfState:Voters:[1 2] VotersOutgoing:[1] Learners:[] LearnersNext:[] AutoLeave:false
+  INFO 2 [commit: 17] ignored snapshot [index: 17, term: 1]
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/17
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/17
+
+send-snapshot 1 2
+----
+1->2 MsgSnap Term:1 Log:0/0
+  Snapshot: Index:17 Term:1 ConfState:Voters:[1 2] VotersOutgoing:[1] Learners:[] LearnersNext:[] AutoLeave:false
+
+raft-log 1
+----
+1/3 EntryNormal ""
+1/4 EntryNormal "prop_1"
+1/5 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklm"
+1/6 EntryNormal "prop_3"
+1/7 EntryNormal "prop_4"
+1/8 EntryNormal "prop_5"
+1/9 EntryConfChangeV2 v2 u1
+1/10 EntryNormal "prop_6"
+1/11 EntryNormal "prop_7"
+1/12 EntryNormal "prop_8"
+1/13 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"
+1/14 EntryNormal "prop_10"
+1/15 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+1/16 EntryNormal "prop_12"
+1/17 EntryNormal "prop_13_nopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"
+
+propose 1 prop_14
+----
+ok
+
+propose 1 prop_15
+----
+ok
+
+propose 1 prop_16_qrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/18 EntryNormal "prop_14"
+  1/19 EntryNormal "prop_15"
+  1/20 EntryNormal "prop_16_qrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/17 Commit:17 Entries:[1/18 EntryNormal "prop_14"]
+  1->2 MsgApp Term:1 Log:1/18 Commit:17 Entries:[1/19 EntryNormal "prop_15"]
+  1->2 MsgApp Term:1 Log:1/19 Commit:17 Entries:[1/20 EntryNormal "prop_16_qrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"]
+> 2 receiving messages
+  1->2 MsgSnap Term:1 Log:0/0
+    Snapshot: Index:17 Term:1 ConfState:Voters:[1 2] VotersOutgoing:[1] Learners:[] LearnersNext:[] AutoLeave:false
+  INFO 2 [commit: 17] ignored snapshot [index: 17, term: 1]
+  1->2 MsgApp Term:1 Log:1/17 Commit:17 Entries:[1/18 EntryNormal "prop_14"]
+  1->2 MsgApp Term:1 Log:1/18 Commit:17 Entries:[1/19 EntryNormal "prop_15"]
+  1->2 MsgApp Term:1 Log:1/19 Commit:17 Entries:[1/20 EntryNormal "prop_16_qrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"]
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/18 EntryNormal "prop_14"
+  1/19 EntryNormal "prop_15"
+  1/20 EntryNormal "prop_16_qrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/18
+  2->1 MsgAppResp Term:1 Log:0/19
+  2->1 MsgAppResp Term:1 Log:0/20
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/17
+  2->1 MsgAppResp Term:1 Log:0/18
+  2->1 MsgAppResp Term:1 Log:0/19
+  2->1 MsgAppResp Term:1 Log:0/20
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:20
+  CommittedEntries:
+  1/18 EntryNormal "prop_14"
+  1/19 EntryNormal "prop_15"
+  1/20 EntryNormal "prop_16_qrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/20 Commit:18
+  1->2 MsgApp Term:1 Log:1/20 Commit:19
+  1->2 MsgApp Term:1 Log:1/20 Commit:20
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/20 Commit:18
+  1->2 MsgApp Term:1 Log:1/20 Commit:19
+  1->2 MsgApp Term:1 Log:1/20 Commit:20
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Commit:20
+  CommittedEntries:
+  1/18 EntryNormal "prop_14"
+  1/19 EntryNormal "prop_15"
+  1/20 EntryNormal "prop_16_qrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/20
+  2->1 MsgAppResp Term:1 Log:0/20
+  2->1 MsgAppResp Term:1 Log:0/20
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/20
+  2->1 MsgAppResp Term:1 Log:0/20
+  2->1 MsgAppResp Term:1 Log:0/20
+
+propose 1 prop_17
+----
+ok
+
+campaign 2
+----
+INFO 2 is starting a new election at term 1
+INFO 2 became pre-candidate at term 1
+INFO 2 [logterm: 1, index: 20] sent MsgPreVote request to 1 at term 1
+
+campaign 2
+----
+INFO 2 is starting a new election at term 1
+INFO 2 became pre-candidate at term 1
+INFO 2 [logterm: 1, index: 20] sent MsgPreVote request to 1 at term 1
+
+process-ready 1
+----
+Ready MustSync=true:
+Entries:
+1/21 EntryNormal "prop_17"
+Messages:
+1->2 MsgApp Term:1 Log:1/20 Commit:20 Entries:[1/21 EntryNormal "prop_17"]
+
+propose-conf-change 1
+----
+ok
+
+campaign 2
+----
+INFO 2 is starting a new election at term 1
+INFO 2 became pre-candidate at term 1
+INFO 2 [logterm: 1, index: 20] sent MsgPreVote request to 1 at term 1
+
+stabilize 2
+----
+> 2 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StatePreCandidate
+  Messages:
+  2->1 MsgPreVote Term:2 Log:1/20
+  2->1 MsgPreVote Term:2 Log:1/20
+  2->1 MsgPreVote Term:2 Log:1/20
+  INFO 2 received MsgPreVoteResp from 2 at term 1
+  INFO 2 has received 1 MsgPreVoteResp votes and 0 vote rejections
+  INFO 2 received MsgPreVoteResp from 2 at term 1
+  INFO 2 has received 1 MsgPreVoteResp votes and 0 vote rejections
+  INFO 2 received MsgPreVoteResp from 2 at term 1
+  INFO 2 has received 1 MsgPreVoteResp votes and 0 vote rejections
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/20 Commit:20 Entries:[1/21 EntryNormal "prop_17"]
+  INFO 2 became follower at term 1
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateFollower
+  Entries:
+  1/21 EntryNormal "prop_17"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/21
+
+deliver-msgs drop=(1)
+----
+dropped: 2->1 MsgPreVote Term:2 Log:1/20
+dropped: 2->1 MsgPreVote Term:2 Log:1/20
+dropped: 2->1 MsgPreVote Term:2 Log:1/20
+dropped: 2->1 MsgAppResp Term:1 Log:0/21
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+stabilize 2
+----
+ok
+
+campaign 2
+----
+INFO 2 is starting a new election at term 1
+INFO 2 became pre-candidate at term 1
+INFO 2 [logterm: 1, index: 21] sent MsgPreVote request to 1 at term 1
+
+stabilize 2
+----
+> 2 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StatePreCandidate
+  Messages:
+  2->1 MsgPreVote Term:2 Log:1/21
+  INFO 2 received MsgPreVoteResp from 2 at term 1
+  INFO 2 has received 1 MsgPreVoteResp votes and 0 vote rejections
+
+deliver-msgs drop=(1)
+----
+dropped: 2->1 MsgPreVote Term:2 Log:1/21
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/22 EntryConfChangeV2
+  Messages:
+  1->2 MsgApp Term:1 Log:1/21 Commit:20 Entries:[1/22 EntryConfChangeV2]
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:20
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:20
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:20
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/21 Commit:20 Entries:[1/22 EntryConfChangeV2]
+  INFO 2 became follower at term 1
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:20
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:20
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:20
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateFollower
+  Entries:
+  1/22 EntryConfChangeV2
+  Messages:
+  2->1 MsgHeartbeatResp Term:1 Log:0/0
+  2->1 MsgHeartbeatResp Term:1 Log:0/0
+  2->1 MsgHeartbeatResp Term:1 Log:0/0
+  2->1 MsgAppResp Term:1 Log:0/22
+> 1 receiving messages
+  2->1 MsgHeartbeatResp Term:1 Log:0/0
+  2->1 MsgHeartbeatResp Term:1 Log:0/0
+  2->1 MsgHeartbeatResp Term:1 Log:0/0
+  2->1 MsgAppResp Term:1 Log:0/22
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:22
+  CommittedEntries:
+  1/21 EntryNormal "prop_17"
+  1/22 EntryConfChangeV2
+  Messages:
+  1->2 MsgApp Term:1 Log:1/22 Commit:20
+  1->2 MsgApp Term:1 Log:1/22 Commit:20
+  1->2 MsgApp Term:1 Log:1/22 Commit:20
+  1->2 MsgApp Term:1 Log:1/22 Commit:22
+  INFO 1 switched to configuration voters=(1 2)
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/22 Commit:20
+  1->2 MsgApp Term:1 Log:1/22 Commit:20
+  1->2 MsgApp Term:1 Log:1/22 Commit:20
+  1->2 MsgApp Term:1 Log:1/22 Commit:22
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Commit:22
+  CommittedEntries:
+  1/21 EntryNormal "prop_17"
+  1/22 EntryConfChangeV2
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/22
+  2->1 MsgAppResp Term:1 Log:0/22
+  2->1 MsgAppResp Term:1 Log:0/22
+  2->1 MsgAppResp Term:1 Log:0/22
+  INFO 2 switched to configuration voters=(1 2)
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/22
+  2->1 MsgAppResp Term:1 Log:0/22
+  2->1 MsgAppResp Term:1 Log:0/22
+  2->1 MsgAppResp Term:1 Log:0/22
+
+propose 1 prop_18_stuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789a
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/23 EntryNormal "prop_18_stuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789a"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/22 Commit:22 Entries:[1/23 EntryNormal "prop_18_stuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789a"]
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/22 Commit:22 Entries:[1/23 EntryNormal "prop_18_stuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789a"]
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/23 EntryNormal "prop_18_stuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789a"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/23
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/23
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:23
+  CommittedEntries:
+  1/23 EntryNormal "prop_18_stuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789a"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/23 Commit:23
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/23 Commit:23
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Commit:23
+  CommittedEntries:
+  1/23 EntryNormal "prop_18_stuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789a"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/23
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/23
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+stabilize 1
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:23
+
+deliver-msgs drop=(2)
+----
+dropped: 1->2 MsgHeartbeat Term:1 Log:0/0 Commit:23
+
+propose 1 prop_19
+----
+ok
+
+stabilize 1
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/24 EntryNormal "prop_19"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/23 Commit:23 Entries:[1/24 EntryNormal "prop_19"]
+
+deliver-msgs drop=(2)
+----
+dropped: 1->2 MsgApp Term:1 Log:1/23 Commit:23 Entries:[1/24 EntryNormal "prop_19"]
+
+compact 1 23
+----
+1/24 EntryNormal "prop_19"
+
+propose-conf-change 1 v1=true
+l1
+----
+ok
+
+propose 1 prop_20
+----
+ok
+
+propose 1 prop_21
+----
+ok
+
+propose 1 prop_22
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/25 EntryConfChange l1
+  1/26 EntryNormal "prop_20"
+  1/27 EntryNormal "prop_21"
+  1/28 EntryNormal "prop_22"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/24 Commit:23 Entries:[1/25 EntryConfChange l1]
+  1->2 MsgApp Term:1 Log:1/25 Commit:23 Entries:[1/26 EntryNormal "prop_20"]
+  1->2 MsgApp Term:1 Log:1/26 Commit:23 Entries:[1/27 EntryNormal "prop_21"]
+  1->2 MsgApp Term:1 Log:1/27 Commit:23 Entries:[1/28 EntryNormal "prop_22"]
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/24 Commit:23 Entries:[1/25 EntryConfChange l1]
+  DEBUG 2 [logterm: 0, index: 24] rejected MsgApp [logterm: 1, index: 24] from 1
+  1->2 MsgApp Term:1 Log:1/25 Commit:23 Entries:[1/26 EntryNormal "prop_20"]
+  DEBUG 2 [logterm: 0, index: 25] rejected MsgApp [logterm: 1, index: 25] from 1
+  1->2 MsgApp Term:1 Log:1/26 Commit:23 Entries:[1/27 EntryNormal "prop_21"]
+  DEBUG 2 [logterm: 0, index: 26] rejected MsgApp [logterm: 1, index: 26] from 1
+  1->2 MsgApp Term:1 Log:1/27 Commit:23 Entries:[1/28 EntryNormal "prop_22"]
+  DEBUG 2 [logterm: 0, index: 27] rejected MsgApp [logterm: 1, index: 27] from 1
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgAppResp Term:1 Log:1/24 Rejected (Hint: 23)
+  2->1 MsgAppResp Term:1 Log:1/25 Rejected (Hint: 23)
+  2->1 MsgAppResp Term:1 Log:1/26 Rejected (Hint: 23)
+  2->1 MsgAppResp Term:1 Log:1/27 Rejected (Hint: 23)
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:1/24 Rejected (Hint: 23)
+  DEBUG 1 received MsgAppResp(rejected, hint: (index 23, term 1)) from 2 for index 24
+  DEBUG 1 decreased progress of 2 to [StateReplicate match=23 next=24 inflight=5]
+  2->1 MsgAppResp Term:1 Log:1/25 Rejected (Hint: 23)
+  DEBUG 1 received MsgAppResp(rejected, hint: (index 23, term 1)) from 2 for index 25
+  2->1 MsgAppResp Term:1 Log:1/26 Rejected (Hint: 23)
+  DEBUG 1 received MsgAppResp(rejected, hint: (index 23, term 1)) from 2 for index 26
+  2->1 MsgAppResp Term:1 Log:1/27 Rejected (Hint: 23)
+  DEBUG 1 received MsgAppResp(rejected, hint: (index 23, term 1)) from 2 for index 27
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgApp Term:1 Log:1/23 Commit:23 Entries:[
+    1/24 EntryNormal "prop_19"
+    1/25 EntryConfChange l1
+    1/26 EntryNormal "prop_20"
+    1/27 EntryNormal "prop_21"
+    1/28 EntryNormal "prop_22"
+  ]
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/23 Commit:23 Entries:[
+    1/24 EntryNormal "prop_19"
+    1/25 EntryConfChange l1
+    1/26 EntryNormal "prop_20"
+    1/27 EntryNormal "prop_21"
+    1/28 EntryNormal "prop_22"
+  ]
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/24 EntryNormal "prop_19"
+  1/25 EntryConfChange l1
+  1/26 EntryNormal "prop_20"
+  1/27 EntryNormal "prop_21"
+  1/28 EntryNormal "prop_22"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/28
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/28
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:28
+  CommittedEntries:
+  1/24 EntryNormal "prop_19"
+  1/25 EntryConfChange l1
+  1/26 EntryNormal "prop_20"
+  1/27 EntryNormal "prop_21"
+  1/28 EntryNormal "prop_22"
+  Messages:
+  1->2 MsgApp Term:1 Log:1/28 Commit:28
+  INFO 1 switched to configuration voters=(2) learners=(1)
+  INFO 1 became follower at term 1
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/28 Commit:28
+> 1 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StateFollower
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Commit:28
+  CommittedEntries:
+  1/24 EntryNormal "prop_19"
+  1/25 EntryConfChange l1
+  1/26 EntryNormal "prop_20"
+  1/27 EntryNormal "prop_21"
+  1/28 EntryNormal "prop_22"
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/28
+  INFO 2 switched to configuration voters=(2) learners=(1)
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/28
+
+forget-leader 2
+----
+INFO 2 forgetting leader 1 at term 1
+
+propose 1 prop_23
+----
+INFO 1 no leader at term 1; dropping proposal
+raft proposal dropped
+
+log-level info
+----
+ok
+
+campaign 2
+----
+INFO 2 is starting a new election at term 1
+INFO 2 became pre-candidate at term 1
+
+forget-leader 2
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StatePreCandidate
+  INFO 2 received MsgPreVoteResp from 2 at term 1
+  INFO 2 has received 1 MsgPreVoteResp votes and 0 vote rejections
+  INFO 2 became candidate at term 2
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:2 Vote:2 Commit:28
+  INFO 2 received MsgVoteResp from 2 at term 2
+  INFO 2 has received 1 MsgVoteResp votes and 0 vote rejections
+  INFO 2 became leader at term 2
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateLeader
+  Entries:
+  2/29 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:2 Log:1/28 Commit:28 Entries:[2/29 EntryNormal ""]
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:1/28 Commit:28 Entries:[2/29 EntryNormal ""]
+  INFO 1 [term: 1] received a MsgApp message with higher term from 2 [term: 2]
+  INFO 1 became follower at term 2
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  HardState Term:2 Commit:28
+  Entries:
+  2/29 EntryNormal ""
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/29
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:2 Commit:29
+  CommittedEntries:
+  2/29 EntryNormal ""
+> 2 receiving messages
+  1->2 MsgAppResp Term:2 Log:0/29
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgApp Term:2 Log:2/29 Commit:29
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:2/29 Commit:29
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Commit:29
+  CommittedEntries:
+  2/29 EntryNormal ""
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/29
+> 2 receiving messages
+  1->2 MsgAppResp Term:2 Log:0/29
+
+propose 1 prop_24_yz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy
+----
+ok
+
+stabilize 1
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_24_yz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"]
+
+status 2
+----
+1: StateReplicate match=29 next=30 learner
+2: StateReplicate match=29 next=30
+
+compact 2 29
+----
+log is empty: first index=30, last index=29
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:2 Lead:2
+2: StateLeader (Voter) Term:2 Lead:2
+
+propose 2 prop_25
+----
+ok
+
+propose 2 prop_26_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrs
+----
+ok
+
+deliver-msgs drop=(2)
+----
+dropped: 1->2 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_24_yz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"]
+
+propose 2 prop_27
+----
+ok
+
+stabilize 1
+----
+ok
+
+propose 2 prop_28
+----
+ok
+
+forget-leader 1
+----
+INFO 1 forgetting leader 2 at term 2
+
+propose 2 prop_29_3456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StateFollower
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  2/30 EntryNormal "prop_25"
+  2/31 EntryNormal "prop_26_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrs"
+  2/32 EntryNormal "prop_27"
+  2/33 EntryNormal "prop_28"
+  2/34 EntryNormal "prop_29_3456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"
+  Messages:
+  2->1 MsgApp Term:2 Log:2/29 Commit:29 Entries:[2/30 EntryNormal "prop_25"]
+  2->1 MsgApp Term:2 Log:2/30 Commit:29 Entries:[2/31 EntryNormal "prop_26_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrs"]
+  2->1 MsgApp Term:2 Log:2/31 Commit:29 Entries:[2/32 EntryNormal "prop_27"]
+  2->1 MsgApp Term:2 Log:2/32 Commit:29 Entries:[2/33 EntryNormal "prop_28"]
+  2->1 MsgApp Term:2 Log:2/33 Commit:29 Entries:[2/34 EntryNormal "prop_29_3456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"]
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:2/29 Commit:29 Entries:[2/30 EntryNormal "prop_25"]
+  2->1 MsgApp Term:2 Log:2/30 Commit:29 Entries:[2/31 EntryNormal "prop_26_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrs"]
+  2->1 MsgApp Term:2 Log:2/31 Commit:29 Entries:[2/32 EntryNormal "prop_27"]
+  2->1 MsgApp Term:2 Log:2/32 Commit:29 Entries:[2/33 EntryNormal "prop_28"]
+  2->1 MsgApp Term:2 Log:2/33 Commit:29 Entries:[2/34 EntryNormal "prop_29_3456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"]
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  Entries:
+  2/30 EntryNormal "prop_25"
+  2/31 EntryNormal "prop_26_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrs"
+  2/32 EntryNormal "prop_27"
+  2/33 EntryNormal "prop_28"
+  2/34 EntryNormal "prop_29_3456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/30
+  1->2 MsgAppResp Term:2 Log:0/31
+  1->2 MsgAppResp Term:2 Log:0/32
+  1->2 MsgAppResp Term:2 Log:0/33
+  1->2 MsgAppResp Term:2 Log:0/34
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:2 Commit:34
+  CommittedEntries:
+  2/30 EntryNormal "prop_25"
+  2/31 EntryNormal "prop_26_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrs"
+  2/32 EntryNormal "prop_27"
+  2/33 EntryNormal "prop_28"
+  2/34 EntryNormal "prop_29_3456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"
+  Messages:
+  2->1 MsgApp Term:2 Log:2/34 Commit:30
+  2->1 MsgApp Term:2 Log:2/34 Commit:31
+  2->1 MsgApp Term:2 Log:2/34 Commit:32
+  2->1 MsgApp Term:2 Log:2/34 Commit:33
+  2->1 MsgApp Term:2 Log:2/34 Commit:34
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:2/34 Commit:30
+  2->1 MsgApp Term:2 Log:2/34 Commit:31
+  2->1 MsgApp Term:2 Log:2/34 Commit:32
+  2->1 MsgApp Term:2 Log:2/34 Commit:33
+  2->1 MsgApp Term:2 Log:2/34 Commit:34
+> 2 receiving messages
+  1->2 MsgAppResp Term:2 Log:0/30
+  1->2 MsgAppResp Term:2 Log:0/31
+  1->2 MsgAppResp Term:2 Log:0/32
+  1->2 MsgAppResp Term:2 Log:0/33
+  1->2 MsgAppResp Term:2 Log:0/34
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Commit:34
+  CommittedEntries:
+  2/30 EntryNormal "prop_25"
+  2/31 EntryNormal "prop_26_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrs"
+  2/32 EntryNormal "prop_27"
+  2/33 EntryNormal "prop_28"
+  2/34 EntryNormal "prop_29_3456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/34
+  1->2 MsgAppResp Term:2 Log:0/34
+  1->2 MsgAppResp Term:2 Log:0/34
+  1->2 MsgAppResp Term:2 Log:0/34
+  1->2 MsgAppResp Term:2 Log:0/34
+> 2 receiving messages
+  1->2 MsgAppResp Term:2 Log:0/34
+  1->2 MsgAppResp Term:2 Log:0/34
+  1->2 MsgAppResp Term:2 Log:0/34
+  1->2 MsgAppResp Term:2 Log:0/34
+  1->2 MsgAppResp Term:2 Log:0/34
+
+stabilize
+----
+ok
+
+compact 1 29
+----
+2/30 EntryNormal "prop_25"
+2/31 EntryNormal "prop_26_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrs"
+2/32 EntryNormal "prop_27"
+2/33 EntryNormal "prop_28"
+2/34 EntryNormal "prop_29_3456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy"
+
+propose 2 prop_30_456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234567
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-election 2
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  2/35 EntryNormal "prop_30_456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234567"
+  Messages:
+  2->1 MsgApp Term:2 Log:2/34 Commit:34 Entries:[2/35 EntryNormal "prop_30_456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234567"]
+  2->1 MsgHeartbeat Term:2 Log:0/0 Commit:34
+  2->1 MsgHeartbeat Term:2 Log:0/0 Commit:34
+  2->1 MsgHeartbeat Term:2 Log:0/0 Commit:34
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:2/34 Commit:34 Entries:[2/35 EntryNormal "prop_30_456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234567"]
+  2->1 MsgHeartbeat Term:2 Log:0/0 Commit:34
+  2->1 MsgHeartbeat Term:2 Log:0/0 Commit:34
+  2->1 MsgHeartbeat Term:2 Log:0/0 Commit:34
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  2/35 EntryNormal "prop_30_456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234567"
+  Messages:
+  1->2 MsgHeartbeatResp Term:2 Log:0/0
+  1->2 MsgHeartbeatResp Term:2 Log:0/0
+  1->2 MsgHeartbeatResp Term:2 Log:0/0
+  1->2 MsgAppResp Term:2 Log:0/35
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:2 Commit:35
+  CommittedEntries:
+  2/35 EntryNormal "prop_30_456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234567"
+  Messages:
+  2->1 MsgApp Term:2 Log:2/35 Commit:35
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:2/35 Commit:35
+> 2 receiving messages
+  1->2 MsgHeartbeatResp Term:2 Log:0/0
+  1->2 MsgHeartbeatResp Term:2 Log:0/0
+  1->2 MsgHeartbeatResp Term:2 Log:0/0
+  1->2 MsgAppResp Term:2 Log:0/35
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Commit:35
+  CommittedEntries:
+  2/35 EntryNormal "prop_30_456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234567"
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/35
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgApp Term:2 Log:2/35 Commit:35
+  2->1 MsgApp Term:2 Log:2/35 Commit:35
+  2->1 MsgApp Term:2 Log:2/35 Commit:35
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:2/35 Commit:35
+  2->1 MsgApp Term:2 Log:2/35 Commit:35
+  2->1 MsgApp Term:2 Log:2/35 Commit:35
+> 2 receiving messages
+  1->2 MsgAppResp Term:2 Log:0/35
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/35
+  1->2 MsgAppResp Term:2 Log:0/35
+  1->2 MsgAppResp Term:2 Log:0/35
+> 2 receiving messages
+  1->2 MsgAppResp Term:2 Log:0/35
+  1->2 MsgAppResp Term:2 Log:0/35
+  1->2 MsgAppResp Term:2 Log:0/35
+
+set-randomized-election-timeout 2 timeout=4
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+report-unreachable 2 1
+----
+ok
+
+compact 1 35
+----
+log is empty: first index=36, last index=35
+
+propose 2 prop_31
+----
+ok
+
+propose 2 prop_32_6789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg
+----
+ok
+
+process-ready 2
+----
+Ready MustSync=true:
+Entries:
+2/36 EntryNormal "prop_31"
+2/37 EntryNormal "prop_32_6789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"
+Messages:
+2->1 MsgHeartbeat Term:2 Log:0/0 Commit:35
+2->1 MsgApp Term:2 Log:2/35 Commit:35 Entries:[2/36 EntryNormal "prop_31"]
+
+deliver-msgs 1 type=MsgHeartbeat
+----
+2->1 MsgHeartbeat Term:2 Log:0/0 Commit:35
+
+deliver-msgs 1 type=MsgPreVoteResp
+----
+no messages
+
+propose 2 prop_33_789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmn
+----
+ok
+
+propose 2 prop_34
+----
+ok
+
+propose 2 prop_35
+----
+ok
+
+propose 2 prop_36
+----
+ok
+
+stabilize 1
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgHeartbeatResp Term:2 Log:0/0
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:2/35 Commit:35 Entries:[2/36 EntryNormal "prop_31"]
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  2/36 EntryNormal "prop_31"
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/36
+
+deliver-msgs drop=(2)
+----
+dropped: 1->2 MsgHeartbeatResp Term:2 Log:0/0
+dropped: 1->2 MsgAppResp Term:2 Log:0/36
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+stabilize 1
+----
+ok
+
+deliver-msgs drop=(2)
+----
+no messages
+
+propose 2 prop_37
+----
+ok
+
+stabilize 1
+----
+ok

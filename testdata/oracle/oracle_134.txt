@@ -1,0 +1,59 @@
+log-level NONE
+----
+ok
+
+add-nodes 3 voters=(1,2,3,4,5) index=4 step-down-on-removal=true
+----
+ok
+
+add-nodes 2 voters=(1,2,3,4,5) index=4 step-down-on-removal=true
+----
+ok
+
+campaign 3
+----
+ok
+
+stabilize
+----
+ok
+
+compact 2 5
+----
+ok
+
+raft-state
+----
+ok
+
+propose 3 prop_1
+----
+ok
+
+stabilize
+----
+ok
+
+propose 3 prop_2
+----
+ok
+
+stabilize 2
+----
+ok
+
+deliver-msgs 2 type=MsgStorageApply
+----
+ok
+
+propose 3 prop_3
+----
+ok
+
+propose 3 prop_4
+----
+ok
+
+stabilize
+----
+ok

@@ -1,0 +1,195 @@
+add-nodes 1 voters=(1) index=4 checkquorum=true
+----
+INFO 1 switched to configuration voters=(1)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [1], term: 0, commit: 4, applied: 4, lastindex: 4, lastterm: 1]
+
+raft-log 1
+----
+log is empty: first index=5, last index=4
+
+stabilize
+----
+ok
+
+status 1
+----
+ok
+
+propose-conf-change 1 v1=false
+u1
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+raft-log 1
+----
+log is empty: first index=5, last index=4
+
+campaign 1
+----
+INFO 1 is starting a new election at term 0
+INFO 1 became candidate at term 1
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+INFO 1 is starting a new election at term 1
+INFO 1 became candidate at term 2
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:2 Vote:1 Commit:4
+  INFO 1 [term: 2] ignored a MsgVoteResp message with lower term from 1 [term: 1]
+  INFO 1 received MsgVoteResp from 1 at term 2
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+  INFO 1 became leader at term 2
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateLeader
+  Entries:
+  2/5 EntryNormal ""
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:1 Commit:5
+  CommittedEntries:
+  2/5 EntryNormal ""
+
+compact 1 5
+----
+log is empty: first index=6, last index=5
+
+compact 1 1
+----
+requested index is unavailable due to compaction
+
+propose 1 prop_1
+----
+ok
+
+raft-log 1
+----
+log is empty: first index=6, last index=5
+
+deliver-msgs
+----
+no messages
+
+propose 1 prop_2
+----
+ok
+
+propose 1 prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcd
+----
+ok
+
+propose 1 prop_4_efghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx
+----
+ok
+
+campaign 1
+----
+DEBUG 1 ignoring MsgHup because already leader
+
+campaign 1
+----
+DEBUG 1 ignoring MsgHup because already leader
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  2/6 EntryNormal "prop_1"
+  2/7 EntryNormal "prop_2"
+  2/8 EntryNormal "prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcd"
+  2/9 EntryNormal "prop_4_efghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:1 Commit:9
+  CommittedEntries:
+  2/6 EntryNormal "prop_1"
+  2/7 EntryNormal "prop_2"
+  2/8 EntryNormal "prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcd"
+  2/9 EntryNormal "prop_4_efghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx"
+
+deliver-msgs 1
+----
+no messages
+
+stabilize
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+propose-conf-change 1
+u1
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  2/10 EntryConfChangeV2 u1
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:1 Commit:10
+  CommittedEntries:
+  2/10 EntryConfChangeV2 u1
+  INFO 1 switched to configuration voters=(1)
+
+log-level debug
+----
+ok
+
+status 1
+----
+1: StateReplicate match=10 next=11
+
+propose 1 prop_5
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  2/11 EntryNormal "prop_5"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:1 Commit:11
+  CommittedEntries:
+  2/11 EntryNormal "prop_5"
+
+campaign 1
+----
+DEBUG 1 ignoring MsgHup because already leader
+
+propose-conf-change 1 v1=true
+u1
+----
+ok

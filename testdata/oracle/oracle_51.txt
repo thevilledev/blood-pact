@@ -1,0 +1,199 @@
+add-nodes 2 voters=(2) learners=(1) index=4 read-only=lease-based checkquorum=true prevote=true async-storage-writes=true
+----
+INFO 1 switched to configuration voters=(2) learners=(1)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [2], term: 0, commit: 4, applied: 4, lastindex: 4, lastterm: 1]
+INFO 2 switched to configuration voters=(2) learners=(1)
+INFO 2 became follower at term 0
+INFO newRaft 2 [peers: [2], term: 0, commit: 4, applied: 4, lastindex: 4, lastterm: 1]
+
+campaign 2
+----
+INFO 2 is starting a new election at term 0
+INFO 2 became pre-candidate at term 0
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StatePreCandidate
+  Messages:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    2->2 MsgPreVoteResp Term:1 Log:0/0
+  ]
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  2->2 MsgPreVoteResp Term:1 Log:0/0
+> 2 receiving messages
+  2->2 MsgPreVoteResp Term:1 Log:0/0
+  INFO 2 received MsgPreVoteResp from 2 at term 0
+  INFO 2 has received 1 MsgPreVoteResp votes and 0 vote rejections
+  INFO 2 became candidate at term 1
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:1 Vote:2 Commit:4
+  Messages:
+  2->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:4 Vote:2 Responses:[
+    2->2 MsgVoteResp Term:1 Log:0/0
+  ]
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:4 Vote:2
+  Responses:
+  2->2 MsgVoteResp Term:1 Log:0/0
+> 2 receiving messages
+  2->2 MsgVoteResp Term:1 Log:0/0
+  INFO 2 received MsgVoteResp from 2 at term 1
+  INFO 2 has received 1 MsgVoteResp votes and 0 vote rejections
+  INFO 2 became leader at term 1
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateLeader
+  Entries:
+  1/5 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:1 Log:1/4 Commit:4 Entries:[1/5 EntryNormal ""]
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/5 EntryNormal ""] Responses:[
+    2->2 MsgAppResp Term:1 Log:0/5
+    AppendThread->2 MsgStorageAppendResp Term:1 Log:1/5
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:1 Log:1/4 Commit:4 Entries:[1/5 EntryNormal ""]
+  INFO 1 [term: 0] received a MsgApp message with higher term from 2 [term: 1]
+  INFO 1 became follower at term 1
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+  Responses:
+  2->2 MsgAppResp Term:1 Log:0/5
+  AppendThread->2 MsgStorageAppendResp Term:1 Log:1/5
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  HardState Term:1 Commit:4
+  Entries:
+  1/5 EntryNormal ""
+  Messages:
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:4 Entries:[1/5 EntryNormal ""] Responses:[
+    1->2 MsgAppResp Term:1 Log:0/5
+    AppendThread->1 MsgStorageAppendResp Term:1 Log:1/5
+  ]
+> 2 receiving messages
+  2->2 MsgAppResp Term:1 Log:0/5
+  AppendThread->2 MsgStorageAppendResp Term:1 Log:1/5
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:4 Entries:[1/5 EntryNormal ""]
+  Responses:
+  1->2 MsgAppResp Term:1 Log:0/5
+  AppendThread->1 MsgStorageAppendResp Term:1 Log:1/5
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:2 Commit:5
+  CommittedEntries:
+  1/5 EntryNormal ""
+  Messages:
+  2->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:5 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/5 EntryNormal ""] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+  ]
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:1 Log:1/5
+> 2 receiving messages
+  1->2 MsgAppResp Term:1 Log:0/5
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:5 Vote:2
+  Responses:
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgApp Term:1 Log:1/5 Commit:5
+> 1 receiving messages
+  2->1 MsgApp Term:1 Log:1/5 Commit:5
+> 2 receiving messages
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Commit:5
+  CommittedEntries:
+  1/5 EntryNormal ""
+  Messages:
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:5 Responses:[
+    1->2 MsgAppResp Term:1 Log:0/5
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/5 EntryNormal ""] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:5
+  Responses:
+  1->2 MsgAppResp Term:1 Log:0/5
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/5 EntryNormal ""]
+> 2 receiving messages
+  1->2 MsgAppResp Term:1 Log:0/5
+
+report-unreachable 2 1
+----
+DEBUG 2 failed to send message to 1 because it is unreachable [StateProbe match=5 next=6 learner]
+
+propose 2 prop_1
+----
+ok
+
+process-ready 2
+----
+Ready MustSync=true:
+Entries:
+1/6 EntryNormal "prop_1"
+Messages:
+2->1 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryNormal "prop_1"]
+2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/6 EntryNormal "prop_1"] Responses:[
+  2->2 MsgAppResp Term:1 Log:0/6
+  AppendThread->2 MsgStorageAppendResp Term:1 Log:1/6
+]
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:1 Lead:2
+2: StateLeader (Voter) Term:1 Lead:2
+
+status 2
+----
+1: StateProbe match=5 next=6 learner paused
+2: StateReplicate match=5 next=6
+
+propose 2 prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789ab
+----
+ok
+
+propose 2 prop_3_defghijklmnopqrstuvwxyz0123456789abcdefghijklmn
+----
+ok
+
+propose 2 prop_4
+----
+ok
+
+propose 2 prop_5
+----
+ok
+
+propose 2 prop_6
+----
+ok
