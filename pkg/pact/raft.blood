@@ -367,7 +367,7 @@ priv fn Raft.maybe_send_snapshot<S: Storage>(mut r: Raft<S>, to: u64, pi: u64) -
 }
 
 /// Sends a heartbeat to `to`.
-priv fn Raft.send_heartbeat<S: Storage>(mut r: Raft<S>, to: u64, ctx: Option<Vec<u8>>) {
+pub fn Raft.send_heartbeat<S: Storage>(mut r: Raft<S>, to: u64, ctx: Option<Vec<u8>>) {
     let .Some(pi) = r.trk.progress.position(to) else {
         fatal("no progress for ${hex(to)}")
         return
@@ -504,7 +504,7 @@ pub fn Raft.tick<S: Storage>(mut r: Raft<S>) {
 }
 
 /// Tick for followers and candidates.
-priv fn Raft.tick_election<S: Storage>(mut r: Raft<S>) {
+pub fn Raft.tick_election<S: Storage>(mut r: Raft<S>) {
     r.election_elapsed += 1
     if r.promotable() && r.past_election_timeout() {
         r.election_elapsed = 0
@@ -516,7 +516,7 @@ priv fn Raft.tick_election<S: Storage>(mut r: Raft<S>) {
 }
 
 /// Tick for leaders.
-priv fn Raft.tick_heartbeat<S: Storage>(mut r: Raft<S>) {
+pub fn Raft.tick_heartbeat<S: Storage>(mut r: Raft<S>) {
     r.heartbeat_elapsed += 1
     r.election_elapsed += 1
 
@@ -595,7 +595,7 @@ pub fn Raft.become_leader<S: Storage>(mut r: Raft<S>) {
     r.logger.info("${hex(r.id)} became leader at term ${r.term}")
 }
 
-priv fn Raft.hup<S: Storage>(mut r: Raft<S>, t: CampaignType) {
+pub fn Raft.hup<S: Storage>(mut r: Raft<S>, t: CampaignType) {
     if r.state is .Leader {
         if r.logger.on(.Debug) { r.logger.debug("${hex(r.id)} ignoring MsgHup because already leader") }
         return
@@ -612,7 +612,7 @@ priv fn Raft.hup<S: Storage>(mut r: Raft<S>, t: CampaignType) {
     r.campaign(t)
 }
 
-priv fn Raft.has_unapplied_conf_changes<S: Storage>(r: Raft<S>) -> bool {
+pub fn Raft.has_unapplied_conf_changes<S: Storage>(r: Raft<S>) -> bool {
     if r.raft_log.applied >= r.raft_log.committed { return false }
     // Scan the committed, unapplied entries page by page, so that a long
     // backlog is never loaded at once.
@@ -642,7 +642,7 @@ priv fn Raft.has_unapplied_conf_changes<S: Storage>(r: Raft<S>) -> bool {
 
 /// Becomes a candidate, or a pre-candidate, and asks every voter for its
 /// vote.
-priv fn Raft.campaign<S: Storage>(mut r: Raft<S>, t: CampaignType) {
+pub fn Raft.campaign<S: Storage>(mut r: Raft<S>, t: CampaignType) {
     if !r.promotable() {
         // Callers check this first.
         r.logger.warning("${hex(r.id)} is unpromotable; campaign() should have been called")
@@ -683,7 +683,7 @@ priv fn Raft.campaign<S: Storage>(mut r: Raft<S>, t: CampaignType) {
     }
 }
 
-priv fn Raft.poll<S: Storage>(mut r: Raft<S>, id: u64, t: pb.MessageType, v: bool) -> (u64, u64, quorum.VoteResult) {
+pub fn Raft.poll<S: Storage>(mut r: Raft<S>, id: u64, t: pb.MessageType, v: bool) -> (u64, u64, quorum.VoteResult) {
     if v {
         r.logger.info("${hex(r.id)} received ${t.name()} from ${hex(id)} at term ${r.term}")
     } else {
@@ -1207,7 +1207,7 @@ priv fn Raft.step_follower<S: Storage>(mut r: Raft<S>, move msg: pb.Message) fai
     }
 }
 
-priv fn Raft.handle_append_entries<S: Storage>(mut r: Raft<S>, m: pb.Message) {
+pub fn Raft.handle_append_entries<S: Storage>(mut r: Raft<S>, m: pb.Message) {
     let a = LogSlice {
         term: m.term()
         prev: EntryId { term: m.log_term(), index: m.index() }
@@ -1240,12 +1240,12 @@ priv fn Raft.handle_append_entries<S: Storage>(mut r: Raft<S>, m: pb.Message) {
     })
 }
 
-priv fn Raft.handle_heartbeat<S: Storage>(mut r: Raft<S>, m: pb.Message) {
+pub fn Raft.handle_heartbeat<S: Storage>(mut r: Raft<S>, m: pb.Message) {
     r.raft_log.commit_to(m.commit())
     r.send(pb.Message { to: m.from, kind: .Some(.MsgHeartbeatResp), context: m.context.clone() })
 }
 
-priv fn Raft.handle_snapshot<S: Storage>(mut r: Raft<S>, m: pb.Message) {
+pub fn Raft.handle_snapshot<S: Storage>(mut r: Raft<S>, m: pb.Message) {
     // MsgSnap messages should always carry a snapshot; tolerate one that
     // does not.
     let s: pb.Snapshot = pb.ensure_snapshot(if m.snapshot is .Some(x) { x.clone() } else { pb.Snapshot {} })
@@ -1351,7 +1351,7 @@ pub fn Raft.apply_conf_change<S: Storage>(mut r: Raft<S>, cc: pb.ConfChangeV2) -
 /// Installs a new configuration and progress map and reacts to it: a
 /// removed leader may step down, the commit index may move, and new peers
 /// are probed.
-priv fn Raft.switch_to_config<S: Storage>(mut r: Raft<S>, move cfg: tracker.Config, move trk: tracker.IdMap<tracker.Progress>) -> pb.ConfState {
+pub fn Raft.switch_to_config<S: Storage>(mut r: Raft<S>, move cfg: tracker.Config, move trk: tracker.IdMap<tracker.Progress>) -> pb.ConfState {
     r.trk.config = move cfg
     r.trk.progress = move trk
 
@@ -1395,7 +1395,7 @@ priv fn Raft.switch_to_config<S: Storage>(mut r: Raft<S>, move cfg: tracker.Conf
     cs
 }
 
-priv fn Raft.load_state<S: Storage>(mut r: Raft<S>, state: pb.HardState) {
+pub fn Raft.load_state<S: Storage>(mut r: Raft<S>, state: pb.HardState) {
     if state.commit() < r.raft_log.committed || state.commit() > r.raft_log.last_index() {
         fatal("${hex(r.id)} state.commit ${state.commit()} is out of range [${r.raft_log.committed}, ${r.raft_log.last_index()}]")
     }
@@ -1409,7 +1409,7 @@ pub fn Raft.past_election_timeout<S: Storage>(r: Raft<S>) -> bool {
     r.election_elapsed >= r.randomized_election_timeout
 }
 
-priv fn Raft.reset_randomized_election_timeout<S: Storage>(mut r: Raft<S>) {
+pub fn Raft.reset_randomized_election_timeout<S: Storage>(mut r: Raft<S>) {
     // SplitMix64.
     r.rng = r.rng.wrapping_add(0x9E3779B97F4A7C15)
     let z = mix64(r.rng)
@@ -1424,11 +1424,11 @@ priv fn mix64(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-priv fn Raft.send_timeout_now<S: Storage>(mut r: Raft<S>, to: u64) {
+pub fn Raft.send_timeout_now<S: Storage>(mut r: Raft<S>, to: u64) {
     r.send(pb.Message { to: .Some(to), kind: .Some(.MsgTimeoutNow) })
 }
 
-priv fn Raft.abort_leader_transfer<S: Storage>(mut r: Raft<S>) { r.lead_transferee = NONE }
+pub fn Raft.abort_leader_transfer<S: Storage>(mut r: Raft<S>) { r.lead_transferee = NONE }
 
 /// Whether the entry at the commit index is from the current term. A new
 /// leader may not answer reads before that.
@@ -1459,7 +1459,7 @@ priv fn Raft.response_to_read_index_req<S: Storage>(mut r: Raft<S>, req: pb.Mess
 /// only applied when the size is already above zero, so one proposal of any
 /// size is always accepted, and so are empty entries (a new leader's first
 /// entry, and the change that leaves a joint configuration).
-priv fn Raft.increase_uncommitted_size<S: Storage>(mut r: Raft<S>, ents: [pb.Entry]) -> bool {
+pub fn Raft.increase_uncommitted_size<S: Storage>(mut r: Raft<S>, ents: [pb.Entry]) -> bool {
     let s = payloads_size(ents)
     if r.uncommitted_size > 0 && s > 0 && r.uncommitted_size + s > r.max_uncommitted_size { return false }
     r.uncommitted_size += s
@@ -1467,7 +1467,7 @@ priv fn Raft.increase_uncommitted_size<S: Storage>(mut r: Raft<S>, ents: [pb.Ent
 }
 
 /// Counts applied payload back out of the uncommitted size.
-priv fn Raft.reduce_uncommitted_size<S: Storage>(mut r: Raft<S>, s: u64) {
+pub fn Raft.reduce_uncommitted_size<S: Storage>(mut r: Raft<S>, s: u64) {
     if s > r.uncommitted_size {
         // The estimate starts at zero for a new leader and for followers,
         // so it can run below the truth: saturate at zero.
