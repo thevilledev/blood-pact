@@ -190,12 +190,68 @@ These do not change behaviour that etcd's tests or wire format can observe.
 - **Arithmetic.** Blood traps on overflow. The port uses checked arithmetic,
   and `wrapping_sub` only where the Go code relies on unsigned wrap-around and
   etcd's own tests exercise it (`Progress.can_bump_commit`,
-  `Progress.maybe_decr_to`, both for `next - 1` with `next == 0`).
+  `Progress.maybe_decr_to`, both for `next - 1` with `next == 0`), or where an
+  index from a peer can reach it (`RaftLog.term`, `i + 1` with the largest
+  index, which Go reports as compacted).
 - **Panics.** Go `panic` on an invariant violation is a trap (`assert false`
   through a private `fatal`). The vendored test data never records a panic.
 - **Decoding** takes `proto.Options` (size and depth limits) and fails with
   `proto.Error`; a field with an unexpected wire type is kept as an unknown
   field, as protoc-gen-go does.
+- **Logging.** The core does no I/O, so `Logger` only buffers lines
+  (`level`, `text`). `Raft` owns the logger; the application drains it with
+  `logger.drain()`. Functions of the log that write lines take the logger as an
+  argument. Debug lines are formatted only when the level is on.
+- **Storage.** `Storage` is a trait with read-only methods. `RaftLog<S>` owns
+  the store, so the application reaches it as `raw_node.raft.raft_log.storage`
+  to append entries and set the hard state. Go shares one store by pointer.
+- **`RawNode.advance()` takes no argument.** etcd's `Advance(rd Ready)` ignores
+  its argument too.
+- **Progress pointers.** Go's `pr := r.trk.Progress[id]` is a position lookup
+  followed by indexing. `trk.Visit` is a loop over a copy of the sorted IDs.
+- **Randomness.** The election timeout is drawn from a SplitMix64 generator in
+  `Raft`, seeded from `Config.seed` and the node ID. etcd uses a locked global
+  `math/rand`. Tests set `randomized_election_timeout` directly, as etcd's do.
+- **`MemoryStorage`** has no `callStats`, which only etcd's own tests read.
+- **Field presence** follows protoc-gen-go, not gogoproto: a field Go sets with
+  `new(x)` is present even when zero, and that shows in encoded sizes, which
+  flow control counts. `pb.ensure_snapshot` and `pb.ensure_conf_state` port
+  `raftpb/util.go` and are applied where etcd applies them.
+
+### Hardening: where the port refuses input that makes etcd panic
+
+A peer's message must not be able to stop a node. In these places etcd v3.7.0
+panics or misbehaves on malformed input and the port does not. None of them is
+reachable with messages a correct etcd peer sends, so they do not affect
+interoperation or the recorded test output.
+
+| Place | etcd v3.7.0 | Blood Pact |
+|---|---|---|
+| `ReadOnly.recv_ack` with a context shorter than 8 bytes | index out of range panic | the acknowledgement is ignored |
+| `ReadOnly.recv_ack` for a read position that was never issued | counted, and can confirm reads early | ignored |
+| `step_leader`, `MsgProp` with a conf change entry that does not decode | panic | proposal dropped with `ProposalDropped` and an error line |
+| `response_to_read_index_req` for a request without entries | index out of range panic | answered with an empty context |
+| `Status.to_str` progress order | Go map order (unspecified) | ascending by ID |
+| `quote` of bytes above Latin-1 | `unicode.IsPrint` | approximated; etcd's data only has ASCII |
+
+## Testing the core (M2)
+
+- **etcd's interaction files.** `pact.testkit` holds a port of
+  `rafttest.InteractionEnv`. `pkg/pact/testkit/interaction_tests.blood` replays
+  the 28 files of etcd's `testdata/` (558 cases) and compares the output byte
+  for byte, with a pinned case count per file.
+- **etcd's unit tests** are ported next to the code as `*_tests.blood`, one
+  Blood test per Go test, same name and table rows. Rows where Go expects a
+  panic are skipped and named in a comment, because a trap cannot be caught.
+- **Differential test.** `interop/go/oracle` generates random interaction
+  scripts and records what etcd prints. `tools/replay` runs script files
+  through the Blood core and compares. The election timeout is set by the
+  script before every tick, so both sides are deterministic.
+- **Allocation budgets.** `pkg/pact/budget_tests.blood` pins heap allocations
+  for the hot paths with `@budget` on test-only wrappers. With a silent
+  logger: tick 0, idle `has_ready` 0, follower heartbeat 1, follower append of
+  one entry 5, leader heartbeat round to two followers 2, proposal replicated
+  to two followers 11, committing acknowledgement 3.
 
 ## Test data
 
