@@ -1,0 +1,15 @@
+/// `pact.node`: the node driver. It owns a `RawNode` on the durable store
+/// and the application's state machine, and handles each `Ready` in the
+/// order etcd requires. No networking and no clock: a loop calls it.
+Package {
+    name: "pact.node"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "pact", caps: [] }
+        Dep { name: "pact.pb", caps: [] }
+        Dep { name: "pact.store", caps: [.Fs] }
+    ]
+}

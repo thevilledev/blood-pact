@@ -1,0 +1,691 @@
+namespace pact.node
+
+/// The commands applied, in order.
+priv struct Tape {
+    applied: u64 = 0
+    commands: Vec<u64> = []
+}
+
+impl StateMachine for Tape {
+    fn apply(mut sm: Self, index: u64, term: u64, data: [u8]) -> Vec<u8> {
+        let _ = term
+        sm.applied = index
+        let c = if data.len() == 8 { std.bytes.load_u64_be(data, 0) } else { 0 }
+        sm.commands.push(c)
+        let out: Vec<u8> = []
+        out.push_u64_be(c + 1)
+        out
+    }
+    fn skip(mut sm: Self, index: u64, term: u64) {
+        let _ = term
+        sm.applied = index
+    }
+    fn snapshot(sm: Self) -> Vec<u8> {
+        let out: Vec<u8> = []
+        out.push_u64_be(sm.applied)
+        for c in sm.commands { out.push_u64_be(c) }
+        out
+    }
+    fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool {
+        let _ = term
+        if data.len() < 8 || data.len() % 8 != 0 || std.bytes.load_u64_be(data, 0) != index { return false }
+        sm.applied = index
+        sm.commands = []
+        let at: u64 = 8
+        while at < data.len() {
+            sm.commands.push(std.bytes.load_u64_be(data, at))
+            at += 8
+        }
+        true
+    }
+}
+
+priv fn command(c: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(c)
+    out
+}
+
+priv fn options(id: u64, peers: Vec<u64>) -> Options {
+    Options {
+        raft: pact.Config { id, election_tick: 10, heartbeat_tick: 1, max_size_per_msg: pact.NO_LIMIT, max_inflight_msgs: 256, seed: id },
+        peers: peers.clone(),
+    }
+}
+
+priv fn close_all(move nodes: Vec<Node<Tape>>) needs { std.sys.Fs } {
+    nodes.drain_with { move n => Node.close_quiet(move n) }
+}
+
+priv fn outputs(n: u64) -> Vec<Output> {
+    let outs: Vec<Output> = []
+    for _ in 0..n { outs.push(Output {}) }
+    outs
+}
+
+priv fn has(ids: [u64], id: u64) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+/// Node `i + 1` is `nodes[i]`. Every node handles what is pending and its
+/// messages are delivered, until nothing moves. Nodes in `cut` get nothing
+/// and their messages go nowhere. Everything but the messages stays in
+/// `outs`. False if the cluster is still talking after many rounds.
+priv fn pump(mut nodes: Vec<Node<Tape>>, mut outs: Vec<Output>, cut: [u64]) -> bool needs { std.sys.Fs } fails { Error } {
+    for _ in 0..200 {
+        let moved = false
+        for i in 0..nodes.len() {
+            if has(cut, i + 1) { continue }
+            nodes[i].advance_ready(mut outs[i])?
+            let msgs = std.mem.take(mut outs[i].messages)
+            for m in msgs {
+                let to = m.to()
+                if to < 1 || to > nodes.len() || has(cut, to) {
+                    if m.kind() is .MsgSnap { nodes[i].report_snapshot(to, .Failure)? }
+                    continue
+                }
+                let snapshot = m.kind() is .MsgSnap
+                nodes[to - 1].step(m.clone())?
+                if snapshot { nodes[i].report_snapshot(to, .Finish)? }
+                moved = true
+            }
+        }
+        if !moved { return true }
+    }
+    false
+}
+
+/// `n` nodes on one disk, node 1 elected.
+priv fn cluster(n: u64, mut nodes: Vec<Node<Tape>>, mut outs: Vec<Output>, snapshot_every: u64, keep_entries: u64) needs { std.sys.Fs } fails { Error } {
+    let peers: Vec<u64> = []
+    for id in 1..n + 1 { peers.push(id) }
+    for id in 1..n + 1 {
+        let o = options(id, peers)
+        o.snapshot_every = snapshot_every
+        o.keep_entries = keep_entries
+        nodes.push(Node.open("/n$id", o, Tape {})?)
+    }
+    assert pump(mut nodes, mut outs, [])?
+    nodes[0].campaign()?
+    assert pump(mut nodes, mut outs, [])?
+    assert nodes[0].is_leader()
+}
+
+priv fn index_of(p: Proposed) -> u64 {
+    match p {
+        .Appended { index, .. } => index,
+        .Forwarded { .. } => 0,
+    }
+}
+
+priv fn result_of(out: Output, index: u64) -> Option<Vec<u8>> {
+    for a in out.applied {
+        if a.index == index && a.local { return .Some(a.result.clone()) }
+    }
+    .None
+}
+
+priv fn power_cut() needs { std.sim.Disk } {
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true })
+}
+
+priv fn power_back(seed: u64) needs { std.sim.Disk } {
+    let _ = try std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })
+}
+
+test "node: a single node elects itself, applies a command and answers its proposer" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(1)
+        cluster(1, mut nodes, mut outs, 0, 0)?
+        // The bootstrap entry and the leader's empty entry are applied.
+        assert outs[0].applied.len() == 2
+        assert outs[0].applied[0].kind == Kind.ConfChange && outs[0].applied[1].kind == Kind.Empty
+        let got = nodes[0].propose(command(7))?
+        assert got == Proposed.Appended { index: 3, term: 2 }
+        assert nodes[0].status().pending == 1
+        assert pump(mut nodes, mut outs, [])?
+        assert result_of(outs[0], 3) == .Some(command(8))
+        assert nodes[0].state_machine().commands == [7]
+        let st = nodes[0].status()
+        assert st.id == 1 && st.term == 2 && st.role is .Leader && st.leader == 1
+        assert st.commit == 3 && st.applied == 3 && st.last == 3 && st.pending == 0
+        assert st.conf.voters == [1] && st.failure is .None
+        assert st.progress.len() == 1 && st.progress[0].id == 1 && st.progress[0].matched == 3
+    }
+}
+
+test "node: a command is applied on every node in the same order; a follower forwards" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 0, 0)?
+        let at = index_of(nodes[0].propose(command(1))?)
+        assert at == 5
+        // A follower hands the proposal to the leader and hears no more of it.
+        assert nodes[1].propose(command(2))? == Proposed.Forwarded { leader: 1 }
+        assert nodes[1].status().pending == 0
+        assert pump(mut nodes, mut outs, [])?
+        for i in 0..3 {
+            assert nodes[i].state_machine().commands == [1, 2]
+            assert nodes[i].applied() == 6
+        }
+        assert result_of(outs[0], at) == .Some(command(2))
+        assert result_of(outs[1], 6) is .None
+        // The leader sees its followers.
+        let st = nodes[0].status()
+        assert st.progress.len() == 3
+        for p in st.progress { assert p.matched == 6 && !p.learner }
+        assert nodes[1].status().progress.len() == 0 && nodes[1].status().leader == 1
+        // Nothing to propose to without a leader.
+        let lone: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move lone)
+        lone.push(Node.open("/lone", options(1, [1, 2, 3]), Tape {})?)
+        assert (try lone[0].propose(command(3))) == .Err(Error.Dropped)
+    }
+}
+
+priv fn vote_request(from: u64, to: u64, term: u64, last: u64, last_term: u64) -> pact.pb.Message {
+    pact.pb.Message { kind: .Some(.MsgVote), from: .Some(from), to: .Some(to), term: .Some(term), index: .Some(last), log_term: .Some(last_term) }
+}
+
+test "node: no message leaves before the hard state is durable" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        nodes.push(Node.open("/n2", options(2, [1, 2, 3]), Tape {})?)
+        let out = Output {}
+        nodes[0].advance_ready(mut out)?
+        assert nodes[0].durable().term == 1 && nodes[0].durable().vote == 0
+        // Node 1 asks for a vote in term 2. The power goes before the vote
+        // reaches the disk: the answer must not have left.
+        nodes[0].step(vote_request(1, 2, 2, 3, 1))?
+        out.clear()
+        power_cut()
+        let got = try nodes[0].advance_ready(mut out)
+        let .Some(f) = nodes[0].failure() else {
+            assert false
+            return
+        }
+        assert f.phase == Phase.Save && f.cause is .Store(_)
+        assert got == .Err(Error.Stopped(f))
+        assert out.messages.len() == 0
+        // The node has stopped for good.
+        assert nodes[0].status().failure == .Some(f)
+        assert (try nodes[0].tick()) == .Err(Error.Stopped(f))
+        assert (try nodes[0].propose(command(1))) is .Err(_)
+        assert (try nodes[0].advance_ready(mut out)) is .Err(_)
+        assert !nodes[0].has_ready()
+        if (try nodes.swap_remove(0)).ok() is .Some(n) { Node.close_quiet(move n) }
+        power_back(1)
+        // After the restart the vote is still free, and may go elsewhere.
+        nodes.push(Node.open("/n2", options(2, [1, 2, 3]), Tape {})?)
+        assert nodes[0].durable().term == 1 && nodes[0].durable().vote == 0
+        nodes[0].advance_ready(mut out)?
+        nodes[0].step(vote_request(3, 2, 2, 3, 1))?
+        out.clear()
+        nodes[0].advance_ready(mut out)?
+        // This time the answer is out, and the vote it promises is on disk.
+        assert out.messages.len() == 1
+        assert out.messages[0].kind() is .MsgVoteResp && out.messages[0].to() == 3 && !out.messages[0].reject()
+        assert nodes[0].durable().term == 2 && nodes[0].durable().vote == 3
+        power_cut()
+        if (try nodes.swap_remove(0)).ok() is .Some(n) { Node.close_quiet(move n) }
+        power_back(2)
+        nodes.push(Node.open("/n2", options(2, [1, 2, 3]), Tape {})?)
+        assert nodes[0].durable().term == 2 && nodes[0].durable().vote == 3
+        // So the other candidate of term 2 is refused.
+        nodes[0].advance_ready(mut out)?
+        nodes[0].step(vote_request(1, 2, 2, 3, 1))?
+        out.clear()
+        nodes[0].advance_ready(mut out)?
+        assert out.messages.len() == 1 && out.messages[0].reject()
+    }
+}
+
+test "node: a restart restores the snapshot and applies the entries after it again" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(1)
+        cluster(1, mut nodes, mut outs, 0, 0)?
+        for c in 1u64..4 { let _ = nodes[0].propose(command(c))? }
+        assert pump(mut nodes, mut outs, [])?
+        nodes[0].snapshot()?
+        assert nodes[0].status().snapshot == 5
+        for c in 4u64..6 { let _ = nodes[0].propose(command(c))? }
+        assert pump(mut nodes, mut outs, [])?
+        assert nodes[0].applied() == 7
+        nodes[0].sync()?
+        power_cut()
+        if (try nodes.swap_remove(0)).ok() is .Some(n) { Node.close_quiet(move n) }
+        power_back(7)
+
+        nodes.push(Node.open("/n1", options(1, [1]), Tape {})?)
+        // The state machine is at the snapshot; the rest has not come yet.
+        assert nodes[0].applied() == 5
+        assert nodes[0].state_machine().commands == [1, 2, 3]
+        let out = Output {}
+        nodes[0].advance_ready(mut out)?
+        assert out.applied.len() == 2
+        assert out.applied[0].index == 6 && out.applied[1].index == 7
+        // Nobody in this life proposed them.
+        assert !out.applied[0].local && !out.applied[1].local
+        assert nodes[0].state_machine().commands == [1, 2, 3, 4, 5]
+        assert nodes[0].applied() == 7 && nodes[0].status().conf.voters == [1]
+    }
+}
+
+test "node: a restart without a snapshot applies everything again" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(1)
+        cluster(1, mut nodes, mut outs, 0, 0)?
+        for c in 1u64..4 { let _ = nodes[0].propose(command(c))? }
+        assert pump(mut nodes, mut outs, [])?
+        if (try nodes.swap_remove(0)).ok() is .Some(n) { Node.close(move n)? }
+        nodes.push(Node.open("/n1", options(1, [1]), Tape {})?)
+        assert nodes[0].applied() == 0 && nodes[0].state_machine().commands.len() == 0
+        let out = Output {}
+        nodes[0].advance_ready(mut out)?
+        assert out.applied.len() == 5 && out.applied[0].kind == Kind.ConfChange
+        assert nodes[0].state_machine().commands == [1, 2, 3]
+        assert nodes[0].status().conf.voters == [1]
+        // The bootstrap is not repeated: the log is as it was.
+        assert nodes[0].status().last == 5
+    }
+}
+
+test "node: the policy takes a snapshot every so many entries and compacts behind it" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(1)
+        cluster(1, mut nodes, mut outs, 4, 2)?
+        for c in 1u64..11 {
+            let _ = nodes[0].propose(command(c))?
+            assert pump(mut nodes, mut outs, [])?
+        }
+        let st = nodes[0].status()
+        assert st.applied == 12
+        // Snapshots at 4, 8 and 12; two entries are kept behind the last.
+        assert nodes[0].stats().snapshots == 3 && nodes[0].stats().compactions == 3
+        assert st.snapshot == 12 && st.first == 11 && st.last == 12
+        assert nodes[0].durable().snapshot == 12
+    }
+}
+
+test "node: a follower behind the compaction point is caught up by a snapshot" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 4, 0)?
+        // Node 3 hears nothing while the others go on and compact.
+        for c in 1u64..10 {
+            let _ = nodes[0].propose(command(c))?
+            assert pump(mut nodes, mut outs, [3])?
+        }
+        assert nodes[0].status().first > nodes[2].status().last + 1
+        assert outs[2].installed.len() == 0
+        let _ = nodes[0].propose(command(10))?
+        assert pump(mut nodes, mut outs, [])?
+        assert outs[2].installed.len() == 1
+        assert nodes[2].stats().installs == 1
+        assert nodes[2].state_machine().commands == nodes[0].state_machine().commands
+        assert nodes[2].state_machine().commands.len() == 10
+        assert nodes[2].applied() == nodes[0].applied()
+        // What the snapshot covered was not applied one by one.
+        assert outs[2].applied.len() < outs[0].applied.len()
+        assert nodes[2].durable().snapshot >= outs[2].installed[0].index
+    }
+}
+
+priv fn add_node(id: u64) -> pact.pb.ConfChangeI {
+    .V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(id) })
+}
+
+priv fn remove_node(id: u64) -> pact.pb.ConfChangeI {
+    .V1(pact.pb.ConfChange { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(id) })
+}
+
+/// Found by seed 10 of the cluster simulation: the leader's stored
+/// snapshot was older than the change that added the node, the node
+/// refused it, and was sent the same one for ever.
+test "node: a node added after the leader's last snapshot is sent one that names it" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(2)
+        cluster(1, mut nodes, mut outs, 0, 0)?
+        for c in 1u64..4 { let _ = nodes[0].propose(command(c))? }
+        assert pump(mut nodes, mut outs, [])?
+        // The snapshot holds the one-voter configuration, and the log
+        // behind it is gone.
+        nodes[0].snapshot()?
+        assert nodes[0].status().first == 6
+        let _ = nodes[0].propose_conf_change(add_node(2))?
+        assert pump(mut nodes, mut outs, [])?
+        assert nodes[0].status().conf.voters == [1, 2]
+        nodes.push(Node.open("/n2", options(2, []), Tape {})?)
+        // A heartbeat finds the new node; the leader then finds that it
+        // needs everything.
+        for _ in 0..3 {
+            nodes[0].tick()?
+            assert pump(mut nodes, mut outs, [])?
+        }
+        assert outs[1].installed.len() == 1
+        // The snapshot it got is the leader's state now, not the stored one.
+        assert outs[1].installed[0].index == 6
+        assert nodes[1].status().conf.voters == [1, 2]
+        assert nodes[1].state_machine().commands == [1, 2, 3]
+        // And the two go on together.
+        let at = index_of(nodes[0].propose(command(4))?)
+        assert pump(mut nodes, mut outs, [])?
+        assert result_of(outs[0], at) == .Some(command(5))
+        assert nodes[1].state_machine().commands == [1, 2, 3, 4]
+    }
+}
+
+test "node: a proposal is reported lost when another entry takes its index, unknown when cut from the log" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 0, 0)?
+        // The leader is cut off and goes on accepting proposals.
+        let first = nodes[0].propose(command(1))?
+        let second = nodes[0].propose(command(2))?
+        assert first == Proposed.Appended { index: 5, term: 2 } && second == Proposed.Appended { index: 6, term: 2 }
+        assert pump(mut nodes, mut outs, [2, 3])?
+        assert nodes[0].status().pending == 2
+        // The others elect node 2; its empty entry takes index 5.
+        nodes[1].campaign()?
+        assert pump(mut nodes, mut outs, [1])?
+        assert nodes[1].is_leader() && nodes[1].applied() == 5
+        // The old leader hears of it.
+        outs[0].clear()
+        nodes[1].tick()?
+        assert pump(mut nodes, mut outs, [])?
+        assert !nodes[0].is_leader()
+        // Index 6 is no longer in its log, and nothing will be applied
+        // there to settle it: unknown. Index 5 holds another entry: lost.
+        assert outs[0].unknown == [Position { index: 6, term: 2 }]
+        assert outs[0].lost == [Position { index: 5, term: 2 }]
+        assert nodes[0].status().pending == 0
+        for a in outs[0].applied { assert !a.local }
+        for i in 0..3 { assert nodes[i].state_machine().commands.len() == 0 }
+    }
+}
+
+test "node: a read is handed out once the node has applied up to its index" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 0, 0)?
+        let _ = nodes[0].propose(command(1))?
+        assert pump(mut nodes, mut outs, [])?
+        // At the leader: it asks a quorum first.
+        nodes[0].read_index(command(100))?
+        nodes[0].advance_ready(mut outs[0])?
+        assert outs[0].reads.len() == 0
+        assert pump(mut nodes, mut outs, [])?
+        assert outs[0].reads.len() == 1
+        assert outs[0].reads[0].ctx == command(100) && outs[0].reads[0].index == 5
+        // At a follower: the leader answers, and the follower serves.
+        nodes[2].read_index(command(101))?
+        assert pump(mut nodes, mut outs, [])?
+        assert outs[2].reads.len() == 1 && outs[2].reads[0].ctx == command(101) && outs[2].reads[0].index == 5
+        assert nodes[2].applied() >= 5
+        // A leader cut off from the others gets no answer: no read.
+        nodes[0].read_index(command(102))?
+        assert pump(mut nodes, mut outs, [2, 3])?
+        assert outs[0].reads.len() == 1
+    }
+}
+
+test "node: a follower that has not applied up to the read index holds the read back" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 0, 0)?
+        // Node 3 misses a command.
+        let _ = nodes[0].propose(command(1))?
+        assert pump(mut nodes, mut outs, [3])?
+        assert nodes[2].applied() == 4 && nodes[0].applied() == 5
+        // It asks for a read. Of what the leader sends it, only the answer
+        // to that gets through.
+        nodes[2].read_index(command(100))?
+        nodes[2].advance_ready(mut outs[2])?
+        let asked = std.mem.take(mut outs[2].messages)
+        assert asked.len() == 1 && asked[0].kind() is .MsgReadIndex
+        nodes[0].step(asked[0].clone())?
+        let held: Vec<pact.pb.Message> = []
+        for _ in 0..6 {
+            for i in 0..2 {
+                nodes[i].advance_ready(mut outs[i])?
+                let msgs = std.mem.take(mut outs[i].messages)
+                for m in msgs {
+                    if m.to() != 3 {
+                        nodes[m.to() - 1].step(m.clone())?
+                    } else if m.kind() is .MsgReadIndexResp {
+                        held.push(m.clone())
+                    }
+                }
+            }
+        }
+        assert held.len() == 1 && held[0].index() == 5
+        nodes[2].step(held[0].clone())?
+        nodes[2].advance_ready(mut outs[2])?
+        // Applied up to 4, the read is for 5: not yet.
+        assert nodes[2].applied() == 4 && outs[2].reads.len() == 0
+        // Once the missing entry arrives, the read is handed out.
+        nodes[0].tick()?
+        assert pump(mut nodes, mut outs, [])?
+        assert nodes[2].applied() >= 5
+        assert outs[2].reads.len() == 1
+        assert outs[2].reads[0].ctx == command(100) && outs[2].reads[0].index == 5
+    }
+}
+
+test "node: configuration changes go through the driver, one at a time" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 0, 0)?
+        let learner: pact.pb.ConfChangeI = .V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddLearnerNode), node_id: .Some(4) })
+        let got = nodes[0].propose_conf_change(learner)?
+        assert got == Proposed.Appended { index: 5, term: 2 }
+        // A second change before the first is applied is refused: an empty
+        // entry takes its place, as in etcd.
+        assert (try nodes[0].propose_conf_change(add_node(5))) == .Err(Error.ConfChangeRefused)
+        assert pump(mut nodes, mut outs, [])?
+        for i in 0..3 {
+            let st = nodes[i].status()
+            assert st.conf.voters == [1, 2, 3] && st.conf.learners == [4]
+        }
+        let seen = false
+        for a in outs[1].applied {
+            if a.index == 5 {
+                assert a.kind == Kind.ConfChange
+                assert a.conf is .Some(_)
+                seen = true
+            }
+            if a.index == 6 { assert a.kind == Kind.Empty }
+        }
+        assert seen
+        // The state machine was told the index, not the entry.
+        assert nodes[1].state_machine().applied == 6 && nodes[1].state_machine().commands.len() == 0
+        // Through joint consensus: replace node 3 by node 5.
+        let swap: pact.pb.ConfChangeI = .V2(pact.pb.ConfChangeV2 { changes: [
+            pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeAddNode), node_id: .Some(5) },
+            pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(3) },
+        ] })
+        let _ = nodes[0].propose_conf_change(swap)?
+        assert pump(mut nodes, mut outs, [])?
+        // The joint configuration was entered and left by itself.
+        let st = nodes[0].status()
+        assert st.conf.voters == [1, 2, 5] && st.conf.voters_outgoing.len() == 0 && st.conf.learners == [4]
+        // The leader shows the learner as one.
+        let learners: u64 = 0
+        for p in st.progress {
+            if p.learner {
+                assert p.id == 4
+                learners += 1
+            }
+        }
+        assert learners == 1
+    }
+}
+
+test "node: step drops what cannot have come from a peer" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 0, 0)?
+        let before = nodes[1].status()
+        // A local message kind: only the node itself may tell itself to campaign.
+        nodes[1].step(pact.pb.Message { kind: .Some(.MsgHup), from: .Some(3), to: .Some(2) })?
+        // Addressed to someone else.
+        nodes[1].step(vote_request(3, 1, 9, 9, 9))?
+        assert nodes[1].stats().refused == 2
+        let after = nodes[1].status()
+        assert after.term == before.term && after.role is .Follower && after.leader == 1
+        // A message the core refuses does no harm either: a proposal with
+        // no entries would make etcd panic, the core fails the step.
+        nodes[1].step(pact.pb.Message { kind: .Some(.MsgProp), from: .Some(3), to: .Some(2) })?
+        assert nodes[1].failure() is .None
+    }
+}
+
+test "node: sync makes the commit index durable" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 0, 0)?
+        let _ = nodes[0].propose(command(1))?
+        assert pump(mut nodes, mut outs, [])?
+        // The last node is the one restarted, so the others keep their place.
+        assert nodes[2].applied() == 5 && nodes[2].durable().commit == 5
+        nodes[2].sync()?
+        power_cut()
+        if (try nodes.pop_linear()).ok() is .Some(n) { Node.close_quiet(move n) }
+        power_back(3)
+        nodes.push(Node.open("/n3", options(3, [1, 2, 3]), Tape {})?)
+        assert nodes[2].durable().commit == 5
+        let out = Output {}
+        nodes[2].advance_ready(mut out)?
+        assert nodes[2].applied() == 5 && nodes[2].state_machine().commands == [1]
+    }
+}
+
+/// Found by the cluster simulation (seed 2007 of the first large sweep).
+/// Upstream behaviour, kept in the core and guarded in the driver.
+test "node: a removed leader refuses reads; the core alone would answer from its own commit index" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(2)
+        cluster(2, mut nodes, mut outs, 0, 0)?
+        // The leader removes itself. `step_down_on_removal` is off, as by
+        // default in etcd: it stays leader of a configuration whose one
+        // voter is the other node.
+        let _ = nodes[0].propose_conf_change(remove_node(1))?
+        assert pump(mut nodes, mut outs, [])?
+        assert nodes[0].status().conf.voters == [2] && nodes[1].status().conf.voters == [2]
+        assert nodes[0].is_leader() && nodes[0].is_removed() && !nodes[1].is_removed()
+        // The one voter elects itself and commits a command the old leader
+        // never hears of: a one-voter configuration sends it nothing.
+        nodes[1].campaign()?
+        assert pump(mut nodes, mut outs, [1])?
+        let at = index_of(nodes[1].propose(command(1))?)
+        assert pump(mut nodes, mut outs, [1])?
+        assert nodes[1].is_leader() && nodes[1].applied() == at
+        assert nodes[0].is_leader() && nodes[0].status().commit < at
+
+        // The driver refuses a read at the removed node, its own or a
+        // follower's.
+        assert (try nodes[0].read_index(command(100))) == .Err(Error.Dropped)
+        let refused = nodes[0].stats().refused
+        nodes[0].step(pact.pb.Message { kind: .Some(.MsgReadIndex), from: .Some(2), to: .Some(1), entries: [pact.pb.Entry { data: .Some(command(101)) }] })?
+        assert nodes[0].stats().refused == refused + 1
+        outs[0].clear()
+        nodes[0].advance_ready(mut outs[0])?
+        assert outs[0].reads.len() == 0 && outs[0].messages.len() == 0
+
+        // The core alone answers at once, asking nobody, with a commit
+        // index that is behind what the real leader has applied: a stale
+        // read. etcd's raft.go does the same (stepLeader, MsgReadIndex,
+        // `if r.trk.IsSingleton()`).
+        nodes[0].raw.read_index(.Some(command(102)))
+        let states = nodes[0].raw.raft.read_states
+        assert states.len() == 1
+        assert states[0].request_ctx == command(102)
+        assert states[0].index < nodes[1].applied()
+        assert nodes[0].raw.raft.msgs.len() == 0
+    }
+}
+
+/// The one way the `hup` rule of the core (no campaign with committed,
+/// unapplied configuration changes) shows through this driver. A node
+/// counts its own vote when the `Ready` that persists it is advanced; by
+/// then the driver has applied that `Ready`'s committed entries. But a
+/// `Ready` hands out only `max_committed_size_per_ready` of them. A node
+/// that restarts on a one-voter snapshot, with a log that has since added
+/// voters, would count its own vote after the first small batch, still in
+/// the one-voter configuration, and be leader with nobody's consent.
+test "node: a restarted node whose configuration lags its log does not elect itself" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(1)
+        let small = options(1, [1])
+        small.raft.max_size_per_msg = 64
+        small.snapshot_every = 0
+        nodes.push(Node.open("/n1", small, Tape {})?)
+        assert pump(mut nodes, mut outs, [])?
+        nodes[0].campaign()?
+        assert pump(mut nodes, mut outs, [])?
+        let _ = nodes[0].propose(command(1))?
+        assert pump(mut nodes, mut outs, [])?
+        // The snapshot holds the one-voter configuration.
+        nodes[0].snapshot()?
+        for c in 2u64..12 { let _ = nodes[0].propose(command(c))? }
+        assert pump(mut nodes, mut outs, [])?
+        // Then the cluster grows: node 2 is a voter from here on.
+        let _ = nodes[0].propose_conf_change(add_node(2))?
+        assert pump(mut nodes, mut outs, [])?
+        assert nodes[0].status().conf.voters == [1, 2]
+        let term = nodes[0].term()
+        if (try nodes.swap_remove(0)).ok() is .Some(n) { Node.close(move n)? }
+
+        nodes.push(Node.open("/n1", small, Tape {})?)
+        // Back on the snapshot: one voter, and much committed but not applied.
+        assert nodes[0].status().conf.voters == [1]
+        assert nodes[0].status().commit > nodes[0].applied() + 10
+        // Its clock runs out before it handles anything.
+        for _ in 0..30 { nodes[0].tick()? }
+        assert !nodes[0].is_leader() && nodes[0].term() == term
+        let out = Output {}
+        nodes[0].advance_ready(mut out)?
+        assert nodes[0].status().conf.voters == [1, 2]
+        assert !nodes[0].is_leader()
+        // Now it may stand, and needs node 2's vote.
+        for _ in 0..30 {
+            nodes[0].tick()?
+            nodes[0].advance_ready(mut out)?
+        }
+        assert nodes[0].term() > term && !nodes[0].is_leader()
+    }
+}

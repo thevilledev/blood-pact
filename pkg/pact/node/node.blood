@@ -1,0 +1,718 @@
+/// The node driver: the piece between the pure core and the outside world.
+///
+/// A `Node` owns a `pact.RawNode` on the durable store (`pact.store`) and
+/// the application's state machine. The application's loop feeds it inputs
+/// (`tick`, `step`, `propose`, ...) and then calls `advance_ready`, which
+/// handles every outstanding `Ready` in the order etcd's `README.md` and
+/// `doc.go` require of an application that does not use asynchronous
+/// storage writes:
+///
+/// 1. persist the hard state, the entries and the snapshot, in one synced
+///    batch (`Store.save_ready`);
+/// 2. hand out the messages: none leaves before step 1 has returned;
+/// 3. restore the state machine from the snapshot, if the `Ready` has one,
+///    then apply the committed entries, conf changes through
+///    `RawNode.apply_conf_change`;
+/// 4. `RawNode.advance`.
+///
+/// The node does no networking and keeps no clock. It needs the file system
+/// because the store does.
+///
+/// Any failure of the store stops the node for good: every later call fails
+/// with the same `Failure`, and the process restarts from `Node.open`.
+namespace pact.node
+
+/// The application's state machine. Pure: it sees committed entries in log
+/// order, exactly once per life of the node (after a restart the entries
+/// since the last snapshot are applied again to a state machine restored
+/// from that snapshot).
+pub trait StateMachine {
+    /// Applies the committed command at `index`. The answer goes back to
+    /// whoever proposed the command, if it was proposed at this node.
+    fn apply(mut sm: Self, index: u64, term: u64, data: [u8]) -> Vec<u8>;
+    /// An entry that carries nothing for the state machine was applied at
+    /// `index`: a leader's empty entry or a configuration change (the node
+    /// applies those itself). The state machine only moves its applied
+    /// index, so that its snapshot is the state at that index.
+    fn skip(mut sm: Self, index: u64, term: u64);
+    /// The whole state, as it is after the last applied entry.
+    fn snapshot(sm: Self) -> Vec<u8>;
+    /// Replaces the state with a snapshot taken at `index`. False if `data`
+    /// is not a snapshot of this state machine: the node stops.
+    fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool;
+}
+
+/// What the node was doing when it stopped.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Open
+    /// Persisting a `Ready` without a snapshot.
+    Save
+    /// Persisting a `Ready` that carries a snapshot from the leader.
+    SaveSnapshot
+    /// Restoring the state machine from a snapshot.
+    Restore
+    Apply
+    /// Writing the node's own snapshot of the state machine.
+    CreateSnapshot
+    Compact
+    Sync
+    Close
+}
+
+/// Why the node stopped.
+@derive(Copy, Eq)
+pub enum Cause {
+    Store(pact.store.Error)
+    /// The state machine refused the data of a snapshot.
+    BadSnapshot
+    /// A committed entry that cannot be applied: a configuration change
+    /// that does not decode, or an index that does not follow the last.
+    BadEntry
+}
+
+/// A fatal error. The node must be closed and opened again.
+@derive(Copy, Eq)
+pub struct Failure {
+    pub phase: Phase
+    pub cause: Cause
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// The node has stopped.
+    Stopped(Failure)
+    /// The configuration is not one the core accepts.
+    Config
+    /// The proposal was not accepted: there is no leader, leadership is
+    /// being transferred, or too much is uncommitted. Try again later.
+    Dropped
+    /// The leader refused the configuration change, because an earlier one
+    /// is not applied yet or it does not fit the current configuration.
+    /// An empty entry was appended in its place, as etcd does.
+    ConfChangeRefused
+}
+
+pub struct Options {
+    /// The core's configuration. `applied` is set by `Node.open`.
+    pub raft: pact.Config
+    pub store: pact.store.Options = pact.store.Options {}
+    /// The first members of a new cluster, this node among them: used only
+    /// when the store is empty. Empty for a node that joins an existing
+    /// cluster; it then waits for the leader.
+    pub peers: Vec<u64> = []
+    /// Take a snapshot of the state machine once this many entries have
+    /// been applied since the last one. Zero: never.
+    pub snapshot_every: u64 = 10000
+    /// Entries kept behind a snapshot when the log is compacted, for
+    /// followers that are a little behind.
+    pub keep_entries: u64 = 5000
+}
+
+/// Where a proposal went.
+@derive(Copy, Eq)
+pub enum Proposed {
+    /// Appended to this node's log, as leader. The outcome is reported by
+    /// `advance_ready`: applied here, or lost.
+    Appended { index: u64, term: u64 }
+    /// Handed to the leader. Nothing more is reported at this node.
+    Forwarded { leader: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Command
+    /// A leader's empty entry.
+    Empty
+    ConfChange
+}
+
+/// One entry applied at this node.
+pub struct Applied {
+    pub index: u64
+    pub term: u64
+    pub kind: Kind
+    /// The state machine's answer to a command.
+    pub result: Vec<u8> = []
+    /// After a configuration change: the configuration it left.
+    pub conf: Option<pact.pb.ConfState> = .None
+    /// The entry was proposed at this node, in this life of it: somebody
+    /// here is waiting for `result`.
+    pub local: bool = false
+}
+
+/// A proposal made at this node, by its position in the log.
+@derive(Copy, Eq)
+pub struct Position {
+    pub index: u64
+    pub term: u64
+}
+
+/// A read that may be served now: the node has applied up to `index`,
+/// which was the commit index when the leader confirmed its leadership for
+/// this request.
+pub struct Read {
+    pub ctx: Vec<u8>
+    pub index: u64
+}
+
+/// What `advance_ready` hands back. It appends; the caller clears.
+pub struct Output {
+    /// Messages to send. Their hard state and entries are already durable.
+    pub messages: Vec<pact.pb.Message> = []
+    /// Every entry applied, in order.
+    pub applied: Vec<Applied> = []
+    /// Proposals made here that will never be applied: a different entry
+    /// was committed at their index.
+    pub lost: Vec<Position> = []
+    /// Proposals made here whose fate this node will not learn: their index
+    /// was covered by a snapshot from the leader, or a new leader's entries
+    /// cut them from this node's log. Most are lost; one may still be
+    /// applied.
+    pub unknown: Vec<Position> = []
+    /// Reads that may be served now.
+    pub reads: Vec<Read> = []
+    /// Snapshots from a leader installed in the state machine.
+    pub installed: Vec<Position> = []
+}
+
+pub fn Output.clear(mut o: Output) {
+    o.messages.clear()
+    o.applied.clear()
+    o.lost.clear()
+    o.unknown.clear()
+    o.reads.clear()
+    o.installed.clear()
+}
+
+/// One follower as the leader sees it.
+@derive(Copy, Eq)
+pub struct Peer {
+    pub id: u64
+    pub matched: u64
+    pub next: u64
+    pub state: pact.tracker.StateType
+    pub learner: bool
+    pub active: bool
+}
+
+/// The node, for operators and tests.
+pub struct Status {
+    pub id: u64
+    pub term: u64
+    pub vote: u64
+    pub role: pact.StateType
+    pub leader: u64
+    pub commit: u64
+    pub applied: u64
+    /// The configuration in force at this node.
+    pub conf: pact.pb.ConfState
+    /// Index of the latest snapshot, and the first and last index of the
+    /// log in the store.
+    pub snapshot: u64
+    pub first: u64
+    pub last: u64
+    /// Per follower; filled in on the leader only.
+    pub progress: Vec<Peer> = []
+    /// Proposals made here and not resolved yet.
+    pub pending: u64
+    pub failure: Option<Failure> = .None
+}
+
+/// What the store holds: the state a restart finds, except that the commit
+/// index may still be held back in memory (`pact.store`, "the held-back
+/// commit index").
+@derive(Copy, Eq)
+pub struct Durable {
+    pub term: u64
+    pub vote: u64
+    pub commit: u64
+    pub first: u64
+    pub last: u64
+    /// Term of the entry at `last`.
+    pub last_term: u64
+    /// Index of the stored snapshot.
+    pub snapshot: u64
+}
+
+/// Counters since `open`.
+@derive(Copy)
+pub struct Stats {
+    /// `Ready`s handled.
+    pub readies: u64 = 0
+    /// Entries applied; of those, how many were already applied before the
+    /// snapshot index was known, i.e. came back after a restart.
+    pub applied: u64 = 0
+    /// Snapshots of the state machine written, and installed from a leader.
+    pub snapshots: u64 = 0
+    pub installs: u64 = 0
+    pub compactions: u64 = 0
+    /// Messages refused by `step`: local kinds, or addressed elsewhere.
+    pub refused: u64 = 0
+    /// Bytes of a holed WAL tail the store cut when it opened.
+    pub repaired_bytes: u64 = 0
+}
+
+/// A Raft node on its durable store, with the application's state machine.
+/// Linear: end with `close` or `close_quiet`.
+pub linear struct Node<M: StateMachine> {
+    priv raw: pact.RawNode<pact.store.Mirror>
+    priv store: pact.store.Store
+    priv sm: M
+    priv snapshot_every: u64
+    priv keep_entries: u64
+    priv applied: u64
+    priv applied_term: u64
+    /// The configuration as of `applied`.
+    priv conf: pact.pb.ConfState
+    priv snap_index: u64
+    priv pending: Vec<Position> = []
+    /// Read states whose index is not applied yet.
+    priv reads: Vec<pact.ReadState> = []
+    priv failure: Option<Failure> = .None
+    priv stats: Stats = Stats {}
+}
+
+priv fn stopped(phase: Phase, e: pact.store.Error) -> Error { .Stopped(Failure { phase, cause: .Store(e) }) }
+
+/// Opens the node in `dir`, creating its store when the directory is new.
+///
+/// A restart: the state machine is restored from the stored snapshot, and
+/// the core is told that everything up to the snapshot is applied, so the
+/// committed entries after it come back through `advance_ready` and are
+/// applied again. `sm` must be in its initial state.
+///
+/// A new cluster: when the store is empty and `options.peers` is not, the
+/// node is bootstrapped as etcd's `StartNode` does (`RawNode.bootstrap`, a
+/// port of bootstrap.go): one committed `ConfChangeAddNode` entry per peer
+/// at term 1. Every first member must be given the same peers. The other
+/// way to start, an initial snapshot holding the membership, was not taken:
+/// with `bootstrap` the first members appear as applied conf changes like
+/// every later change, a store never holds a snapshot nobody took, and a
+/// Go node started with `StartNode` and the same peers has the same log.
+/// A bootstrap that was not persisted before a crash is simply repeated.
+pub fn Node.open<M: StateMachine>(dir: str, options: Options, move sm: M) -> Node<M> needs { std.sys.Fs } fails { Error } {
+    let (store, log) = try { pact.store.Store.open(dir, options.store)? } catch { e => fail stopped(.Open, e) }
+    errdefer pact.store.Store.close_quiet(move store)
+    let snap = (try log.snapshot()).ok() ?? pact.pb.Snapshot {}
+    let applied = snap.index()
+    let applied_term = snap.term()
+    if applied > 0 {
+        if !sm.restore(applied, applied_term, snap.data()) { fail Error.Stopped(Failure { phase: .Restore, cause: .BadSnapshot }) }
+    }
+    let empty = log.last_index() == 0 && pact.is_empty_hard_state(log.hard_state())
+    let config = options.raft.clone()
+    config.applied = applied
+    let raw = try { pact.RawNode.new(config, move log)? } catch { pact.ConfigError { .. } => fail Error.Config }
+    if empty && options.peers.len() > 0 {
+        let peers: Vec<pact.Peer> = []
+        for id in options.peers { peers.push(pact.Peer { id }) }
+        try { raw.bootstrap(peers)? } catch { pact.BootstrapError { .. } => fail Error.Config }
+    }
+    let stats = Stats { repaired_bytes: store.repaired_bytes() }
+    Node {
+        raw: move raw, store: move store, sm: move sm,
+        snapshot_every: options.snapshot_every, keep_entries: options.keep_entries,
+        applied, applied_term,
+        conf: pact.pb.ensure_conf_state(snap.conf_state()),
+        snap_index: applied,
+        stats,
+    }
+}
+
+/// Makes a held-back commit index durable and closes the store.
+pub fn Node.close<M: StateMachine>(move n: Node<M>) needs { std.sys.Fs } fails { Error } {
+    let Node { store, .. } = move n
+    try { pact.store.Store.close(move store)? } catch { e => fail stopped(.Close, e) }
+}
+
+/// Closes without reporting a failure: the shape for `defer`.
+pub fn Node.close_quiet<M: StateMachine>(move n: Node<M>) needs { std.sys.Fs } {
+    let Node { store, .. } = move n
+    pact.store.Store.close_quiet(move store)
+}
+
+priv fn check<M: StateMachine>(n: Node<M>) fails { Error } {
+    if n.failure is .Some(f) { fail Error.Stopped(f) }
+}
+
+/// Advances the logical clock by one tick.
+pub fn Node.tick<M: StateMachine>(mut n: Node<M>) fails { Error } {
+    check(n)?
+    n.raw.tick()
+}
+
+/// Whether this node is outside the configuration it holds: it applied its
+/// own removal, or it has not been added yet.
+pub fn Node.is_removed<M: StateMachine>(n: Node<M>) -> bool { !n.raw.raft.trk.progress.contains(n.raw.raft.id) }
+
+/// Hands the node a message from a peer. A message the core refuses is
+/// dropped, as is one that cannot have come from a peer: a local message
+/// kind, a sender that is a local thread, or another node's address.
+///
+/// A node outside its own configuration also drops read requests: see
+/// `read_index`.
+pub fn Node.step<M: StateMachine>(mut n: Node<M>, move m: pact.pb.Message) fails { Error } {
+    check(n)?
+    if pact.is_local_msg(m.kind()) || pact.is_local_msg_target(m.from()) || m.to() != n.raw.raft.id {
+        n.stats.refused += 1
+        return
+    }
+    if m.kind() is .MsgReadIndex && n.is_removed() {
+        n.stats.refused += 1
+        return
+    }
+    let _ = try n.raw.step(move m)
+}
+
+/// Proposes a command. On the leader it is appended and its position is
+/// returned; `advance_ready` later reports it applied (with the state
+/// machine's answer) or lost. Elsewhere it is forwarded to the leader, if
+/// the configuration allows, and nothing more is heard of it here.
+///
+/// There is no exactly-once guarantee: a proposal reported lost or never
+/// reported may be proposed again by the caller, and a forwarded one may be
+/// appended twice if the network duplicates it. Commands that must not run
+/// twice carry their own identity.
+pub fn Node.propose<M: StateMachine>(mut n: Node<M>, data: Vec<u8>) -> Proposed fails { Error } {
+    check(n)?
+    let before = n.raw.raft.raft_log.last_index()
+    try { n.raw.propose(.Some(data.clone()))? } catch { _ => fail Error.Dropped }
+    proposed(mut n, before)
+}
+
+priv fn proposed<M: StateMachine>(mut n: Node<M>, before: u64) -> Proposed {
+    if n.raw.raft.state is .Leader {
+        let at = Position { index: n.raw.raft.raft_log.last_index(), term: n.raw.raft.term }
+        if at.index == before + 1 {
+            n.pending.push(at)
+            return .Appended { index: at.index, term: at.term }
+        }
+    }
+    .Forwarded { leader: n.raw.raft.lead }
+}
+
+/// Proposes a configuration change, like `propose`. It takes effect when
+/// it is applied.
+pub fn Node.propose_conf_change<M: StateMachine>(mut n: Node<M>, cc: pact.pb.ConfChangeI) -> Proposed fails { Error } {
+    check(n)?
+    let before = n.raw.raft.raft_log.last_index()
+    try { n.raw.propose_conf_change(cc)? } catch { _ => fail Error.Dropped }
+    if n.raw.raft.state is .Leader {
+        // A change the leader refuses is replaced by an empty entry.
+        let last = n.raw.raft.raft_log.last_index()
+        let got: Vec<pact.pb.Entry> = (try n.raw.raft.raft_log.slice(last, last + 1, pact.NO_LIMIT)).ok() ?? []
+        if last != before + 1 || got.len() != 1 || got[0].kind() is .EntryNormal { fail Error.ConfChangeRefused }
+    }
+    proposed(mut n, before)
+}
+
+/// Asks for a linearizable read. `ctx` names the request and must be
+/// unique. The answer is a `Read` with the same `ctx` from `advance_ready`,
+/// once the node has applied far enough; there is none if no leader could
+/// be reached, so the caller needs a timeout.
+///
+/// A node outside its own configuration refuses with `Dropped`. The core
+/// alone would not: a leader that has applied its own removal goes on as
+/// leader unless `step_down_on_removal` is set, and if the configuration
+/// it leaves behind has exactly one voter, it answers a read from its own
+/// commit index without asking anyone (raft.go, `stepLeader`, the
+/// `IsSingleton` shortcut of `MsgReadIndex`: "only one voting member (the
+/// leader) in the cluster" is assumed, not checked). By then the one voter
+/// may have been elected and have committed more: the read would be stale.
+/// Proposals are refused by the core itself in that state.
+pub fn Node.read_index<M: StateMachine>(mut n: Node<M>, ctx: Vec<u8>) fails { Error } {
+    check(n)?
+    if n.is_removed() { fail Error.Dropped }
+    n.raw.read_index(.Some(ctx.clone()))
+}
+
+/// Makes this node stand for election now.
+pub fn Node.campaign<M: StateMachine>(mut n: Node<M>) fails { Error } {
+    check(n)?
+    let _ = try n.raw.campaign()
+}
+
+/// Asks the leader to hand leadership to `to`.
+pub fn Node.transfer_leader<M: StateMachine>(mut n: Node<M>, to: u64) fails { Error } {
+    check(n)?
+    n.raw.transfer_leader(to)
+}
+
+/// Tells the leader that the last message to `id` could not be delivered.
+pub fn Node.report_unreachable<M: StateMachine>(mut n: Node<M>, id: u64) fails { Error } {
+    check(n)?
+    n.raw.report_unreachable(id)
+}
+
+/// Tells the leader how sending a `MsgSnap` to `id` ended. The transport
+/// must call this for every `MsgSnap` it was handed.
+pub fn Node.report_snapshot<M: StateMachine>(mut n: Node<M>, id: u64, status: pact.SnapshotStatus) fails { Error } {
+    check(n)?
+    n.raw.report_snapshot(id, status)
+}
+
+/// Whether `advance_ready` has anything to do.
+pub fn Node.has_ready<M: StateMachine>(n: Node<M>) -> bool { n.failure is .None && n.raw.has_ready() }
+
+priv fn halt<M: StateMachine>(mut n: Node<M>, phase: Phase, cause: Cause) -> Error {
+    let f = Failure { phase, cause }
+    n.failure = .Some(f)
+    .Stopped(f)
+}
+
+/// Resolves the proposals made here at `index`, now that the entry of
+/// `term` is applied there. True if that entry is one of them.
+priv fn settle<M: StateMachine>(mut n: Node<M>, index: u64, term: u64, mut out: Output) -> bool {
+    if n.pending.len() == 0 { return false }
+    let local = false
+    let rest: Vec<Position> = []
+    for p in n.pending {
+        if p.index != index {
+            rest.push(p)
+        } else if p.term == term {
+            local = true
+        } else {
+            out.lost.push(p)
+        }
+    }
+    n.pending = move rest
+    local
+}
+
+/// The log now ends at `last`: a new leader's entries replaced this node's
+/// tail. Proposals made here beyond `last` are no longer in the log, and
+/// nothing may ever be applied at their index to settle them, so they are
+/// reported now, as unknown: an entry cut from this log can still be held
+/// by another node and be committed by it later. Proposals at or below
+/// `last` stay pending: their index will be applied, and then it is known.
+priv fn displaced<M: StateMachine>(mut n: Node<M>, last: u64, mut out: Output) {
+    let rest: Vec<Position> = []
+    for p in n.pending {
+        if p.index > last { out.unknown.push(p) } else { rest.push(p) }
+    }
+    n.pending = move rest
+}
+
+priv fn apply_entry<M: StateMachine>(mut n: Node<M>, e: pact.pb.Entry, mut out: Output) fails { Error } {
+    let index = e.index()
+    let term = e.term()
+    if index != n.applied + 1 { fail halt(mut n, .Apply, .BadEntry) }
+    let a = Applied { index, term, kind: .Empty }
+    match e.kind() {
+        .EntryConfChange | .EntryConfChangeV2 => {
+            let cc: pact.pb.ConfChangeI = match (try pact.pb.ConfChangeI.from_entry(e)) {
+                .Ok(.Some(c)) => c,
+                _ => fail halt(mut n, .Apply, .BadEntry),
+            }
+            n.conf = n.raw.apply_conf_change(cc)
+            n.sm.skip(index, term)
+            a.kind = .ConfChange
+            a.conf = .Some(n.conf.clone())
+        },
+        _ => {
+            if e.data().len() == 0 {
+                n.sm.skip(index, term)
+            } else {
+                a.result = n.sm.apply(index, term, e.data())
+                a.kind = .Command
+            }
+        },
+    }
+    n.applied = index
+    n.applied_term = term
+    n.stats.applied += 1
+    a.local = settle(mut n, index, term, mut out)
+    out.applied.push(move a)
+}
+
+/// Hands out the reads whose index is applied.
+priv fn release_reads<M: StateMachine>(mut n: Node<M>, mut out: Output) {
+    if n.reads.len() == 0 { return }
+    let rest: Vec<pact.ReadState> = []
+    for r in n.reads {
+        if r.index <= n.applied {
+            out.reads.push(Read { ctx: r.request_ctx.clone(), index: r.index })
+        } else {
+            rest.push(r.clone())
+        }
+    }
+    n.reads = move rest
+}
+
+/// A `MsgSnap` as it leaves: the state machine as it is now, in place of
+/// the snapshot in the store.
+///
+/// The core takes the snapshot of a `MsgSnap` from storage, and that one
+/// may be older than the configuration change that added the receiver. A
+/// node refuses a snapshot whose configuration does not name it (`restore`
+/// in raft.go: "attempted to restore snapshot but it is not in the
+/// ConfState"), is sent the same one again, and never catches up. So the
+/// node sends its state as of its applied index, with the configuration in
+/// force there: the leader applied the change that added the receiver
+/// before it began sending to it. etcd's server does the same
+/// (`createMergedSnapshotMessage`). The receiver answers with the newer
+/// index, which the leader's progress tracking accepts.
+priv fn fresh_snapshot<M: StateMachine>(n: Node<M>, m: pact.pb.Message) -> pact.pb.Message {
+    let out = m.clone()
+    let held = match m.snapshot {
+        .Some(s) => s.index(),
+        .None => 0,
+    }
+    if n.applied <= held { return out }
+    out.snapshot = .Some(pact.pb.Snapshot {
+        data: .Some(n.sm.snapshot()),
+        metadata: .Some(pact.pb.SnapshotMetadata { conf_state: .Some(n.conf.clone()), index: .Some(n.applied), term: .Some(n.applied_term) }),
+    })
+    out
+}
+
+/// Handles everything pending, one `Ready` at a time, each in etcd's
+/// order: persist, send, apply, advance. Appends to `out`.
+///
+/// The messages of a `Ready` are put in `out` only after its hard state,
+/// entries and snapshot are durable. A snapshot from the leader is
+/// persisted, then the state machine is restored from it, then the entries
+/// after it are applied. After each `Ready` the snapshot policy runs.
+///
+/// If the store fails, the node stops: nothing of the failed `Ready` is
+/// handed out, and this and every later call fails.
+pub fn Node.advance_ready<M: StateMachine>(mut n: Node<M>, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    check(n)?
+    while n.raw.has_ready() {
+        let rd = n.raw.ready()
+        let installing = match rd.snapshot {
+            .Some(s) => !s.is_empty(),
+            .None => false,
+        }
+        // 1. Persist.
+        let saved = try n.store.save_ready(mut n.raw.raft.raft_log.storage, rd)
+        if saved is .Err(e) { fail halt(mut n, if installing { Phase.SaveSnapshot } else { Phase.Save }, .Store(e)) }
+        n.stats.readies += 1
+        if rd.entries.len() > 0 && n.pending.len() > 0 { displaced(mut n, rd.entries[rd.entries.len() - 1].index(), mut out) }
+        // 2. Send.
+        for m in rd.messages {
+            if m.kind() is .MsgSnap { out.messages.push(fresh_snapshot(n, m)) } else { out.messages.push(m.clone()) }
+        }
+        // 3. Apply: the snapshot, then the committed entries.
+        if installing {
+            if rd.snapshot is .Some(snap) {
+                if !n.sm.restore(snap.index(), snap.term(), snap.data()) { fail halt(mut n, .Restore, .BadSnapshot) }
+                n.applied = snap.index()
+                n.applied_term = snap.term()
+                n.snap_index = snap.index()
+                n.conf = pact.pb.ensure_conf_state(snap.conf_state())
+                n.stats.installs += 1
+                out.installed.push(Position { index: n.applied, term: n.applied_term })
+                // Proposals the snapshot covers: their fate is not known here.
+                let rest: Vec<Position> = []
+                for p in n.pending {
+                    if p.index <= n.applied { out.unknown.push(p) } else { rest.push(p) }
+                }
+                n.pending = move rest
+            }
+        }
+        for e in rd.committed_entries { apply_entry(mut n, e, mut out)? }
+        for r in rd.read_states { n.reads.push(r.clone()) }
+        release_reads(mut n, mut out)
+        // 4. Advance.
+        n.raw.advance()
+        if n.snapshot_every > 0 && n.applied >= n.snap_index + n.snapshot_every { snapshot_now(mut n)? }
+    }
+}
+
+priv fn snapshot_now<M: StateMachine>(mut n: Node<M>) needs { std.sys.Fs } fails { Error } {
+    if n.applied > n.snap_index {
+        let data = n.sm.snapshot()
+        let made = try n.store.create_snapshot(mut n.raw.raft.raft_log.storage, n.applied, .Some(n.conf.clone()), .Some(move data))
+        if made is .Err(e) { fail halt(mut n, .CreateSnapshot, .Store(e)) }
+        n.snap_index = n.applied
+        n.stats.snapshots += 1
+    }
+    let offset = n.raw.raft.raft_log.storage.first_index() - 1
+    if n.snap_index > n.keep_entries && n.snap_index - n.keep_entries > offset {
+        let done = try n.store.compact(mut n.raw.raft.raft_log.storage, n.snap_index - n.keep_entries)
+        if done is .Err(e) { fail halt(mut n, .Compact, .Store(e)) }
+        n.stats.compactions += 1
+    }
+}
+
+/// Takes a snapshot of the state machine as it is now and compacts the log
+/// behind it, whatever the policy says. Call it between `advance_ready`s.
+pub fn Node.snapshot<M: StateMachine>(mut n: Node<M>) needs { std.sys.Fs } fails { Error } {
+    check(n)?
+    snapshot_now(mut n)?
+}
+
+/// Makes the commit index durable now. The store otherwise holds a commit
+/// index back until the next write that must be synced anyway, so after a
+/// power cut a node may know less of what is committed than it had applied,
+/// and with that less of the configuration. Call this on the members of a
+/// new configuration before destroying a node the change removed: see
+/// docs/node.md, "Removing a node".
+pub fn Node.sync<M: StateMachine>(mut n: Node<M>) needs { std.sys.Fs } fails { Error } {
+    check(n)?
+    let done = try n.store.sync()
+    if done is .Err(e) { fail halt(mut n, .Sync, .Store(e)) }
+}
+
+/// The state machine, to serve reads from.
+pub fn Node.state_machine<M: StateMachine>(n: Node<M>) -> view M { n.sm }
+
+pub fn Node.id<M: StateMachine>(n: Node<M>) -> u64 { n.raw.raft.id }
+
+pub fn Node.applied<M: StateMachine>(n: Node<M>) -> u64 { n.applied }
+
+pub fn Node.is_leader<M: StateMachine>(n: Node<M>) -> bool { n.raw.raft.state is .Leader }
+
+pub fn Node.term<M: StateMachine>(n: Node<M>) -> u64 { n.raw.raft.term }
+
+pub fn Node.role<M: StateMachine>(n: Node<M>) -> pact.StateType { n.raw.raft.state }
+
+/// The leader this node follows; zero if it knows none.
+pub fn Node.leader<M: StateMachine>(n: Node<M>) -> u64 { n.raw.raft.lead }
+
+/// How far the store's engine has flushed its memtable: zero until the
+/// first flush.
+pub fn Node.flushed<M: StateMachine>(n: Node<M>) -> u64 { n.store.kv_stats().flushed_seq }
+
+pub fn Node.failure<M: StateMachine>(n: Node<M>) -> Option<Failure> { n.failure }
+
+pub fn Node.stats<M: StateMachine>(n: Node<M>) -> Stats { n.stats }
+
+/// The core's log lines since the last call, when `Config.log_level` keeps
+/// any.
+pub fn Node.drain_log<M: StateMachine>(mut n: Node<M>) -> Vec<pact.LogLine> { n.raw.raft.logger.drain() }
+
+/// What the store holds now.
+pub fn Node.durable<M: StateMachine>(n: Node<M>) -> Durable {
+    let log = n.raw.raft.raft_log.storage
+    let hs = log.hard_state()
+    let last = log.last_index()
+    Durable {
+        term: hs.term(), vote: hs.vote(), commit: hs.commit(),
+        first: log.first_index(), last,
+        last_term: (try log.term(last)).ok() ?? 0,
+        snapshot: ((try log.snapshot()).ok() ?? pact.pb.Snapshot {}).index(),
+    }
+}
+
+pub fn Node.status<M: StateMachine>(n: Node<M>) -> Status {
+    let r = n.raw.raft
+    let s = Status {
+        id: r.id, term: r.term, vote: r.vote, role: r.state, leader: r.lead,
+        commit: r.raft_log.committed, applied: n.applied,
+        conf: r.trk.conf_state(),
+        snapshot: n.snap_index,
+        first: r.raft_log.storage.first_index(), last: r.raft_log.storage.last_index(),
+        pending: n.pending.len(),
+        failure: n.failure,
+    }
+    if r.state is .Leader {
+        for i in 0..r.trk.progress.ids.len() {
+            let pr = r.trk.progress.vals[i]
+            s.progress.push(Peer { id: r.trk.progress.ids[i], matched: pr.matched, next: pr.next, state: pr.state, learner: pr.is_learner, active: pr.recent_active })
+        }
+    }
+    s
+}
