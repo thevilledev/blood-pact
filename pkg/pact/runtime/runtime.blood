@@ -547,6 +547,9 @@ priv const MAX_GUESTS: u64 = 4
 priv fn Runtime.meet<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, id: u64, address: str) {
     if id == 0 || id == rt.cfg.id || !valid_address(address) || rt.book().was_removed(id) { return }
     if has_address(rt.book().members, id) { return }
+    // Already a peer, by an address given at start: the transport was
+    // told between the node's call and now.
+    if member_index(rt.guests, id) is .None && member_index(rt.peers, id) is .Some(_) { return }
     match member_index(rt.guests, id) {
         .Some(i) => {
             if rt.guests[i].address == address { return }
