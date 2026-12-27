@@ -234,10 +234,11 @@ priv fn api_story(base: str) -> Vec<str>
         expect(mut log, lead != 0, "no leader within 30 s")
         expect(mut log, live_members(mut r, 3, 30_000), "the member table did not get its three client addresses")
         let ms = members_of(mut r)
+        let peers_known: Vec<str> = [p1.clone(), p2.clone(), p3.clone()]
+        let clients_known: Vec<str> = [c1.clone(), c2.clone(), c3.clone()]
         for m in ms {
-            let peer: str = if m.id == 1 { p1.clone() } else if m.id == 2 { p2.clone() } else { p3.clone() }
-            let client: str = if m.id == 1 { c1.clone() } else if m.id == 2 { c2.clone() } else { c3.clone() }
-            expect(mut log, m.peer == peer && m.client == client && !m.learner, "member ${m.id}: peer ${m.peer}, client ${m.client}")
+            let at: u64 = if m.id >= 1 && m.id <= 3 { m.id - 1 } else { 2 }
+            expect(mut log, m.peer == peers_known[at] && m.client == clients_known[at] && !m.learner, "member ${m.id}: peer ${m.peer}, client ${m.client}")
         }
 
         if log.len() == 0 {

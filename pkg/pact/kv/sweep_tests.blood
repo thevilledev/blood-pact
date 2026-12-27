@@ -126,6 +126,7 @@ test "sweep: the default sweep is linearizable and exactly-once under every faul
     if s.failed.len() > 0 { std.test.fail_msg(s.failures()) }
     let missing = s.exercised()
     if missing.len() > 0 { std.test.fail_msg("the sweep never saw: $missing") }
+    assert s.runs == DEFAULT_SEEDS && s.failed.len() == 0 && missing.len() == 0
 }
 
 @tag("slow")
@@ -135,6 +136,7 @@ test "sweep: the large sweep is linearizable and exactly-once under every fault"
     if s.failed.len() > 0 { std.test.fail_msg(s.failures()) }
     let missing = s.exercised()
     if missing.len() > 0 { std.test.fail_msg("the sweep never saw: $missing") }
+    assert s.runs == LARGE_SEEDS && s.failed.len() == 0 && missing.len() == 0
 }
 
 /// For `scripts/planted_kv.sh`: runs seeds in order until one fails and
@@ -145,6 +147,7 @@ test "sweep: the large sweep is linearizable and exactly-once under every fault"
 test "sweep: seeds in order until the first failure" {
     let s = provide { std.sys.Host } { sweep(0, 400, Plan {}, true) }
     if s.failed.len() > 0 { std.test.fail_msg("FIRST FAILURE at seed ${s.failed[0]} after ${s.runs} runs\n${s.failures()}") }
+    assert s.runs == 400 && s.failed.len() == 0
 }
 
 test "sweep: a seed names a run exactly" {

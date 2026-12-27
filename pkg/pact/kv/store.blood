@@ -314,7 +314,8 @@ priv fn Store.range(s: Store, start: [u8], end: [u8], prefix: [u8], limit: u64, 
     let size: u64 = 0
     let more: bool = false
     let next: Vec<u8> = []
-    try {
+    // `Enough` is how the walk ends early; it is no failure.
+    let walked: Result<(), Enough> = try {
         s.data.for_each_range(lo, hi, |k: Vec<u8>, it: Item| {
             if prefix.len() > 0 && !k.view_of().starts_with(prefix) { fail Enough {} }
             let cost: u64 = k.len() + (if keys_only { 0 } else { it.value.len() })
@@ -327,9 +328,8 @@ priv fn Store.range(s: Store, start: [u8], end: [u8], prefix: [u8], limit: u64, 
             size += cost
             pairs.push(pair_of(k, it, keys_only))
         })
-    } catch {
-        Enough {} => (),
     }
+    let _ = walked.is_err()
     Found.Range { pairs, more, next }
 }
 
