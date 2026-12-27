@@ -182,13 +182,23 @@ pub fn History.check(h: History, max_configs: u64) -> Verdict {
         .Some(why) => return .Malformed { detail: why },
         .None => (),
     }
+    // The checker numbers clients in 16 bits; a history may use any
+    // numbers, as long as there are no more of them than that.
+    let dense: std.Map<u64, u64> = std.Map.new()
     let calls: Vec<verify.Call<Op>> = []
     for e in h.events {
+        let known: u64 = dense.get(e.client) ?? std.u64.MAX
+        let who: u64 = if known != std.u64.MAX { known } else {
+            let n: u64 = dense.len()
+            if n > 65_535 { return .Malformed { detail: "more than 65536 clients" } }
+            let _ = dense.replace(e.client, n)
+            n
+        }
         match e.ret {
-            .Some(t) => calls.push(verify.Call.completed(e.client.to_u16(), e.invoke, t, e.key, e.op)),
+            .Some(t) => calls.push(verify.Call.completed(who.to_u16(), e.invoke, t, e.key, e.op)),
             .None => {
                 // A read without an answer told nobody anything.
-                if e.op.writes() { calls.push(verify.Call.indeterminate(e.client.to_u16(), e.invoke, e.key, e.op)) }
+                if e.op.writes() { calls.push(verify.Call.indeterminate(who.to_u16(), e.invoke, e.key, e.op)) }
             },
         }
     }

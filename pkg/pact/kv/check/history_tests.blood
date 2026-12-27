@@ -163,3 +163,17 @@ test "checker: a history survives being written down and read back" {
     assert (try History.decode("1 0 1 2 frob 10 1 0 0\n")) is .Err(_)
     assert (try History.decode("1 0 x 2 put 10 1 0 0\n")) is .Err(_)
 }
+
+test "history: clients may have any numbers" {
+    // Numbers far beyond 16 bits, and two that would collide if they were
+    // cut to 16 bits: 7 and 65543.
+    let h = History.new()
+    h.add(Event { client: 7, key: 1, invoke: 1, ret: .Some(2), op: .Put { value: 10, version: 1 } })
+    h.add(Event { client: 65_543, key: 1, invoke: 1, ret: .Some(4), op: .Get { value: 10, version: 1 } })
+    h.add(Event { client: 9_000_000_000, key: 1, invoke: 5, ret: .Some(6), op: .Put { value: 11, version: 2 } })
+    assert h.check(1_000_000).ok()
+    // Cut to 16 bits, 7 and 65543 would be one client with two
+    // operations at once; kept apart, a stale read is still a stale read.
+    h.add(Event { client: 65_543, key: 1, invoke: 7, ret: .Some(8), op: .Get { value: 10, version: 1 } })
+    assert h.check(1_000_000) is .Violation { .. }
+}
