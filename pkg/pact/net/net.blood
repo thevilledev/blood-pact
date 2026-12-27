@@ -145,8 +145,10 @@ pub struct Config {
     pub call_timeout_ms: u64 = 2_000
     /// A message stream is closed and reopened once it is this old.
     pub stream_max_age_ms: u64 = 2_000
-    /// ... or once it has carried this many bytes. Also how much snapshot data
-    /// goes out between two probes.
+    /// How many bytes go out on a connection, messages and snapshot data
+    /// together, before the sender stops to wait for an answer from the peer
+    /// (the end of the message stream, or a probe). A single message larger
+    /// than this goes out alone, with a wait before and after.
     pub stream_max_bytes: u64 = 1_048_576
     /// A connection with nothing to send for this long is closed.
     pub idle_close_ms: u64 = 30_000

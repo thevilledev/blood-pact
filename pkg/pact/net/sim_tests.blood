@@ -533,8 +533,10 @@ test "sim: a snapshot travels in chunks while ordinary messages keep flowing" (s
             let sb: Stats = b.stats()
             expect(mut log, sa.snapshots_sent == 1 && sa.snapshots_failed == 0, "a snapshots ${sa.snapshots_sent} sent ${sa.snapshots_failed} failed")
             expect(mut log, sb.snapshots_received == 1 && sb.snapshots_rejected == 0, "b snapshots ${sb.snapshots_received} received ${sb.snapshots_rejected} rejected")
-            // 100,000 bytes at 32 KiB between probes: at least 3 probes beyond the first.
-            expect(mut log, sb.probes_served >= 4, "b served ${sb.probes_served} probes")
+            // 100,000 bytes with a wait for the peer every 32 KiB: the dial's
+            // probe, then at least three more answers (a probe, or the end of
+            // the message stream when one is open).
+            expect(mut log, sb.probes_served + sa.streams_closed >= 4, "${sb.probes_served} probes and ${sa.streams_closed} stream ends")
             log
         }?
         assert told(wrong) == ""

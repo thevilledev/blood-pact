@@ -6,7 +6,7 @@ Package {
     version: "0.1.0"
     src: "."
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
-    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "pact.pb", caps: [] }
         Dep { name: "proto", source: .Blood, caps: [] }

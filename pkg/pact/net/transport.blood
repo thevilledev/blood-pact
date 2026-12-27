@@ -74,6 +74,8 @@ priv struct Core {
     stats: Stats = Stats {}
     /// `Received` events waiting in the inbox.
     waiting: u64 = 0
+    /// Why a link last failed.
+    last_error: str = ""
 }
 
 /// The transport on Blood's `grpc`. Make one with [[GrpcTransport.new]], bind a
@@ -138,6 +140,12 @@ pub fn GrpcTransport.config(t: GrpcTransport) -> Config { t.cfg }
 /// A copy of the counters.
 pub fn GrpcTransport.stats(t: GrpcTransport) -> Stats {
     t.core.with { mut c => c.stats }
+}
+
+/// Why a link to a peer last failed, as `peer <id>: <what>: <status>`; empty
+/// if none has. For logs and for people; the wording may change.
+pub fn GrpcTransport.last_error(t: GrpcTransport) -> str {
+    t.core.with { mut c => c.last_error.clone() }
 }
 
 /// Messages queued for peer `id` and not yet taken by its sending task.
@@ -381,8 +389,13 @@ priv struct Link {
     stream_opened: u64 = 0
     stream_sent: u64 = 0
     stream_bytes: u64 = 0
-    /// When the peer last answered: a probe, or the end of a stream.
+    /// When the peer last answered: a probe, or the end of a call.
     last_answer: u64
+    /// Bytes written to the connection since then. `grpc` reads from the
+    /// socket only while a caller waits for an answer, so everything the peer
+    /// sends in the meantime (flow-control credit, above all) piles up unread;
+    /// HTTP/2 allows only so much of that. See `settle`.
+    unread: u64 = 0
     /// When something was last sent.
     last_used: u64
 }
@@ -442,6 +455,7 @@ priv fn GrpcTransport.probe(t: GrpcTransport, mut link: Link)
         fail grpc.Status.failed_precondition("peer at this address is node ${resp.id}, not ${link.peer}")
     }
     link.last_answer = std.sys.Clock.now()
+    link.unread = 0
 }
 
 /// Opens a connection to the peer and checks who answers.
@@ -481,9 +495,7 @@ priv fn read_answer(mut ch: grpc.Channel, rx: grpc.CallReceiver) -> Vec<u8>
     payload
 }
 
-/// Ends the open message stream in order and reads the peer's count. This is
-/// also what keeps the connection's flow control moving: `grpc` reads from the
-/// socket only while a caller waits for an answer.
+/// Ends the open message stream in order and reads the peer's count.
 priv fn GrpcTransport.close_stream(t: GrpcTransport, mut link: Link)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let .Some(h) = link.stream else { return }
@@ -496,10 +508,20 @@ priv fn GrpcTransport.close_stream(t: GrpcTransport, mut link: Link)
         proto.Error { .. } => fail grpc.Status.internal("stream answer does not decode"),
     }
     link.last_answer = std.sys.Clock.now()
+    link.unread = 0
     t.count { mut s =>
         s.streams_closed += 1
         s.acked += ack.accepted
     }
+}
+
+/// Waits for an answer from the peer, which reads everything it has sent
+/// since the last one: by ending the message stream if one is open, else by a
+/// probe. Called before the unread backlog can grow past what HTTP/2 allows,
+/// and it doubles as the check that the peer is still there.
+priv fn GrpcTransport.settle(t: GrpcTransport, mut link: Link)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if link.stream is .Some(_) { t.close_stream(mut link)? } else { t.probe(mut link)? }
 }
 
 /// Writes one ordinary message to the peer's stream, opening or renewing the
@@ -507,8 +529,10 @@ priv fn GrpcTransport.close_stream(t: GrpcTransport, mut link: Link)
 priv fn GrpcTransport.send_message(t: GrpcTransport, mut link: Link, it: Outgoing)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let max_age: u64 = t.cfg.stream_max_age_ms * NS_PER_MS
-    let now: u64 = std.sys.Clock.now()
-    if link.stream is .Some(_) && (now - link.stream_opened >= max_age || link.stream_bytes >= t.cfg.stream_max_bytes) {
+    let env = seal_encoded(t.cfg.cluster_id, it.from, it.to, it.wire.clone())
+    let bytes: Vec<u8> = env.encode()
+    if link.unread > 0 && link.unread + bytes.len() > t.cfg.stream_max_bytes { t.settle(mut link)? }
+    if link.stream is .Some(_) && std.sys.Clock.now() - link.stream_opened >= max_age {
         t.close_stream(mut link)?
     }
     if link.stream is .None {
@@ -523,13 +547,13 @@ priv fn GrpcTransport.send_message(t: GrpcTransport, mut link: Link, it: Outgoin
         link.stream_bytes = 0
     }
     let .Some(h) = link.stream else { fail grpc.Status.internal("no stream") }
-    let env = seal_encoded(t.cfg.cluster_id, it.from, it.to, it.wire.clone())
-    let bytes: Vec<u8> = env.encode()
     grpc.Channel.send(mut link.ch, h.tx, bytes.view_of())?
     link.stream_sent += 1
     link.stream_bytes += bytes.len()
+    link.unread += bytes.len()
     link.last_used = std.sys.Clock.now()
     t.count { mut s => s.sent += 1 }
+    if link.unread >= t.cfg.stream_max_bytes { t.settle(mut link)? }
 }
 
 /// Sends what is waiting in the queue while a snapshot is under way, so that
@@ -571,20 +595,18 @@ priv fn GrpcTransport.send_snapshot(t: GrpcTransport, slot: u64, mut link: Link,
     let opts = grpc.CallOptions.default().with_timeout_ms(t.cfg.snapshot_timeout_ms)
     let (tx, rx) = grpc.Channel.client_stream(mut link.ch, pact.v1.RAFT_TRANSPORT_SNAPSHOT.path, move opts)?
     let end: u64 = std.num.min(chunk, total)
-    let first = first_chunk(t.cfg.cluster_id, it.from, it.to, it.wire.clone(), total, it.data[0..end], end == total, crc)
-    grpc.Channel.send(mut link.ch, tx, first.encode().view_of())?
+    let first: Vec<u8> = first_chunk(t.cfg.cluster_id, it.from, it.to, it.wire.clone(), total, it.data[0..end], end == total, crc).encode()
+    if link.unread > 0 && link.unread + first.len() > t.cfg.stream_max_bytes { t.settle(mut link)? }
+    grpc.Channel.send(mut link.ch, tx, first.view_of())?
+    link.unread += first.len()
     let at: u64 = end
-    let unanswered: u64 = end
     while at < total {
         t.drain_during_snapshot(slot, mut link)?
-        if unanswered >= t.cfg.stream_max_bytes {
-            t.probe(mut link)?
-            unanswered = 0
-        }
         let next: u64 = std.num.min(at + chunk, total)
-        let piece = data_chunk(at, it.data[at..next], next == total, crc)
-        grpc.Channel.send(mut link.ch, tx, piece.encode().view_of())?
-        unanswered += next - at
+        let piece: Vec<u8> = data_chunk(at, it.data[at..next], next == total, crc).encode()
+        if link.unread > 0 && link.unread + piece.len() > t.cfg.stream_max_bytes { t.settle(mut link)? }
+        grpc.Channel.send(mut link.ch, tx, piece.view_of())?
+        link.unread += piece.len()
         at = next
     }
     grpc.Channel.half_close(mut link.ch, tx)?
@@ -598,6 +620,7 @@ priv fn GrpcTransport.send_snapshot(t: GrpcTransport, slot: u64, mut link: Link,
     let now: u64 = std.sys.Clock.now()
     link.last_answer = now
     link.last_used = now
+    link.unread = 0
 }
 
 /// Counts a message whose peer was removed while it waited.
@@ -614,7 +637,9 @@ priv fn GrpcTransport.dropped_down(t: GrpcTransport, it: Outgoing) {
 
 /// Notes a failure: sets the time of the next dial and reports the peer
 /// unreachable if this outage has not been reported yet.
-priv fn GrpcTransport.outage(t: GrpcTransport, mut s: Sender, peer: u64) needs { std.sys.Clock } {
+priv fn GrpcTransport.outage(t: GrpcTransport, mut s: Sender, peer: u64, what: str, why: grpc.Status) needs { std.sys.Clock } {
+    let note: str = "peer $peer: $what: ${why.code}: ${why.message}"
+    t.core.with { mut c => c.last_error = note.clone() }
     s.attempt += 1
     let wait_ms: u64 = backoff_ms(mut s.jitter, s.attempt, t.cfg.backoff_base_ms, t.cfg.backoff_cap_ms)
     s.retry_at = std.sys.Clock.now() + wait_ms * NS_PER_MS
@@ -658,9 +683,9 @@ priv fn GrpcTransport.handle(t: GrpcTransport, mut s: Sender, move link: Option<
                     t.count { mut st => st.connects += 1 }
                     l
                 },
-                .Err(_) => {
+                .Err(why) => {
                     t.count { mut st => st.connect_failures += 1 }
-                    t.outage(mut s, peer.id)
+                    t.outage(mut s, peer.id, "dial", why)
                     t.dropped_down(item)
                     return .None
                 },
@@ -679,10 +704,10 @@ priv fn GrpcTransport.handle(t: GrpcTransport, mut s: Sender, move link: Option<
             }
             .Some(live)
         },
-        .Err(_) => {
+        .Err(why) => {
             hang_up(move live)
             t.count { mut st => st.link_failures += 1 }
-            t.outage(mut s, peer.id)
+            t.outage(mut s, peer.id, if item.snap { "snapshot" } else { "send" }, why)
             t.dropped_down(item)
             .None
         },
@@ -700,11 +725,11 @@ priv fn GrpcTransport.upkeep(t: GrpcTransport, mut s: Sender, move link: Option<
         if now - live.stream_opened < t.cfg.stream_max_age_ms * NS_PER_MS { return .Some(live) }
         match (try t.close_stream(mut live)) {
             .Ok(_) => return .Some(live),
-            .Err(_) => {
+            .Err(why) => {
                 let peer: u64 = live.peer
                 hang_up(move live)
                 t.count { mut st => st.link_failures += 1 }
-                t.outage(mut s, peer)
+                t.outage(mut s, peer, "stream end", why)
                 return .None
             },
         }
