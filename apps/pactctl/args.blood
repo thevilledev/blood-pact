@@ -1,0 +1,272 @@
+/// The command line of `pactctl`.
+namespace pact.pactctl
+
+pub const USAGE: str = "usage: pactctl [--endpoints HOST:PORT,...] [--timeout MS] [--json] COMMAND
+
+  get KEY [--serializable]         print the key's value
+  put KEY VALUE                    write the key
+  del KEY                          delete the key
+  cas KEY VALUE --version N        write the key if its version is N (0: if it does not exist)
+  cas KEY VALUE --value OLD        ... if its value is OLD
+  cas KEY VALUE --mod-revision N   ... if it was last written at revision N
+      add --delete (and leave VALUE out) to delete instead of write
+  range [--prefix P] [--from A] [--to B] [--limit N] [--keys-only] [--serializable]
+                                   keys in order, from A up to but not including B
+  status [--digest]                every endpoint's own view, one line each
+  member list                      the members and their addresses
+  member add ID PEER CLIENT        add a member as a learner; then start it with --join
+  member promote ID                make a learner that has caught up a voter
+  member remove ID                 remove a member
+  transfer-leader ID               move the leadership to member ID
+  snapshot                         have every endpoint take a snapshot now
+  version                          print the version
+
+  --endpoints LIST   members to talk to (default 127.0.0.1:2379; or $$PACTCTL_ENDPOINTS)
+  --timeout MS       how long the command may take in all (default 10000)
+  --json             one JSON object on stdout instead of text
+
+Reads are linearizable unless --serializable asks one member for what it has.
+Writes are carried out exactly once or not at all, or the answer says that
+the outcome is unknown.
+
+Exit: 0 done; 1 the answer is no (get: no such key; cas: the comparison
+failed); 2 bad command line; 3 refused, nothing was done; 4 no answer in
+time, nothing was done; 5 a write whose outcome is unknown."
+
+pub struct BadArgs {
+    pub message: str
+}
+
+pub enum Command {
+    Help
+    Version
+    Get { key: str, serializable: bool }
+    Put { key: str, value: str }
+    Del { key: str }
+    Cas { key: str, value: str, compare: pact.kv.Test, version: u64, expect: str, revision: u64, delete: bool }
+    Range { prefix: str, from: str, to: str, limit: u64, keys_only: bool, serializable: bool }
+    Status { digest: bool }
+    MemberList
+    MemberAdd { id: u64, peer: str, client: str }
+    MemberPromote { id: u64 }
+    MemberRemove { id: u64 }
+    Transfer { id: u64 }
+    Snapshot
+}
+
+pub struct Args {
+    pub endpoints: Vec<str> = []
+    pub timeout_ms: u64 = 10_000
+    pub json: bool = false
+    pub command: Command = .Help
+}
+
+priv fn number(name: str, text: str) -> u64 fails { BadArgs } {
+    if text.len() == 0 || text.len() > 19 { fail BadArgs { message: "$name: '$text' is not a number" } }
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b < '0' || b > '9' { fail BadArgs { message: "$name: '$text' is not a number" } }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+priv fn address(name: str, text: str) -> str fails { BadArgs } {
+    match (try pact.net.HostPort.parse(text)) {
+        .Ok(_) => text.clone(),
+        .Err(_) => fail BadArgs { message: "$name: '$text' is not host:port" },
+    }
+}
+
+pub fn parse_endpoints(text: str) -> Vec<str> fails { BadArgs } {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let item: str = part.trim()
+        if item.len() == 0 { continue }
+        out.push(address("--endpoints", item)?)
+    }
+    if out.len() == 0 { fail BadArgs { message: "--endpoints: the list is empty" } }
+    out
+}
+
+/// The options a command may carry, as they were given.
+priv struct Options {
+    names: Vec<str> = []
+    values: Vec<str> = []
+}
+
+priv fn Options.has(o: Options, name: str) -> bool { has(o.names, name) }
+
+priv fn Options.get(o: Options, name: str) -> str {
+    for i in 0..o.names.len() {
+        if o.names[i] == name { return o.values[i].clone() }
+    }
+    ""
+}
+
+/// Fails if an option was given that the command does not take.
+priv fn Options.only(o: Options, command: str, allowed: [str]) fails { BadArgs } {
+    for n in o.names {
+        if !has(allowed, n) { fail BadArgs { message: "$command does not take $n" } }
+    }
+}
+
+priv fn has(list: [str], x: str) -> bool {
+    for l in list {
+        if l == x { return true }
+    }
+    false
+}
+
+priv fn takes_value(name: str) -> bool {
+    has(["--endpoints", "--timeout", "--version", "--value", "--mod-revision", "--prefix", "--from", "--to", "--limit"], name)
+}
+
+priv fn is_switch(name: str) -> bool {
+    has(["--json", "--serializable", "--delete", "--keys-only", "--digest", "--help", "-h"], name)
+}
+
+priv fn count(command: str, words: [str], n: u64, shape: str) fails { BadArgs } {
+    if words.len() != n { fail BadArgs { message: "usage: pactctl $command $shape" } }
+}
+
+/// Reads the arguments (without the program's name). `env_endpoints` is
+/// the value of `$PACTCTL_ENDPOINTS`, or empty.
+pub fn parse(args: [str], env_endpoints: str) -> Args fails { BadArgs } {
+    let a = Args {}
+    let words: Vec<str> = []
+    let o = Options {}
+    let i: u64 = 0
+    let literal: bool = false
+    while i < args.len() {
+        let w: str = args[i].clone()
+        i += 1
+        if literal || !w.starts_with("-") || w == "-" {
+            words.push(w)
+            continue
+        }
+        // After `--` everything is a word: for keys that begin with a dash.
+        if w == "--" {
+            literal = true
+            continue
+        }
+        let name: str = w.clone()
+        let value: str = ""
+        let parts: Vec<str> = w.split("=")
+        let inline: bool = w.starts_with("--") && parts.len() >= 2
+        if inline {
+            name = parts[0].clone()
+            value = std.text.from_utf8_lossy(std.bytes.of_str(w)[(name.len() + 1)..w.len()])
+        }
+        // `--version` with no word before it asks for the tool's version.
+        if name == "--version" && words.len() == 0 && !inline {
+            a.command = .Version
+            return a
+        }
+        if is_switch(name) {
+            if inline { fail BadArgs { message: "$name takes no value" } }
+            o.names.push(name)
+            o.values.push("")
+        } else if takes_value(name) {
+            if !inline {
+                if i >= args.len() { fail BadArgs { message: "$name needs a value" } }
+                value = args[i].clone()
+                i += 1
+            }
+            if o.has(name) { fail BadArgs { message: "$name is given twice" } }
+            o.names.push(name)
+            o.values.push(value)
+        } else {
+            fail BadArgs { message: "unknown option $name" }
+        }
+    }
+    if o.has("--help") || o.has("-h") || words.len() == 0 {
+        a.command = .Help
+        return a
+    }
+    a.json = o.has("--json")
+    if o.has("--timeout") {
+        a.timeout_ms = number("--timeout", o.get("--timeout"))?
+        if a.timeout_ms == 0 { fail BadArgs { message: "--timeout must not be 0" } }
+    }
+    a.endpoints = if o.has("--endpoints") { parse_endpoints(o.get("--endpoints"))? }
+        else if env_endpoints.len() > 0 { parse_endpoints(env_endpoints)? }
+        else { ["127.0.0.1:2379"] }
+    let global: Vec<str> = ["--json", "--timeout", "--endpoints"]
+    let c: str = words[0].clone()
+    let rest: Vec<str> = []
+    for k in 1..words.len() { rest.push(words[k].clone()) }
+    if c == "version" {
+        a.command = .Version
+    } else if c == "get" {
+        o.only(c, ["--json", "--timeout", "--endpoints", "--serializable"])?
+        count(c, rest, 1, "KEY [--serializable]")?
+        a.command = .Get { key: rest[0].clone(), serializable: o.has("--serializable") }
+    } else if c == "put" {
+        o.only(c, global)?
+        count(c, rest, 2, "KEY VALUE")?
+        a.command = .Put { key: rest[0].clone(), value: rest[1].clone() }
+    } else if c == "del" {
+        o.only(c, global)?
+        count(c, rest, 1, "KEY")?
+        a.command = .Del { key: rest[0].clone() }
+    } else if c == "cas" {
+        o.only(c, ["--json", "--timeout", "--endpoints", "--version", "--value", "--mod-revision", "--delete"])?
+        let delete: bool = o.has("--delete")
+        count(c, rest, if delete { 1 } else { 2 }, "KEY VALUE (--version N | --value OLD | --mod-revision N), or KEY --delete with one of them")?
+        let given: u64 = (if o.has("--version") { 1 } else { 0 }) + (if o.has("--value") { 1 } else { 0 }) + (if o.has("--mod-revision") { 1 } else { 0 })
+        if given != 1 { fail BadArgs { message: "cas needs exactly one of --version, --value and --mod-revision" } }
+        let value: str = if delete { "" } else { rest[1].clone() }
+        if o.has("--version") {
+            a.command = .Cas { key: rest[0].clone(), value, compare: .Version, version: number("--version", o.get("--version"))?, expect: "", revision: 0, delete }
+        } else if o.has("--value") {
+            a.command = .Cas { key: rest[0].clone(), value, compare: .Value, version: 0, expect: o.get("--value"), revision: 0, delete }
+        } else {
+            a.command = .Cas { key: rest[0].clone(), value, compare: .ModRevision, version: 0, expect: "", revision: number("--mod-revision", o.get("--mod-revision"))?, delete }
+        }
+    } else if c == "range" {
+        o.only(c, ["--json", "--timeout", "--endpoints", "--prefix", "--from", "--to", "--limit", "--keys-only", "--serializable"])?
+        count(c, rest, 0, "[--prefix P] [--from A] [--to B] [--limit N] [--keys-only] [--serializable]")?
+        a.command = .Range {
+            prefix: o.get("--prefix"), from: o.get("--from"), to: o.get("--to"),
+            limit: if o.has("--limit") { number("--limit", o.get("--limit"))? } else { 0 },
+            keys_only: o.has("--keys-only"), serializable: o.has("--serializable"),
+        }
+    } else if c == "status" {
+        o.only(c, ["--json", "--timeout", "--endpoints", "--digest"])?
+        count(c, rest, 0, "[--digest]")?
+        a.command = .Status { digest: o.has("--digest") }
+    } else if c == "member" {
+        o.only(c, global)?
+        if rest.len() == 0 { fail BadArgs { message: "usage: pactctl member list | add ID PEER CLIENT | promote ID | remove ID" } }
+        let sub: str = rest[0].clone()
+        if sub == "list" {
+            count("member list", rest, 1, "")?
+            a.command = .MemberList
+        } else if sub == "add" {
+            count("member add", rest, 4, "ID PEER CLIENT")?
+            let id: u64 = number("ID", rest[1])?
+            if id == 0 { fail BadArgs { message: "a member's id must not be 0" } }
+            a.command = .MemberAdd { id, peer: address("PEER", rest[2])?, client: address("CLIENT", rest[3])? }
+        } else if sub == "promote" {
+            count("member promote", rest, 2, "ID")?
+            a.command = .MemberPromote { id: number("ID", rest[1])? }
+        } else if sub == "remove" {
+            count("member remove", rest, 2, "ID")?
+            a.command = .MemberRemove { id: number("ID", rest[1])? }
+        } else {
+            fail BadArgs { message: "member $sub: not list, add, promote or remove" }
+        }
+    } else if c == "transfer-leader" {
+        o.only(c, global)?
+        count(c, rest, 1, "ID")?
+        a.command = .Transfer { id: number("ID", rest[0])? }
+    } else if c == "snapshot" {
+        o.only(c, global)?
+        count(c, rest, 0, "")?
+        a.command = .Snapshot
+    } else {
+        fail BadArgs { message: "unknown command $c" }
+    }
+    a
+}

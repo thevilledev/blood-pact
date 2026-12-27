@@ -165,6 +165,9 @@ pub struct Info {
     pub ticks_skipped: u64 = 0
     /// The checksum of the whole state as of `applied`; zero if not asked for.
     pub digest: u64 = 0
+    /// Client connections open at the member. Filled in by the API
+    /// server, not by the node.
+    pub connections: u64 = 0
 }
 
 /// The payload of a reply.

@@ -1,0 +1,13 @@
+/// `pactctl`: the command-line client and admin tool of `pactd`. See
+/// `docs/operations.md` and `docs/kv.md`.
+Package {
+    name: "pact.pactctl"
+    version: "0.1.0"
+    src: "."
+    entry: "pact.pactctl.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pact.net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pact.kv", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

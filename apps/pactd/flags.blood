@@ -1,0 +1,268 @@
+/// The command line of `pactd`.
+namespace pact.pactd
+
+pub const USAGE: str = "usage: pactd --id N --data-dir DIR [--initial-cluster LIST | --join LIST] [options]
+
+A node of a new cluster (the same LIST on every first member):
+  --initial-cluster LIST   ID=PEER/CLIENT,...  each first member's id, the address
+                           its peers reach it at and the address its clients use
+A node that is being added to a running cluster (after `pactctl member add`):
+  --join LIST              ID=PEER,...  members of the cluster to answer to
+A node that restarts on its data directory needs neither; both are ignored then.
+
+  --id N                   this node's id: not 0, never used for another node
+  --data-dir DIR           where the node keeps its log and state
+  --listen-peer ADDR       address to accept peers on (default: this node's PEER
+                           in the list, else 127.0.0.1:2380)
+  --listen-client ADDR     address to accept clients on (default: this node's
+                           CLIENT in the list, else 127.0.0.1:2379)
+  --advertise-client ADDR  address clients are sent to for this node
+                           (default: this node's CLIENT in the list, else --listen-client)
+  --cluster-id N           refuses peers and data of any other cluster (default 1)
+  --tick-ms N              length of a Raft tick (default 100)
+  --election-ticks N       ticks without a leader before an election (default 10)
+  --heartbeat-ticks N      ticks between a leader's heartbeats (default 1)
+  --snapshot-every N       applied entries between snapshots (default 10000)
+  --keep-entries N         entries kept behind a snapshot (default 5000)
+  --no-pre-vote            turn pre-vote off (on by default)
+  --no-check-quorum        turn check-quorum off (on by default)
+  --max-connections N      client connections served at once (default 128)
+  --request-timeout-ms N   longest a request may take here (default 5000)
+  --log-level LEVEL        debug, info, warn or error (default info)
+  --version                print the version and exit
+  --help                   print this and exit
+
+Exit: 0 stopped on SIGTERM or SIGINT; 1 could not start or stopped, and a
+restart may help; 2 bad command line; 3 the store failed or the data
+directory is not this node's: do not restart without looking."
+
+/// What cannot be read as a command line.
+pub struct BadFlags {
+    pub message: str
+}
+
+/// One entry of `--initial-cluster` or `--join`.
+pub struct Entry {
+    pub id: u64
+    pub peer: str
+    pub client: str
+}
+
+pub enum Mode {
+    /// Print the usage text.
+    Help
+    /// Print the version.
+    Version
+    Run
+}
+
+pub struct Flags {
+    pub mode: Mode = .Run
+    pub id: u64 = 0
+    pub data_dir: str = ""
+    pub initial: Vec<Entry> = []
+    pub join: Vec<Entry> = []
+    pub listen_peer: str = ""
+    pub listen_client: str = ""
+    pub advertise_client: str = ""
+    pub cluster_id: u64 = 1
+    pub tick_ms: u64 = 100
+    pub election_ticks: u64 = 10
+    pub heartbeat_ticks: u64 = 1
+    pub snapshot_every: u64 = 10000
+    pub keep_entries: u64 = 5000
+    pub pre_vote: bool = true
+    pub check_quorum: bool = true
+    pub max_connections: u64 = 128
+    pub request_timeout_ms: u64 = 5000
+    pub log_level: pact.LogLevel = .Info
+}
+
+priv fn number(name: str, text: str) -> u64 fails { BadFlags } {
+    if text.len() == 0 || text.len() > 19 { fail BadFlags { message: "$name: '$text' is not a number" } }
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b < '0' || b > '9' { fail BadFlags { message: "$name: '$text' is not a number" } }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+priv fn address(name: str, text: str) -> str fails { BadFlags } {
+    if !pact.runtime.valid_address(text) { fail BadFlags { message: "$name: '$text' is not host:port" } }
+    match (try pact.net.HostPort.parse(text)) {
+        .Ok(_) => text.clone(),
+        .Err(_) => fail BadFlags { message: "$name: '$text' is not host:port" },
+    }
+}
+
+/// `ID=PEER/CLIENT,...`; the client part may be left out.
+pub fn parse_list(name: str, text: str) -> Vec<Entry> fails { BadFlags } {
+    let out: Vec<Entry> = []
+    for part in text.split(",") {
+        let item: str = part.trim()
+        if item.len() == 0 { continue }
+        let sides: Vec<str> = item.split("=")
+        if sides.len() != 2 { fail BadFlags { message: "$name: '$item' is not ID=PEER/CLIENT" } }
+        let id: u64 = number(name, sides[0])?
+        if id == 0 { fail BadFlags { message: "$name: a member's id must not be 0" } }
+        for e in out {
+            if e.id == id { fail BadFlags { message: "$name: member $id is listed twice" } }
+        }
+        let addrs: Vec<str> = sides[1].split("/")
+        if addrs.len() == 0 || addrs.len() > 2 { fail BadFlags { message: "$name: '$item' is not ID=PEER/CLIENT" } }
+        let peer: str = address(name, addrs[0])?
+        let client: str = if addrs.len() == 2 { address(name, addrs[1])? } else { "" }
+        out.push(Entry { id, peer, client })
+    }
+    if out.len() == 0 { fail BadFlags { message: "$name: the list is empty" } }
+    out
+}
+
+priv fn known(name: str) -> bool {
+    for n in ["--id", "--data-dir", "--initial-cluster", "--join", "--listen-peer", "--listen-client", "--advertise-client", "--cluster-id",
+        "--tick-ms", "--election-ticks", "--heartbeat-ticks", "--snapshot-every", "--keep-entries", "--max-connections", "--request-timeout-ms", "--log-level"] {
+        if n == name { return true }
+    }
+    false
+}
+
+priv fn level(text: str) -> pact.LogLevel fails { BadFlags } {
+    if text == "debug" { return .Debug }
+    if text == "info" { return .Info }
+    if text == "warn" { return .Warn }
+    if text == "error" { return .Error }
+    fail BadFlags { message: "--log-level: '$text' is not debug, info, warn or error" }
+}
+
+/// Reads the arguments (without the program's name) and fills in what
+/// follows from them.
+pub fn parse(args: [str]) -> Flags fails { BadFlags } {
+    let f = Flags {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1
+        if a == "--help" || a == "-h" {
+            f.mode = .Help
+            return f
+        }
+        if a == "--version" {
+            f.mode = .Version
+            return f
+        }
+        if a == "--no-pre-vote" {
+            f.pre_vote = false
+            continue
+        }
+        if a == "--no-check-quorum" {
+            f.check_quorum = false
+            continue
+        }
+        // Everything else takes a value: `--name VALUE` or `--name=VALUE`.
+        let name: str = a.clone()
+        let value: str = ""
+        let parts: Vec<str> = a.split("=")
+        let inline: bool = a.starts_with("--") && parts.len() >= 2
+        if inline { name = parts[0].clone() }
+        if !known(name) { fail BadFlags { message: "unknown option $name" } }
+        if inline {
+            value = std.text.from_utf8_lossy(std.bytes.of_str(a)[(name.len() + 1)..a.len()])
+        } else {
+            if i >= args.len() { fail BadFlags { message: "$a needs a value" } }
+            value = args[i].clone()
+            i += 1
+        }
+        if name == "--id" { f.id = number(name, value)? }
+        else if name == "--data-dir" { f.data_dir = value.clone() }
+        else if name == "--initial-cluster" { f.initial = parse_list(name, value)? }
+        else if name == "--join" { f.join = parse_list(name, value)? }
+        else if name == "--listen-peer" { f.listen_peer = address(name, value)? }
+        else if name == "--listen-client" { f.listen_client = address(name, value)? }
+        else if name == "--advertise-client" { f.advertise_client = address(name, value)? }
+        else if name == "--cluster-id" { f.cluster_id = number(name, value)? }
+        else if name == "--tick-ms" { f.tick_ms = number(name, value)? }
+        else if name == "--election-ticks" { f.election_ticks = number(name, value)? }
+        else if name == "--heartbeat-ticks" { f.heartbeat_ticks = number(name, value)? }
+        else if name == "--snapshot-every" { f.snapshot_every = number(name, value)? }
+        else if name == "--keep-entries" { f.keep_entries = number(name, value)? }
+        else if name == "--max-connections" { f.max_connections = number(name, value)? }
+        else if name == "--request-timeout-ms" { f.request_timeout_ms = number(name, value)? }
+        else if name == "--log-level" { f.log_level = level(value)? }
+        else { fail BadFlags { message: "unknown option $name" } }
+    }
+    f.finish()?
+    f
+}
+
+/// Checks the flags against each other and fills in the defaults that
+/// depend on others.
+priv fn Flags.finish(mut f: Flags) fails { BadFlags } {
+    if f.id == 0 { fail BadFlags { message: "--id is needed, and not 0" } }
+    if f.data_dir.len() == 0 { fail BadFlags { message: "--data-dir is needed" } }
+    if f.initial.len() > 0 && f.join.len() > 0 { fail BadFlags { message: "--initial-cluster and --join exclude each other" } }
+    if f.tick_ms == 0 || f.tick_ms > 60_000 { fail BadFlags { message: "--tick-ms must be between 1 and 60000" } }
+    if f.heartbeat_ticks == 0 { fail BadFlags { message: "--heartbeat-ticks must not be 0" } }
+    if f.election_ticks <= f.heartbeat_ticks { fail BadFlags { message: "--election-ticks must be greater than --heartbeat-ticks" } }
+    if f.snapshot_every == 0 { fail BadFlags { message: "--snapshot-every must not be 0" } }
+    if f.max_connections == 0 { fail BadFlags { message: "--max-connections must not be 0" } }
+    if f.request_timeout_ms == 0 { fail BadFlags { message: "--request-timeout-ms must not be 0" } }
+    let own_peer: str = ""
+    let own_client: str = ""
+    if f.initial.len() > 0 {
+        let found: bool = false
+        for e in f.initial {
+            if e.id == f.id {
+                found = true
+                own_peer = e.peer.clone()
+                own_client = e.client.clone()
+            }
+        }
+        if !found { fail BadFlags { message: "--initial-cluster does not list this node, ${f.id}" } }
+    }
+    for e in f.join {
+        if e.id == f.id { fail BadFlags { message: "--join lists this node, ${f.id}: it names the members that exist already" } }
+    }
+    if f.listen_peer.len() == 0 { f.listen_peer = if own_peer.len() > 0 { own_peer.clone() } else { "127.0.0.1:2380" } }
+    if f.listen_client.len() == 0 { f.listen_client = if own_client.len() > 0 { own_client.clone() } else { "127.0.0.1:2379" } }
+    if f.advertise_client.len() == 0 { f.advertise_client = if own_client.len() > 0 { own_client.clone() } else { f.listen_client.clone() } }
+}
+
+/// How the runtime is to start.
+pub fn Flags.start(f: Flags) -> pact.runtime.Start {
+    if f.initial.len() > 0 {
+        let members: Vec<pact.runtime.Member> = []
+        for e in f.initial { members.push(pact.runtime.Member { id: e.id, address: e.peer.clone() }) }
+        return .New { members }
+    }
+    if f.join.len() > 0 {
+        let peers: Vec<pact.runtime.Member> = []
+        for e in f.join { peers.push(pact.runtime.Member { id: e.id, address: e.peer.clone() }) }
+        return .Join { peers }
+    }
+    .Restart
+}
+
+/// The client addresses this command line knows: this node's own, and
+/// those of the first members.
+pub fn Flags.clients(f: Flags) -> Vec<pact.runtime.Member> {
+    let out: Vec<pact.runtime.Member> = [pact.runtime.Member { id: f.id, address: f.advertise_client.clone() }]
+    for e in f.initial {
+        if e.id != f.id && e.client.len() > 0 { out.push(pact.runtime.Member { id: e.id, address: e.client.clone() }) }
+    }
+    out
+}
+
+/// The node's settings. `seed` varies the election timeouts.
+pub fn Flags.config(f: Flags, seed: u64) -> pact.kv.NodeConfig {
+    let net = pact.net.Config.new(f.cluster_id, f.id)
+    pact.kv.NodeConfig {
+        runtime: pact.runtime.Config {
+            cluster_id: f.cluster_id, id: f.id, tick_ms: f.tick_ms, election_ticks: f.election_ticks, heartbeat_ticks: f.heartbeat_ticks,
+            pre_vote: f.pre_vote, check_quorum: f.check_quorum, snapshot_every: f.snapshot_every, keep_entries: f.keep_entries,
+            seed, net: .Some(net),
+        },
+        clients: f.clients(), max_connections: f.max_connections, request_timeout_ms: f.request_timeout_ms,
+        log: true, log_level: f.log_level,
+    }
+}

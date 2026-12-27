@@ -204,7 +204,7 @@ fn status_in(s: pact.v1.StatusResponse) -> Reply {
         version: s.version.clone(), role: s.role.clone(), leader: s.leader_id, term: s.term, commit: s.commit_index, applied: s.applied_index,
         snapshot: s.snapshot_index, first: s.first_index, last: s.last_index, removed: s.removed, boots: s.boots, keys: s.keys, bytes: s.store_bytes,
         sessions: s.sessions, pending: s.pending, voters: s.voters.clone(), learners: s.learners.clone(), progress, store_writes: s.store_writes,
-        snapshots: s.snapshots, installs: s.installs, ticks_skipped: s.ticks_skipped, digest: s.state_digest,
+        snapshots: s.snapshots, installs: s.installs, ticks_skipped: s.ticks_skipped, digest: s.state_digest, connections: s.connections,
     }))
 }
 
