@@ -62,7 +62,10 @@ declare -A pid up
 load_pid=""
 failed=0
 
-say() { echo "[$(( $(date +%s) - started ))s] $*"; }
+# say, end_node, check_alive, status_of, field, leader_of, wait_leader,
+# wait_applied, wait_same_state, pause and endpoints_of.
+# shellcheck source=scripts/cluster_lib.sh
+. "$root/scripts/cluster_lib.sh"
 
 cleanup() {
     local code=$?
@@ -110,18 +113,14 @@ pactload="$work/bin/pactload"
 # --- addresses --------------------------------------------------------------
 # Below the ports the kernel hands to outgoing connections (from 32768 on
 # Linux), or a client's connection could take a port a node is yet to bind.
-base=$(( 10000 + (RANDOM % 2000) * 10 ))
+# 10000 to 19999: interop/mixed.sh takes its ports from 20000 on, so the two
+# can run on one machine at the same time.
+base=$(( 10000 + (RANDOM % 1000) * 10 ))
 peer() { echo "127.0.0.1:$(( base + $1 ))"; }
 client() { echo "127.0.0.1:$(( base + 4 + $1 ))"; }
 initial="1=$(peer 1)/$(client 1),2=$(peer 2)/$(client 2),3=$(peer 3)/$(client 3)"
 all_clients="$(client 1),$(client 2),$(client 3),$(client 4)"
 members="1 2 3"
-
-endpoints_of() {
-    local list="" i
-    for i in "$@"; do list="$list${list:+,}$(client "$i")"; done
-    echo "$list"
-}
 
 # --- nodes ------------------------------------------------------------------
 start_node() {
@@ -137,70 +136,6 @@ start_node() {
     pid[$i]=$!
     up[$i]=1
 }
-
-# Ends node $1 with signal $2 and collects it. Sets `status`.
-end_node() {
-    local i=$1 sig=$2
-    kill "-$sig" "${pid[$i]}" 2>/dev/null
-    wait "${pid[$i]}" 2>/dev/null
-    status=$?
-    up[$i]=0
-}
-
-# Fails if a node that should be running is not.
-check_alive() {
-    local i
-    for i in "${!pid[@]}"; do
-        if [ "${up[$i]}" = 1 ] && ! kill -0 "${pid[$i]}" 2>/dev/null; then
-            wait "${pid[$i]}" 2>/dev/null
-            fail "node $i ended by itself (exit status $?), while $1"
-        fi
-    done
-}
-
-# The members' own status lines, one per endpoint.
-status_of() { "$pactctl" --endpoints "$(endpoints_of "$@")" --timeout 3000 status --digest 2>/dev/null; }
-
-field() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
-
-# The leader, if the members named all agree on one; else nothing.
-leader_of() {
-    local lines n leaders
-    lines=$(status_of "$@")
-    n=$(echo "$lines" | grep -c " role=")
-    [ "$n" = "$#" ] || return 0
-    leaders=$(echo "$lines" | field leader | sort -u)
-    [ "$(echo "$leaders" | wc -l)" = 1 ] && [ "$leaders" != 0 ] && echo "$leaders"
-}
-
-# Waits until the members named answer and agree on a leader. Prints it.
-wait_leader() {
-    local what=$1 deadline=$(( $(date +%s) + 45 )) lead
-    shift
-    while :; do
-        check_alive "waiting for a leader $what"
-        lead=$(leader_of "$@")
-        [ -n "$lead" ] && { echo "$lead"; return 0; }
-        [ "$(date +%s)" -ge "$deadline" ] && { status_of "$@" >&2; fail "no agreed leader among $* within 45 s $what"; }
-        sleep 0.2
-    done
-}
-
-# Waits until every member named has applied index $1.
-wait_applied() {
-    local index=$1 deadline=$(( $(date +%s) + 45 )) lines behind
-    shift
-    while :; do
-        check_alive "waiting for index $index"
-        lines=$(status_of "$@")
-        behind=$(echo "$lines" | field applied | awk -v want="$index" '$1 < want' | wc -l)
-        [ "$(echo "$lines" | grep -c " role=")" = "$#" ] && [ "$behind" = 0 ] && return 0
-        [ "$(date +%s)" -ge "$deadline" ] && { echo "$lines" >&2; fail "not every member of $* applied index $index within 45 s"; }
-        sleep 0.2
-    done
-}
-
-pause() { sleep "$(awk -v r=$RANDOM -v lo="$1" -v hi="$2" 'BEGIN { printf "%.2f", lo + (hi - lo) * r / 32767 }')"; }
 
 # --- 2. the cluster and the workload ----------------------------------------
 say "seed $seed, ports from $base, work directory $work"
@@ -321,17 +256,8 @@ load_pid=""
 say "workload: $(cat "$work/log/pactload.out")"
 
 # The members hold the same state.
-deadline=$(( $(date +%s) + 45 ))
-while :; do
-    # shellcheck disable=SC2086
-    lines=$(status_of $members)
-    if [ "$(echo "$lines" | grep -c " role=")" = 3 ] && [ "$(echo "$lines" | field applied | sort -u | wc -l)" = 1 ] \
-        && [ "$(echo "$lines" | field digest | sort -u | wc -l)" = 1 ] && [ "$(echo "$lines" | field leader | sort -u | wc -l)" = 1 ]; then
-        break
-    fi
-    [ "$(date +%s)" -ge "$deadline" ] && { echo "$lines" >&2; fail "the members did not reach the same state within 45 s"; }
-    sleep 0.3
-done
+# shellcheck disable=SC2086
+wait_same_state $members || { echo "$lines" >&2; fail "the members have applied the same index and hold different states"; }
 say "the members agree: applied=$(echo "$lines" | field applied | sort -u) digest=$(echo "$lines" | field digest | sort -u) keys=$(echo "$lines" | field keys | sort -u)"
 
 # The history.
