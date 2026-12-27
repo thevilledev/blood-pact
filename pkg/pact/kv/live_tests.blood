@@ -19,12 +19,50 @@ priv fn live_cfg(id: u64, clients: [pact.runtime.Member]) -> NodeConfig {
     }
 }
 
-/// An address on the loopback that nobody listens on right now.
-priv fn free_addr() -> str needs { std.sys.Net } fails { pact.net.ConfigError } {
-    let l = pact.net.listen("127.0.0.1:0")?
-    let port: u16 = l.port()
-    l.close()
-    "127.0.0.1:${port}"
+/// A block of loopback ports that belongs to one test: the first is held
+/// open as a guard for as long as the test runs, so that no other test takes
+/// the block, and the rest are below the range the kernel gives out by itself
+/// (to `bind` with port 0 and to outgoing connections). Asking for a free
+/// port and closing it does not do: now and then the kernel gives the same
+/// port twice, to two tests or to one, and a port a stopped node has freed
+/// can be another test's a moment later.
+priv struct Ports {
+    guard: pact.net.Listener
+    base: u64
+    taken: u64 = 0
+}
+
+priv const PORT_BLOCK: u64 = 16
+
+priv fn Ports.reserve() -> Ports needs { std.sys.Net, std.sys.Clock } fails { pact.net.ConfigError } {
+    let blocks: u64 = (32_000 - 12_000) / PORT_BLOCK
+    let at: u64 = (std.sys.Clock.now() / 1_000) % blocks
+    for i in 0..blocks {
+        let base: u64 = 12_000 + ((at + i * 7) % blocks) * PORT_BLOCK
+        let .Some(guard) = (try pact.net.listen("127.0.0.1:${base}")).ok() else { continue }
+        let free: bool = true
+        for k in 1..PORT_BLOCK {
+            match (try pact.net.listen("127.0.0.1:${base + k}")) {
+                .Ok(l) => { l.close() },
+                .Err(_) => { free = false },
+            }
+        }
+        if free { return Ports { guard, base } }
+        guard.close()
+    }
+    fail pact.net.ConfigError { message: "no free block of ports on the loopback" }
+}
+
+/// The next address of the block. Nobody listens on it unless this test does.
+priv fn Ports.take(mut p: Ports) -> str {
+    p.taken += 1
+    assert p.taken < PORT_BLOCK
+    "127.0.0.1:${p.base + p.taken}"
+}
+
+priv fn Ports.close(move p: Ports) needs { std.sys.Net } {
+    let Ports { guard, .. } = move p
+    guard.close()
 }
 
 /// One life of a node. Says how it ended.
@@ -202,14 +240,16 @@ priv fn get(mut r: Remote, key: str, serializable: bool) -> Option<Pair> needs {
 priv fn api_story(base: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
     fails { pact.net.ConfigError } {
-    let p1 = free_addr()?
-    let p2 = free_addr()?
-    let p3 = free_addr()?
-    let p4 = free_addr()?
-    let c1 = free_addr()?
-    let c2 = free_addr()?
-    let c3 = free_addr()?
-    let c4 = free_addr()?
+    let ports = Ports.reserve()?
+    defer ports.close()
+    let p1 = ports.take()
+    let p2 = ports.take()
+    let p3 = ports.take()
+    let p4 = ports.take()
+    let c1 = ports.take()
+    let c2 = ports.take()
+    let c3 = ports.take()
+    let c4 = ports.take()
     let first: Vec<pact.runtime.Member> = [
         pact.runtime.Member { id: 1, address: p1.clone() }, pact.runtime.Member { id: 2, address: p2.clone() }, pact.runtime.Member { id: 3, address: p3.clone() },
     ]
@@ -670,12 +710,14 @@ priv fn live_writer(endpoints: [str], key: str, count: u64) -> Written
 priv fn failover_story(base: str, mut numbers: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
     fails { pact.net.ConfigError } {
-    let p1 = free_addr()?
-    let p2 = free_addr()?
-    let p3 = free_addr()?
-    let c1 = free_addr()?
-    let c2 = free_addr()?
-    let c3 = free_addr()?
+    let ports = Ports.reserve()?
+    defer ports.close()
+    let p1 = ports.take()
+    let p2 = ports.take()
+    let p3 = ports.take()
+    let c1 = ports.take()
+    let c2 = ports.take()
+    let c3 = ports.take()
     let first: Vec<pact.runtime.Member> = [
         pact.runtime.Member { id: 1, address: p1.clone() }, pact.runtime.Member { id: 2, address: p2.clone() }, pact.runtime.Member { id: 3, address: p3.clone() },
     ]
@@ -802,8 +844,10 @@ test "api: three clients keep writing while the leader stops, comes back and the
 priv fn socket_story(base: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
     fails { pact.net.ConfigError } {
-    let p1 = free_addr()?
-    let c1 = free_addr()?
+    let ports = Ports.reserve()?
+    defer ports.close()
+    let p1 = ports.take()
+    let c1 = ports.take()
     let first: Vec<pact.runtime.Member> = [pact.runtime.Member { id: 1, address: p1.clone() }]
     let known: Vec<pact.runtime.Member> = [pact.runtime.Member { id: 1, address: c1.clone() }]
     let k1 = Control.new()

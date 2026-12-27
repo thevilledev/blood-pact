@@ -417,6 +417,15 @@ three whole nodes:
 - garbage on the socket, a call that is not ours, more connections than
   allowed, and a stop with clients connected.
 
+Each of these tests holds a block of sixteen loopback ports of its own, below
+the range the kernel gives out by itself. The first version asked the kernel
+for a free port and closed it again, and failed twice in about fifty runs
+beside other socket tests: once two of a test's addresses were the same port,
+and once a read at a node that had stopped was answered. The first is the
+kernel giving one port twice; the second is most likely another test's node
+that was given the port in the meantime, which was not confirmed: it did not
+happen again before the change.
+
 State machine and codec tests (`store_tests.blood`, 14 tests) cover
 versions, compare-and-swap, ranges and their budgets, limits, sessions
 (repeat, stale, unknown, closed, evicted), snapshot round trips and refused

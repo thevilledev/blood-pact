@@ -166,6 +166,22 @@ test "live: three endpoints on localhost exchange messages and a 3 MiB snapshot,
     }
 }
 
+/// A loopback port nobody listens on, from a range the kernel does not give
+/// out by itself and the blocks of the other packages' socket tests (from
+/// 12000 up) do not reach.
+priv fn quiet_port() -> u16 needs { std.sys.Net, std.sys.Clock } fails { ConfigError } {
+    let span: u64 = 12_000 - 10_000
+    let at: u64 = (std.sys.Clock.now() / 1_000) % span
+    for i in 0..span {
+        let port: u64 = 10_000 + (at + i * 7) % span
+        let .Some(l) = (try listen("127.0.0.1:${port}")).ok() else { continue }
+        let got: u16 = l.port()
+        l.close()
+        return got
+    }
+    fail ConfigError { message: "no free port on the loopback" }
+}
+
 /// Node 1 sends to a port that refuses, then node 2 starts there.
 priv fn live_down_then_up() -> Vec<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
@@ -176,10 +192,10 @@ priv fn live_down_then_up() -> Vec<str>
     defer b.close()
     let la = listen("127.0.0.1:0")?
     defer la.close()
-    // Bind a port for node 2, then close it again: a port that refuses.
-    let spare = listen("127.0.0.1:0")?
-    let port_b: u16 = spare.port()
-    spare.close()
+    // A port for node 2 that refuses until node 2 listens there. Below the
+    // range the kernel gives out by itself, and found free now: a port got
+    // from the kernel and closed again can be somebody else's a moment later.
+    let port_b: u16 = quiet_port()?
     Transport.add_peer(a, 2, "127.0.0.1:$port_b")
     Transport.add_peer(b, 1, live_address(la))
     scope {

@@ -20,12 +20,50 @@ priv fn live_config(id: u64) -> Config {
     }
 }
 
-/// An address on the loopback that nobody listens on right now.
-priv fn free_address() -> str needs { std.sys.Net } fails { pact.net.ConfigError } {
-    let l = pact.net.listen("127.0.0.1:0")?
-    let port: u16 = l.port()
-    l.close()
-    "127.0.0.1:${port}"
+/// A block of loopback ports that belongs to one test: the first is held
+/// open as a guard for as long as the test runs, so that no other test takes
+/// the block, and the rest are below the range the kernel gives out by itself
+/// (to `bind` with port 0 and to outgoing connections). Asking for a free
+/// port and closing it does not do: now and then the kernel gives the same
+/// port twice, to two tests or to one, and a port a stopped node has freed
+/// can be another test's a moment later.
+priv struct Ports {
+    guard: pact.net.Listener
+    base: u64
+    taken: u64 = 0
+}
+
+priv const PORT_BLOCK: u64 = 16
+
+priv fn Ports.reserve() -> Ports needs { std.sys.Net, std.sys.Clock } fails { pact.net.ConfigError } {
+    let blocks: u64 = (32_000 - 12_000) / PORT_BLOCK
+    let at: u64 = (std.sys.Clock.now() / 1_000) % blocks
+    for i in 0..blocks {
+        let base: u64 = 12_000 + ((at + i * 7) % blocks) * PORT_BLOCK
+        let .Some(guard) = (try pact.net.listen("127.0.0.1:${base}")).ok() else { continue }
+        let free: bool = true
+        for k in 1..PORT_BLOCK {
+            match (try pact.net.listen("127.0.0.1:${base + k}")) {
+                .Ok(l) => { l.close() },
+                .Err(_) => { free = false },
+            }
+        }
+        if free { return Ports { guard, base } }
+        guard.close()
+    }
+    fail pact.net.ConfigError { message: "no free block of ports on the loopback" }
+}
+
+/// The next address of the block. Nobody listens on it unless this test does.
+priv fn Ports.take(mut p: Ports) -> str {
+    p.taken += 1
+    assert p.taken < PORT_BLOCK
+    "127.0.0.1:${p.base + p.taken}"
+}
+
+priv fn Ports.close(move p: Ports) needs { std.sys.Net } {
+    let Ports { guard, .. } = move p
+    guard.close()
 }
 
 priv fn port_of(address: str) -> u16 {
@@ -254,10 +292,12 @@ priv fn live_change(p1: Port, p2: Port, p3: Port, p4: Port, ids: [u64], change: 
 priv fn live_story(base: str, mut numbers: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
     fails { pact.net.ConfigError } {
-    let a1 = free_address()?
-    let a2 = free_address()?
-    let a3 = free_address()?
-    let a4 = free_address()?
+    let ports = Ports.reserve()?
+    defer ports.close()
+    let a1 = ports.take()
+    let a2 = ports.take()
+    let a3 = ports.take()
+    let a4 = ports.take()
     let first: Vec<Member> = [Member { id: 1, address: a1.clone() }, Member { id: 2, address: a2.clone() }, Member { id: 3, address: a3.clone() }]
     let p1 = Port.new(256)
     let p2 = Port.new(256)
@@ -444,7 +484,9 @@ priv fn live_story(base: str, mut numbers: str) -> Vec<str>
 priv fn live_solo(dir: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
     fails { pact.net.ConfigError } {
-    let at = free_address()?
+    let ports = Ports.reserve()?
+    defer ports.close()
+    let at = ports.take()
     let port = Port.new(16)
     let unused = Port.new(1)
     let log: Vec<str> = scope {

@@ -628,6 +628,16 @@ client working through fifty commands that each time out, a `serve` that does
 not return after its stop, or the task pool. The present test would name the
 stage and the state of the nodes. This is an open question, not a fixed bug.
 
+**A race in the test's choice of ports, found later.** Until M6 the test got
+its addresses by binding port 0 and closing the socket again. The kernel now
+and then gives such a port out twice: in the key-value server's socket tests,
+which did the same, one run had a node's peer and client address be the same
+port, and one had a read at a stopped node answered, most likely by another
+test's node that had been given the port. The socket tests of `pkg/pact/runtime` and `pkg/pact/kv` now each
+hold a block of ports below the range the kernel gives out by itself, with
+the block's first port bound for as long as the test runs. Whether the hang
+above was this race is not known.
+
 ## Not covered
 
 - **Whole nodes on the network simulator**, as explained above.
