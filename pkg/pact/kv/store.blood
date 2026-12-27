@@ -1,0 +1,466 @@
+/// The state machine: an ordered map from keys to values, the table of
+/// client sessions that makes writes exactly-once, and what the store knows
+/// of the members.
+///
+/// Everything here is a function of the log: two stores that are given the
+/// same entries hold the same state and give the same snapshot, byte for
+/// byte. Nothing reads a clock or a random number.
+namespace pact.kv
+
+/// The bounds of a store. They are part of the state machine: every node of
+/// a cluster must run with the same.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_key_bytes: u64 = 4096
+    pub max_value_bytes: u64 = 1_048_576
+    /// Bytes of keys and values the store holds at most. A write that would
+    /// go beyond is refused ([[Verdict.Full]]).
+    pub max_store_bytes: u64 = 268_435_456
+    /// Sessions kept at most. One more evicts the session that has not been
+    /// used for the longest, counted in log entries.
+    pub max_sessions: u64 = 10_000
+    /// The most keys one range read returns, and the most bytes of keys and
+    /// values: the answer has to fit one message.
+    pub max_range_pairs: u64 = 1000
+    pub max_range_bytes: u64 = 2_097_152
+}
+
+priv struct Item {
+    value: Vec<u8>
+    version: u64
+    create_revision: u64
+    mod_revision: u64
+}
+
+/// One client session: the highest sequence number applied, the answer to
+/// it, and the index of the entry that last used the session.
+priv struct Session {
+    seq: u64
+    used: u64
+    result: Vec<u8>
+}
+
+/// Counters of this node's store since it started. Not part of the state.
+@derive(Copy, Eq)
+pub struct Tally {
+    /// Commands applied, and of those the ones answered from a session's
+    /// record without being carried out again.
+    pub commands: u64 = 0
+    pub repeats: u64 = 0
+    /// Sessions evicted because the table was full.
+    pub evicted: u64 = 0
+}
+
+pub struct Store {
+    pub limits: Limits = Limits {}
+    priv data: std.BTreeMap<Vec<u8>, Item> = std.BTreeMap.new()
+    /// Bytes of keys and values in `data`.
+    priv bytes: u64 = 0
+    priv sessions: std.BTreeMap<u64, Session> = std.BTreeMap.new()
+    /// The sessions by the entry that last used them: the first is the one
+    /// to evict.
+    priv by_use: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    /// Ascending by id.
+    priv members: Vec<MemberInfo> = []
+    /// The last entry applied.
+    priv index: u64 = 0
+    priv term: u64 = 0
+    pub tally: Tally = Tally {}
+}
+
+pub fn Store.new(limits: Limits) -> Store { Store { limits } }
+
+/// The last entry applied.
+pub fn Store.applied(s: Store) -> u64 { s.index }
+
+pub fn Store.len(s: Store) -> u64 { s.data.len() }
+
+pub fn Store.sessions(s: Store) -> u64 { s.sessions.len() }
+
+priv fn pair_of(key: [u8], it: Item, keys_only: bool) -> Pair {
+    Pair {
+        key: key.to_vec(),
+        value: if keys_only { [] } else { it.value.clone() },
+        version: it.version, create_revision: it.create_revision, mod_revision: it.mod_revision,
+    }
+}
+
+/// Whether a key may be stored at all.
+pub fn Limits.key_ok(l: Limits, key: [u8]) -> Verdict {
+    if key.len() == 0 { return .Invalid }
+    if key.len() > l.max_key_bytes { return .TooLarge }
+    .Done
+}
+
+priv fn Store.put(mut s: Store, key: [u8], value: [u8], index: u64) -> Outcome {
+    let no = Outcome { verdict: s.limits.key_ok(key), index, term: s.term }
+    if !(no.verdict is .Done) { return no }
+    if value.len() > s.limits.max_value_bytes { return Outcome { verdict: .TooLarge, index, term: s.term } }
+    let k: Vec<u8> = key.to_vec()
+    let was: Option<(u64, u64, u64)> = match s.data.get_view(k) {
+        .Some(it) => .Some((it.version, it.create_revision, it.value.len())),
+        .None => .None,
+    }
+    let old_bytes: u64 = match was {
+        .Some(w) => key.len() + w.2,
+        .None => 0,
+    }
+    let after: u64 = s.bytes - old_bytes + key.len() + value.len()
+    if after > s.limits.max_store_bytes && after > s.bytes { return Outcome { verdict: .Full, index, term: s.term } }
+    let version: u64 = match was {
+        .Some(w) => w.0 + 1,
+        .None => 1,
+    }
+    let create_revision: u64 = match was {
+        .Some(w) => w.1,
+        .None => index,
+    }
+    let _ = s.data.replace(move k, Item { value: value.to_vec(), version, create_revision, mod_revision: index })
+    s.bytes = after
+    Outcome { verdict: .Done, index, term: s.term, a: version }
+}
+
+priv fn Store.delete(mut s: Store, key: [u8], index: u64) -> Outcome {
+    let k: Vec<u8> = key.to_vec()
+    match s.data.remove(k) {
+        .Some(it) => {
+            s.bytes -= key.len() + it.value.len()
+            Outcome { verdict: .Done, index, term: s.term, flag: true }
+        },
+        .None => Outcome { verdict: .Done, index, term: s.term, flag: false },
+    }
+}
+
+/// The key's version and mod revision; zeros if it is not there.
+priv fn Store.stamp(s: Store, key: [u8]) -> (u64, u64) {
+    let k: Vec<u8> = key.to_vec()
+    match s.data.get_view(k) {
+        .Some(it) => (it.version, it.mod_revision),
+        .None => (0, 0),
+    }
+}
+
+priv fn Store.holds(s: Store, key: [u8], compare: Test, version: u64, expect: [u8], revision: u64) -> bool {
+    let k: Vec<u8> = key.to_vec()
+    match s.data.get_view(k) {
+        .Some(it) => match compare {
+            .Version => it.version == version,
+            .Value => it.value.view_of().eq(expect),
+            .ModRevision => it.mod_revision == revision,
+        },
+        .None => match compare {
+            .Version => version == 0,
+            .Value => false,
+            .ModRevision => revision == 0,
+        },
+    }
+}
+
+/// Carries out a write. The session, if any, has been checked.
+priv fn Store.execute(mut s: Store, c: Command, index: u64) -> Outcome {
+    match c {
+        .Put { key, value, .. } => s.put(key, value, index),
+        .Delete { key, .. } => s.delete(key, index),
+        .Cas { key, compare, version, expect, revision, value, delete, .. } => {
+            if !s.holds(key, compare, version, expect, revision) {
+                let now = s.stamp(key)
+                return Outcome { verdict: .Done, index, term: s.term, flag: false, a: now.0, b: now.1 }
+            }
+            let did: Outcome = if delete { s.delete(key, index) } else { s.put(key, value, index) }
+            if !(did.verdict is .Done) { return did }
+            let now = s.stamp(key)
+            Outcome { verdict: .Done, index, term: s.term, flag: true, a: now.0, b: now.1 }
+        },
+        _ => Outcome { verdict: .Invalid, index, term: s.term },
+    }
+}
+
+/// Notes that `session` was used by the entry at `index`.
+priv fn Store.touch(mut s: Store, session: u64, seq: u64, result: Vec<u8>, index: u64) {
+    let .Some(was) = s.sessions.get_view(session) else { return }
+    let used: u64 = was.used
+    let _ = s.by_use.remove(used)
+    s.by_use.insert(index, session)
+    let _ = s.sessions.replace(session, Session { seq, used: index, result: result.clone() })
+}
+
+/// A write that carries a session: carried out once per sequence number.
+priv fn Store.in_session(mut s: Store, c: Command, session: u64, seq: u64, index: u64) -> Vec<u8> {
+    let known: Option<(u64, Vec<u8>)> = match s.sessions.get_view(session) {
+        .Some(e) => .Some((e.seq, e.result.clone())),
+        .None => .None,
+    }
+    let .Some(last) = known else { return Outcome { verdict: .NoSession, index, term: s.term }.encode() }
+    if seq == 0 { return Outcome { verdict: .Invalid, index, term: s.term }.encode() }
+    if seq < last.0 { return Outcome { verdict: .Stale, index, term: s.term }.encode() }
+    if seq == last.0 {
+        // Sent again: the answer it got the first time, and nothing else.
+        s.tally.repeats += 1
+        s.touch(session, seq, last.1, index)
+        return last.1
+    }
+    let result: Vec<u8> = s.execute(c, index).encode()
+    s.touch(session, seq, result, index)
+    result
+}
+
+priv fn Store.open_session(mut s: Store, index: u64) -> Outcome {
+    // The id of a session is the index of the entry that opened it: unique,
+    // and the same on every node.
+    s.sessions.insert(index, Session { seq: 0, used: index, result: [] })
+    s.by_use.insert(index, index)
+    while s.sessions.len() > s.limits.max_sessions {
+        let .Some(oldest) = s.by_use.pop_first() else { break }
+        let _ = s.sessions.remove(oldest.1)
+        s.tally.evicted += 1
+    }
+    Outcome { verdict: .Done, index, term: s.term, a: index }
+}
+
+priv fn Store.close_session(mut s: Store, session: u64, index: u64) -> Outcome {
+    match s.sessions.remove(session) {
+        .Some(e) => {
+            let _ = s.by_use.remove(e.used)
+            Outcome { verdict: .Done, index, term: s.term, flag: true }
+        },
+        .None => Outcome { verdict: .Done, index, term: s.term, flag: false },
+    }
+}
+
+priv fn Store.set_client_address(mut s: Store, id: u64, address: str, index: u64) -> Outcome {
+    if address.len() > pact.runtime.MAX_ADDRESS_BYTES { return Outcome { verdict: .TooLarge, index, term: s.term } }
+    for i in 0..s.members.len() {
+        if s.members[i].id == id {
+            s.members[i].client = address.clone()
+            return Outcome { verdict: .Done, index, term: s.term, flag: true }
+        }
+    }
+    Outcome { verdict: .Done, index, term: s.term, flag: false }
+}
+
+/// Applies the command of the entry at `index`.
+pub fn Store.run(mut s: Store, index: u64, term: u64, data: [u8]) -> Vec<u8> {
+    s.index = index
+    s.term = term
+    s.tally.commands += 1
+    let .Some(c) = (try Command.decode(data)).ok() else { return Outcome { verdict: .Invalid, index, term }.encode() }
+    match c {
+        .OpenSession => s.open_session(index).encode(),
+        .CloseSession { session } => s.close_session(session, index).encode(),
+        .SetClientAddress { id, address } => s.set_client_address(id, address, index).encode(),
+        .Put { session, seq, .. } | .Delete { session, seq, .. } | .Cas { session, seq, .. } => {
+            if session == 0 { s.execute(c, index).encode() } else { s.in_session(c, session, seq, index) }
+        },
+    }
+}
+
+priv fn has_id(ids: [u64], id: u64) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+/// Brings the members in step with an applied configuration change:
+/// `context` is the change's context bytes (the runtime's, which name the
+/// addresses of members that were added or moved) and `conf` the
+/// configuration it left. A member the configuration no longer names is
+/// forgotten, its client address with it.
+pub fn Store.reconfigure(mut s: Store, index: u64, term: u64, context: [u8], conf: pact.pb.ConfState) {
+    s.index = index
+    s.term = term
+    let kept: Vec<MemberInfo> = []
+    for m in s.members {
+        if pact.runtime.conf_names(conf, m.id) { kept.push(m.clone()) }
+    }
+    for group in [conf.voters.view_of(), conf.learners.view_of(), conf.voters_outgoing.view_of(), conf.learners_next.view_of()] {
+        for id in group {
+            let there: bool = false
+            for m in kept {
+                if m.id == id { there = true }
+            }
+            if !there { kept.push(MemberInfo { id, peer: "", client: "", learner: false }) }
+        }
+    }
+    kept.sort_by { x, y => x.id.cmp(y.id) }
+    let named: Vec<pact.runtime.Member> = pact.runtime.decode_context(context) ?? []
+    for i in 0..kept.len() {
+        kept[i].learner = has_id(conf.learners, kept[i].id) && !has_id(conf.voters, kept[i].id)
+        for n in named {
+            if n.id == kept[i].id { kept[i].peer = n.address.clone() }
+        }
+    }
+    s.members = move kept
+}
+
+priv struct Enough {}
+
+/// FNV-1a over `data`, continuing from `h`.
+@overflow(wrap)
+priv fn fnv(h: u64, data: [u8]) -> u64 {
+    let x: u64 = h
+    for b in data { x = (x ^ b.to_u64()) * 0x0000_0100_0000_01b3 }
+    x
+}
+
+priv fn Store.range(s: Store, start: [u8], end: [u8], prefix: [u8], limit: u64, keys_only: bool) -> Found {
+    // A prefix narrows the interval: nothing below it begins with it.
+    let from: Vec<u8> = if prefix.len() > 0 && std.slice.cmp(start, prefix) is .Less { prefix.to_vec() } else { start.to_vec() }
+    let lo: std.Bound<Vec<u8>> = if from.len() == 0 { .Unbounded } else { .Included(from) }
+    let hi: std.Bound<Vec<u8>> = if end.len() == 0 { .Unbounded } else { .Excluded(end.to_vec()) }
+    let most: u64 = if limit == 0 || limit > s.limits.max_range_pairs { s.limits.max_range_pairs } else { limit }
+    let budget: u64 = s.limits.max_range_bytes
+    let pairs: Vec<Pair> = []
+    let size: u64 = 0
+    let more: bool = false
+    let next: Vec<u8> = []
+    try {
+        s.data.for_each_range(lo, hi, |k: Vec<u8>, it: Item| {
+            if prefix.len() > 0 && !k.view_of().starts_with(prefix) { fail Enough {} }
+            let cost: u64 = k.len() + (if keys_only { 0 } else { it.value.len() })
+            // One pair always goes, however large: a range of one key works.
+            if pairs.len() >= most || (pairs.len() > 0 && size + cost > budget) {
+                more = true
+                next = k.clone()
+                fail Enough {}
+            }
+            size += cost
+            pairs.push(pair_of(k, it, keys_only))
+        })
+    } catch {
+        Enough {} => (),
+    }
+    Found.Range { pairs, more, next }
+}
+
+/// A checksum of the whole state: what [[Store.dump]] writes, hashed.
+pub fn Store.digest(s: Store) -> u64 { fnv(0xcbf2_9ce4_8422_2325, s.dump()) }
+
+/// Answers a question from the state as it is.
+pub fn Store.read(s: Store, q: Question) -> Reading {
+    let found: Found = match q {
+        .Get { key } => match s.data.get_view(key) {
+            .Some(it) => Found.Get(.Some(pair_of(key, it, false))),
+            .None => Found.Get(.None),
+        },
+        .Range { start, end, prefix, limit, keys_only } => s.range(start, end, prefix, limit, keys_only),
+        .Members => Found.Members(s.members.clone()),
+        .ClientAddress { id } => {
+            let at: str = ""
+            for m in s.members {
+                if m.id == id { at = m.client.clone() }
+            }
+            Found.ClientAddress(at)
+        },
+        .Size => Found.Size { keys: s.data.len(), bytes: s.bytes, sessions: s.sessions.len() },
+        .Digest => Found.Digest(s.digest()),
+    }
+    Reading { index: s.index, term: s.term, found }
+}
+
+priv const SNAPSHOT_MAGIC: [u8; 3] = b"PKV"
+
+/// The whole state as bytes: `PKV`, the format version, the last applied
+/// index and term, then the keys in order, the sessions by id and the
+/// members by id, each list behind its length.
+pub fn Store.dump(s: Store) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64 + s.bytes + s.data.len() * 32 + s.sessions.len() * 64)
+    out.push_bytes(SNAPSHOT_MAGIC)
+    out.push(FORMAT)
+    out.push_u64_be(s.index)
+    out.push_u64_be(s.term)
+    out.push_u64_be(s.data.len())
+    s.data.for_each { k, it =>
+        put_bytes(mut out, k)
+        put_bytes(mut out, it.value)
+        out.push_u64_be(it.version)
+        out.push_u64_be(it.create_revision)
+        out.push_u64_be(it.mod_revision)
+    }
+    out.push_u64_be(s.sessions.len())
+    s.sessions.for_each { id, e =>
+        out.push_u64_be(id)
+        out.push_u64_be(e.seq)
+        out.push_u64_be(e.used)
+        put_bytes(mut out, e.result)
+    }
+    out.push_u64_be(s.members.len())
+    for m in s.members { put_member(mut out, m) }
+    out
+}
+
+/// Reads [[Store.dump]]'s bytes into an empty store with `limits`.
+pub fn Store.load(limits: Limits, data: [u8]) -> Store fails { Bad } {
+    let s = Store { limits }
+    if data.len() < 4 || !data[0..3].eq(SNAPSHOT_MAGIC) || data[3] != FORMAT { fail Bad {} }
+    let at: u64 = 4
+    s.index = take_u64(data, mut at)?
+    s.term = take_u64(data, mut at)?
+    let keys: u64 = take_u64(data, mut at)?
+    for _ in 0..keys {
+        let p: Pair = take_pair_stored(data, mut at)?
+        s.bytes += p.key.len() + p.value.len()
+        let Pair { key, value, version, create_revision, mod_revision } = move p
+        s.data.insert(move key, Item { value, version, create_revision, mod_revision })
+    }
+    let sessions: u64 = take_u64(data, mut at)?
+    for _ in 0..sessions {
+        let id: u64 = take_u64(data, mut at)?
+        let seq: u64 = take_u64(data, mut at)?
+        let used: u64 = take_u64(data, mut at)?
+        let result: Vec<u8> = take_bytes(data, mut at)?
+        s.sessions.insert(id, Session { seq, used, result })
+        s.by_use.insert(used, id)
+    }
+    let members: u64 = take_u64(data, mut at)?
+    for _ in 0..members { s.members.push(take_member(data, mut at)?) }
+    if at != data.len() || s.data.len() != keys || s.sessions.len() != sessions || s.by_use.len() != sessions { fail Bad {} }
+    s
+}
+
+priv fn take_pair_stored(data: [u8], mut at: u64) -> Pair fails { Bad } {
+    let key: Vec<u8> = take_bytes(data, mut at)?
+    let value: Vec<u8> = take_bytes(data, mut at)?
+    let version: u64 = take_u64(data, mut at)?
+    let create_revision: u64 = take_u64(data, mut at)?
+    let mod_revision: u64 = take_u64(data, mut at)?
+    Pair { key, value, version, create_revision, mod_revision }
+}
+
+impl pact.node.StateMachine for Store {
+    fn apply(mut sm: Self, index: u64, term: u64, data: [u8]) -> Vec<u8> { sm.run(index, term, data) }
+
+    fn skip(mut sm: Self, index: u64, term: u64) {
+        sm.index = index
+        sm.term = term
+    }
+
+    fn snapshot(sm: Self) -> Vec<u8> { sm.dump() }
+
+    fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool {
+        let _ = term
+        let .Some(loaded) = (try Store.load(sm.limits, data)).ok() else { return false }
+        // A snapshot is the state at the index it was taken at.
+        if loaded.index != index { return false }
+        let tally: Tally = sm.tally
+        sm = move loaded
+        sm.tally = tally
+        true
+    }
+
+    fn conf_change(mut sm: Self, index: u64, term: u64, change: pact.pb.ConfChangeI, conf: pact.pb.ConfState) {
+        match change {
+            .V1(c) => sm.reconfigure(index, term, c.context(), conf),
+            .V2(c) => sm.reconfigure(index, term, c.context(), conf),
+        }
+    }
+}
+
+impl pact.runtime.Query for Store {
+    fn query(sm: Self, request: [u8]) -> Vec<u8> {
+        match (try Question.decode(request)) {
+            .Ok(q) => sm.read(q).encode(),
+            .Err(_) => Reading { index: sm.index, term: sm.term, found: .Invalid }.encode(),
+        }
+    }
+}

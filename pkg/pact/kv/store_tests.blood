@@ -1,0 +1,451 @@
+/// The state machine alone: keys, comparisons, ranges, limits, sessions,
+/// members, snapshots, and that it is a function of the log.
+namespace pact.kv
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn done(result: [u8]) -> Outcome { (try Outcome.decode(result)).ok() ?? Outcome { verdict: .Invalid, index: 0, term: 0 } }
+
+/// A store and the index of the last entry given to it.
+priv struct Rig {
+    store: Store
+    at: u64 = 0
+}
+
+priv fn Rig.new(limits: Limits) -> Rig { Rig { store: Store.new(limits) } }
+
+priv fn Rig.run(mut r: Rig, c: Command) -> Outcome {
+    r.at += 1
+    done(r.store.run(r.at, 1, c.encode()))
+}
+
+priv fn Rig.put(mut r: Rig, key: str, value: str) -> Outcome { r.run(.Put { session: 0, seq: 0, key: b(key), value: b(value) }) }
+
+priv fn Rig.del(mut r: Rig, key: str) -> Outcome { r.run(.Delete { session: 0, seq: 0, key: b(key) }) }
+
+priv fn Rig.open(mut r: Rig) -> u64 { r.run(.OpenSession).a }
+
+priv fn Rig.get(r: Rig, key: str) -> Option<Pair> {
+    match r.store.read(.Get { key: b(key) }).found {
+        .Get(p) => p,
+        _ => .None,
+    }
+}
+
+/// The value of `key`, or "-" if it is not there.
+priv fn Rig.value(r: Rig, key: str) -> str {
+    match r.get(key) {
+        .Some(p) => std.text.from_utf8_lossy(p.value),
+        .None => "-",
+    }
+}
+
+priv fn Rig.keys(r: Rig, start: str, end: str, prefix: str, limit: u64) -> (Vec<str>, bool, str) {
+    match r.store.read(.Range { start: b(start), end: b(end), prefix: b(prefix), limit, keys_only: false }).found {
+        .Range { pairs, more, next } => {
+            let out: Vec<str> = []
+            for p in pairs { out.push(std.text.from_utf8_lossy(p.key)) }
+            (out, more, std.text.from_utf8_lossy(next))
+        },
+        _ => ([], false, "?"),
+    }
+}
+
+test "store: a put creates version 1 and each further put raises it; a delete starts over" {
+    let r = Rig.new(Limits {})
+    assert r.get("a") is .None
+    let p1 = r.put("a", "x")
+    assert p1.verdict == .Done && p1.a == 1 && p1.index == 1
+    let p2 = r.put("a", "y")
+    assert p2.a == 2
+    let got = r.get("a").get()?
+    assert got.value == b("y") && got.version == 2 && got.create_revision == 1 && got.mod_revision == 2
+    assert r.del("a").flag
+    assert !r.del("a").flag
+    assert r.get("a") is .None
+    let p3 = r.put("a", "z")
+    assert p3.a == 1
+    let again = r.get("a").get()?
+    assert again.version == 1 && again.create_revision == 5 && again.mod_revision == 5
+    assert r.store.applied() == 5 && r.store.len() == 1
+    // A read tells the entry its state ends with.
+    let at = r.store.read(.Get { key: b("a") })
+    assert at.index == 5 && at.term == 1
+}
+
+test "store: compare-and-swap on version, value and mod revision" {
+    let r = Rig.new(Limits {})
+    // Version 0 is "not there": create only if absent.
+    let made = r.run(.Cas { session: 0, seq: 0, key: b("k"), compare: .Version, version: 0, expect: [], revision: 0, value: b("1"), delete: false })
+    assert made.flag && made.a == 1 && made.b == 1
+    let twice = r.run(.Cas { session: 0, seq: 0, key: b("k"), compare: .Version, version: 0, expect: [], revision: 0, value: b("2"), delete: false })
+    assert !twice.flag && twice.a == 1 && twice.b == 1
+    assert r.value("k") == "1"
+    let by_value = r.run(.Cas { session: 0, seq: 0, key: b("k"), compare: .Value, version: 0, expect: b("1"), revision: 0, value: b("3"), delete: false })
+    assert by_value.flag && by_value.a == 2 && by_value.b == 3
+    let wrong = r.run(.Cas { session: 0, seq: 0, key: b("k"), compare: .Value, version: 0, expect: b("1"), revision: 0, value: b("4"), delete: false })
+    assert !wrong.flag && r.value("k") == "3"
+    let by_rev = r.run(.Cas { session: 0, seq: 0, key: b("k"), compare: .ModRevision, version: 0, expect: [], revision: 3, value: b("5"), delete: false })
+    assert by_rev.flag && by_rev.a == 3 && by_rev.b == 5
+    // A value comparison never holds for a key that is not there.
+    let absent = r.run(.Cas { session: 0, seq: 0, key: b("none"), compare: .Value, version: 0, expect: [], revision: 0, value: b("x"), delete: false })
+    assert !absent.flag && absent.a == 0 && r.get("none") is .None
+    // Compare and delete.
+    let gone = r.run(.Cas { session: 0, seq: 0, key: b("k"), compare: .Version, version: 3, expect: [], revision: 0, value: [], delete: true })
+    assert gone.flag && gone.a == 0 && gone.b == 0 && r.get("k") is .None
+}
+
+test "store: a range is a prefix or an interval, in key order, cut at a limit with where to go on" {
+    let r = Rig.new(Limits { max_range_pairs: 5 })
+    for k in ["b/2", "a/1", "b/1", "c", "b/3", "a/2", "b/", "ba"] { let _ = r.put(k, "v") }
+    assert r.keys("", "", "", 0) == (["a/1", "a/2", "b/", "b/1", "b/2"], true, "b/3")
+    assert r.keys("b/3", "", "", 0) == (["b/3", "ba", "c"], false, "")
+    assert r.keys("", "", "b/", 0) == (["b/", "b/1", "b/2", "b/3"], false, "")
+    assert r.keys("", "", "b/", 2) == (["b/", "b/1"], true, "b/2")
+    assert r.keys("b/2", "", "b/", 2) == (["b/2", "b/3"], false, "")
+    assert r.keys("a/2", "b/2", "", 0) == (["a/2", "b/", "b/1"], false, "")
+    assert r.keys("a/2", "b/2", "", 1) == (["a/2"], true, "b/")
+    assert r.keys("x", "", "", 0) == ([], false, "")
+    assert r.keys("c", "a", "", 0) == ([], false, "")
+    assert r.keys("", "", "zz", 0) == ([], false, "")
+    // A limit over the store's own is the store's.
+    assert r.keys("", "", "", 100).0.len() == 5
+    // Keys only.
+    match r.store.read(.Range { start: [], end: [], prefix: b("a/"), limit: 0, keys_only: true }).found {
+        .Range { pairs, .. } => {
+            assert pairs.len() == 2 && pairs[0].value.len() == 0 && pairs[0].version == 1
+        },
+        _ => assert false,
+    }
+}
+
+test "store: a range stops at its byte budget, but always returns one pair" {
+    let r = Rig.new(Limits { max_range_bytes: 25 })
+    for k in ["k1", "k2", "k3", "k4"] { let _ = r.put(k, "0123456789") }
+    assert r.keys("", "", "", 0) == (["k1", "k2"], true, "k3")
+    let tight = Rig.new(Limits { max_range_bytes: 3 })
+    let _ = tight.put("k1", "0123456789")
+    let _ = tight.put("k2", "0123456789")
+    assert tight.keys("", "", "", 0) == (["k1"], true, "k2")
+}
+
+test "store: limits on keys, values and the whole store are refused with a reason, and change nothing" {
+    let r = Rig.new(Limits { max_key_bytes: 4, max_value_bytes: 8, max_store_bytes: 30 })
+    assert r.put("", "v").verdict == .Invalid
+    assert r.put("12345", "v").verdict == .TooLarge
+    assert r.put("k", "123456789").verdict == .TooLarge
+    assert r.put("1234", "12345678").verdict == .Done
+    assert r.put("abcd", "12345678").verdict == .Done
+    // 24 bytes held; 12 more do not fit, 6 do.
+    assert r.put("efgh", "12345678").verdict == .Full
+    assert r.get("efgh") is .None
+    assert r.put("e", "12345").verdict == .Done
+    // Making a value smaller always works, and a delete frees room.
+    assert r.put("abcd", "1").verdict == .Done
+    assert r.del("1234").flag
+    assert r.put("efgh", "12345678").verdict == .Done
+    match r.store.read(.Size).found {
+        .Size { keys, bytes, sessions } => assert keys == 3 && bytes == 5 + 6 + 12 && sessions == 0,
+        _ => assert false,
+    }
+    // A comparison that would store too much is refused the same way.
+    let cas = r.run(.Cas { session: 0, seq: 0, key: b("zz"), compare: .Version, version: 0, expect: [], revision: 0, value: b("123456789"), delete: false })
+    assert cas.verdict == .TooLarge
+    // Bytes that are no command.
+    r.at += 1
+    assert done(r.store.run(r.at, 1, [9, 9, 9])).verdict == .Invalid
+    r.at += 1
+    assert done(r.store.run(r.at, 1, [])).verdict == .Invalid
+    assert r.store.applied() == r.at
+}
+
+test "session: a repeated write is answered with the first answer and not carried out again" {
+    let r = Rig.new(Limits {})
+    let s = r.open()
+    assert s == 1
+    let first = r.run(.Put { session: s, seq: 1, key: b("n"), value: b("a") })
+    assert first.verdict == .Done && first.a == 1 && first.index == 2
+    // Someone else writes in between.
+    let _ = r.put("n", "b")
+    let again = r.run(.Put { session: s, seq: 1, key: b("n"), value: b("a") })
+    // The very same answer, index and all; the key is as the other left it.
+    assert again == first
+    assert r.value("n") == "b" && r.get("n").get()?.version == 2
+    assert r.store.tally.repeats == 1
+    // A compare-and-swap repeated: once.
+    let cas = Command.Cas { session: s, seq: 2, key: b("n"), compare: .Version, version: 2, expect: [], revision: 0, value: b("c"), delete: false }
+    let c1 = r.run(cas)
+    let c2 = r.run(cas)
+    assert c1.flag && c1 == c2 && r.get("n").get()?.version == 3
+    // A delete repeated after the key came back: it stays.
+    let d1 = r.run(.Delete { session: s, seq: 3, key: b("n") })
+    let _ = r.put("n", "d")
+    let d2 = r.run(.Delete { session: s, seq: 3, key: b("n") })
+    assert d1.flag && d1 == d2 && r.value("n") == "d"
+}
+
+test "session: a sequence number below the last is refused, one above it is applied, gaps and all" {
+    let r = Rig.new(Limits {})
+    let s = r.open()
+    assert r.run(.Put { session: s, seq: 5, key: b("k"), value: b("five") }).verdict == .Done
+    let old = r.run(.Put { session: s, seq: 3, key: b("k"), value: b("three") })
+    assert old.verdict == .Stale
+    assert r.value("k") == "five"
+    assert r.run(.Put { session: s, seq: 9, key: b("k"), value: b("nine") }).verdict == .Done
+    assert r.run(.Put { session: s, seq: 5, key: b("k"), value: b("five") }).verdict == .Stale
+    assert r.value("k") == "nine"
+    // Sequence numbers start at one.
+    assert r.run(.Put { session: s, seq: 0, key: b("k"), value: b("zero") }).verdict == .Invalid
+    // A refused write of a session is remembered like any other answer.
+    let bad = r.run(.Put { session: s, seq: 10, key: [], value: b("x") })
+    assert bad.verdict == .Invalid
+    assert r.run(.Put { session: s, seq: 10, key: [], value: b("x") }) == bad
+}
+
+test "session: a write on a session that is unknown, closed or evicted fails and does nothing" {
+    let r = Rig.new(Limits { max_sessions: 2 })
+    assert r.run(.Put { session: 77, seq: 1, key: b("k"), value: b("v") }).verdict == .NoSession
+    let s1 = r.open()
+    let s2 = r.open()
+    assert r.run(.Put { session: s1, seq: 1, key: b("k"), value: b("1") }).verdict == .Done
+    assert r.run(.CloseSession { session: s1 }).flag
+    assert !r.run(.CloseSession { session: s1 }).flag
+    assert r.run(.Put { session: s1, seq: 2, key: b("k"), value: b("2") }).verdict == .NoSession
+    // Even a repeat of what it did: the record went with the session.
+    assert r.run(.Put { session: s1, seq: 1, key: b("k"), value: b("1") }).verdict == .NoSession
+    assert r.value("k") == "1"
+    // Two sessions at most: a third evicts the one not used for longest.
+    let s3 = r.open()
+    assert r.run(.Put { session: s2, seq: 1, key: b("a"), value: b("2") }).verdict == .Done
+    let s4 = r.open()
+    assert r.store.sessions() == 2 && r.store.tally.evicted == 1
+    // s3 was opened after s2, but s2 was used after that.
+    assert r.run(.Put { session: s3, seq: 1, key: b("a"), value: b("3") }).verdict == .NoSession
+    assert r.run(.Put { session: s2, seq: 2, key: b("a"), value: b("22") }).verdict == .Done
+    assert r.run(.Put { session: s4, seq: 1, key: b("a"), value: b("4") }).verdict == .Done
+    // A repeat counts as use, too.
+    assert r.run(.Put { session: s2, seq: 2, key: b("a"), value: b("22") }).verdict == .Done
+    let s5 = r.open()
+    assert r.run(.Put { session: s4, seq: 2, key: b("a"), value: b("44") }).verdict == .NoSession
+    assert r.run(.Put { session: s2, seq: 3, key: b("a"), value: b("222") }).verdict == .Done
+    assert r.run(.Put { session: s5, seq: 1, key: b("a"), value: b("5") }).verdict == .Done
+    assert r.value("a") == "5"
+}
+
+test "snapshot: a restored store has the keys, the sessions and the members, and answers a repeat as the first did" {
+    let r = Rig.new(Limits { max_sessions: 3 })
+    r.at += 1
+    r.store.reconfigure(r.at, 1, pact.runtime.encode_context([pact.runtime.Member { id: 1, address: "p1" }, pact.runtime.Member { id: 2, address: "p2" }]), pact.pb.ConfState { voters: [1, 2] })
+    assert r.run(.SetClientAddress { id: 2, address: "c2" }).flag
+    let s = r.open()
+    let other = r.open()
+    let w = r.run(.Put { session: s, seq: 1, key: b("k"), value: b("v") })
+    let _ = r.run(.Put { session: other, seq: 4, key: b("j"), value: b("w") })
+    let _ = r.put("k", "later")
+    let snap = r.store.dump()
+
+    let copy = Store.new(Limits { max_sessions: 3 })
+    assert pact.node.StateMachine.restore(mut copy, r.at, 1, snap)
+    assert copy.dump() == snap && copy.digest() == r.store.digest()
+    assert copy.applied() == r.at && copy.sessions() == 2 && copy.len() == 2
+    let c = Rig { store: move copy, at: r.at }
+    // The repeat after the restore: the first answer, and the key untouched.
+    assert c.run(.Put { session: s, seq: 1, key: b("k"), value: b("v") }) == w
+    assert c.value("k") == "later"
+    assert c.run(.Put { session: other, seq: 3, key: b("j"), value: b("old") }).verdict == .Stale
+    // Eviction order survived as well: `s` was just used, `other` goes first.
+    let _ = c.open()
+    let _ = c.open()
+    assert c.run(.Put { session: other, seq: 5, key: b("j"), value: b("x") }).verdict == .NoSession
+    assert c.run(.Put { session: s, seq: 2, key: b("k"), value: b("x") }).verdict == .Done
+    match c.store.read(.Members).found {
+        .Members(ms) => assert ms == [MemberInfo { id: 1, peer: "p1", client: "", learner: false }, MemberInfo { id: 2, peer: "p2", client: "c2", learner: false }],
+        _ => assert false,
+    }
+}
+
+test "snapshot: bytes of another version, cut short, with a tail or for another index are refused" {
+    let r = Rig.new(Limits {})
+    let _ = r.put("k", "v")
+    let _ = r.open()
+    let snap = r.store.dump()
+    assert snap[0..3].eq(b"PKV") && snap[3] == FORMAT
+    let fresh = Store.new(Limits {})
+    assert !pact.node.StateMachine.restore(mut fresh, r.at + 1, 1, snap)
+    for cut in 0..snap.len() {
+        assert !pact.node.StateMachine.restore(mut fresh, r.at, 1, snap[0..cut])
+    }
+    let longer = snap.clone()
+    longer.push(0)
+    assert !pact.node.StateMachine.restore(mut fresh, r.at, 1, longer)
+    let newer = snap.clone()
+    newer[3] = FORMAT + 1
+    assert !pact.node.StateMachine.restore(mut fresh, r.at, 1, newer)
+    // Nothing of the failed attempts stuck.
+    assert fresh.len() == 0 && fresh.applied() == 0
+    assert pact.node.StateMachine.restore(mut fresh, r.at, 1, snap)
+    assert fresh.len() == 1
+}
+
+test "members: the table follows the configuration; a client address goes with its member" {
+    let r = Rig.new(Limits {})
+    let ctx = pact.runtime.encode_context([pact.runtime.Member { id: 1, address: "p1" }, pact.runtime.Member { id: 2, address: "p2" }, pact.runtime.Member { id: 3, address: "p3" }])
+    r.at += 1
+    r.store.reconfigure(r.at, 1, ctx, pact.pb.ConfState { voters: [1, 2, 3] })
+    assert r.run(.SetClientAddress { id: 1, address: "c1" }).flag
+    assert !r.run(.SetClientAddress { id: 9, address: "c9" }).flag
+    // A learner joins, is promoted; member 1 leaves.
+    r.at += 1
+    r.store.reconfigure(r.at, 1, pact.runtime.encode_context([pact.runtime.Member { id: 4, address: "p4" }]), pact.pb.ConfState { voters: [1, 2, 3], learners: [4] })
+    assert r.run(.SetClientAddress { id: 4, address: "c4" }).flag
+    r.at += 1
+    r.store.reconfigure(r.at, 1, [], pact.pb.ConfState { voters: [1, 2, 3, 4] })
+    r.at += 1
+    r.store.reconfigure(r.at, 2, [], pact.pb.ConfState { voters: [2, 3, 4] })
+    match r.store.read(.Members).found {
+        .Members(ms) => assert ms == [
+            MemberInfo { id: 2, peer: "p2", client: "", learner: false },
+            MemberInfo { id: 3, peer: "p3", client: "", learner: false },
+            MemberInfo { id: 4, peer: "p4", client: "c4", learner: false },
+        ],
+        _ => assert false,
+    }
+    assert r.store.read(.ClientAddress { id: 4 }).found == Found.ClientAddress("c4")
+    assert r.store.read(.ClientAddress { id: 1 }).found == Found.ClientAddress("")
+    let at = r.store.read(.Members)
+    assert at.index == r.at && at.term == 2
+    // An address over the transport's limit is not taken.
+    assert r.run(.SetClientAddress { id: 2, address: "x".repeat(256) }).verdict == .TooLarge
+}
+
+/// A random command over few keys and few sessions, so that everything
+/// collides with everything.
+priv fn random_command(mut rng: pact.testkit.cluster.Rng, sessions: [u64]) -> Command {
+    let key: Vec<u8> = b("k${rng.below(6)}")
+    let value: Vec<u8> = b("v${rng.below(1000)}")
+    let session: u64 = if sessions.len() == 0 || rng.below(4) == 0 { 0 } else { sessions[rng.below(sessions.len())] }
+    let seq: u64 = if session == 0 { 0 } else { 1 + rng.below(12) }
+    match rng.below(10) {
+        0 => Command.OpenSession,
+        1 => Command.CloseSession { session: if sessions.len() == 0 { 3 } else { sessions[rng.below(sessions.len())] } },
+        2 | 3 | 4 | 5 => Command.Put { session, seq, key, value },
+        6 => Command.Delete { session, seq, key },
+        7 => Command.SetClientAddress { id: 1 + rng.below(4), address: "c${rng.below(3)}" },
+        _ => Command.Cas { session, seq, key, compare: .Version, version: rng.below(3), expect: [], revision: 0, value, delete: rng.below(5) == 0 },
+    }
+}
+
+test "determinism: two replicas given the same log hold byte-identical snapshots, also one that was restored on the way" (seed: u64) {
+    let rng = pact.testkit.cluster.Rng.new(seed)
+    let limits = Limits { max_sessions: 4, max_store_bytes: 40 }
+    let a = Store.new(limits)
+    let c = Store.new(limits)
+    // The third replica is restored from a snapshot of the first at some point.
+    let late = Store.new(limits)
+    let n: u64 = 300
+    let swap: u64 = 1 + rng.below(n)
+    let sessions: Vec<u64> = []
+    let results: Vec<Vec<u8>> = []
+    for index in 1..n + 1 {
+        let term: u64 = 1 + index / 50
+        if rng.below(20) == 0 {
+            // A configuration change, or an entry without a command.
+            let conf = pact.pb.ConfState { voters: [1, 2, 1 + rng.below(4)], learners: [5] }
+            let ctx = pact.runtime.encode_context([pact.runtime.Member { id: 1 + rng.below(5), address: "p${index}" }])
+            a.reconfigure(index, term, ctx, conf)
+            c.reconfigure(index, term, ctx, conf)
+            if index > swap { late.reconfigure(index, term, ctx, conf) }
+        } else {
+            let cmd = random_command(mut rng, sessions)
+            let data = cmd.encode()
+            let ra = a.run(index, term, data)
+            let rc = c.run(index, term, data)
+            assert ra == rc
+            if cmd is .OpenSession { sessions.push(index) }
+            if index > swap { assert late.run(index, term, data) == ra }
+            results.push(ra)
+        }
+        if index == swap {
+            assert pact.node.StateMachine.restore(mut late, index, term, a.dump())
+        }
+        if index % 37 == 0 { assert a.dump() == c.dump() }
+    }
+    let snap = a.dump()
+    assert snap == c.dump()
+    assert snap == late.dump()
+    assert a.digest() == late.digest()
+    // The run did something of everything.
+    assert a.tally.commands > 200
+}
+
+test "wire: commands, outcomes, questions and readings survive the round trip" (seed: u64) {
+    let rng = pact.testkit.cluster.Rng.new(seed)
+    let commands: Vec<Command> = [
+        .OpenSession,
+        .CloseSession { session: 7 },
+        .Put { session: 1, seq: 2, key: b("k"), value: [] },
+        .Delete { session: 0, seq: 0, key: b("") },
+        .Cas { session: 3, seq: 4, key: b("k"), compare: .Value, version: 5, expect: b("e"), revision: 6, value: b("v"), delete: true },
+        .Cas { session: 3, seq: 4, key: b("k"), compare: .ModRevision, version: 5, expect: b("e"), revision: 6, value: b("v"), delete: false },
+        .SetClientAddress { id: 9, address: "127.0.0.1:1" },
+    ]
+    for _ in 0..40 { commands.push(random_command(mut rng, [1, 2, 3])) }
+    for c in commands {
+        let data = c.encode()
+        assert (try Command.decode(data)).ok().get()? == c
+        // Cut short or with a tail: refused.
+        for cut in 0..data.len() { assert (try Command.decode(data[0..cut])) is .Err(_) }
+        let longer = data.clone()
+        longer.push(0)
+        assert (try Command.decode(longer)) is .Err(_)
+    }
+    let o = Outcome { verdict: .Stale, index: 5, term: 6, flag: true, a: 7, b: 8 }
+    assert done(o.encode()) == o && o.encode().len() == 34
+    let questions: Vec<Question> = [
+        .Get { key: b("k") },
+        .Range { start: b("a"), end: b("z"), prefix: b("p"), limit: 9, keys_only: true },
+        .Members, .ClientAddress { id: 3 }, .Size, .Digest,
+    ]
+    for q in questions { assert (try Question.decode(q.encode())).ok().get()? == q }
+    let p = Pair { key: b("k"), value: b("v"), version: 1, create_revision: 2, mod_revision: 3 }
+    let readings: Vec<Reading> = [
+        Reading { index: 1, term: 2, found: .Get(.None) },
+        Reading { index: 1, term: 2, found: .Get(.Some(p.clone())) },
+        Reading { index: 1, term: 2, found: .Range { pairs: [p.clone(), p.clone()], more: true, next: b("n") } },
+        Reading { index: 1, term: 2, found: .Members([MemberInfo { id: 1, peer: "p", client: "c", learner: true }]) },
+        Reading { index: 1, term: 2, found: .ClientAddress("c") },
+        Reading { index: 1, term: 2, found: .Size { keys: 1, bytes: 2, sessions: 3 } },
+        Reading { index: 1, term: 2, found: .Digest(4) },
+        Reading { index: 1, term: 2, found: .Invalid },
+    ]
+    for r in readings {
+        let data = r.encode()
+        assert (try Reading.decode(data)).ok().get()? == r
+        for cut in 0..data.len() { assert (try Reading.decode(data[0..cut])) is .Err(_) }
+    }
+}
+
+test "wire: random bytes are refused or decode to something that encodes back to them" (seed: u64) {
+    let rng = pact.testkit.cluster.Rng.new(seed)
+    for _ in 0..2000 {
+        let n = rng.below(40)
+        let data: Vec<u8> = []
+        for i in 0..n {
+            // Mostly plausible: the version, a tag, small numbers.
+            data.push(if i == 0 { FORMAT } else if rng.below(3) == 0 { rng.below(256).to_u8() } else { rng.below(8).to_u8() })
+        }
+        match (try Command.decode(data)) {
+            .Ok(c) => assert c.encode() == data,
+            .Err(_) => (),
+        }
+        match (try Question.decode(data)) {
+            .Ok(q) => assert q.encode() == data,
+            .Err(_) => (),
+        }
+        // The store takes anything as an entry and stays whole.
+        let s = Store.new(Limits {})
+        let _ = s.run(1, 1, data)
+        let _ = pact.runtime.Query.query(s, data)
+        assert s.applied() == 1
+    }
+}
