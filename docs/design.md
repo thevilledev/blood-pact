@@ -135,6 +135,18 @@ no reverse scan, so the store keeps first and last index in a meta key written
 in the same batch. Large values go to blob files; snapshots will be separate
 files written with `write_atomic`, with a pointer in kv.
 
+**Entries and HardState go in one batch.** This is a safety requirement, not
+an optimisation. The membership-change model (M3) found that the write order
+etcd's README allows, entries first and HardState second, is unsafe when a
+node crashes between the two while conf changes are in flight: the node
+restarts holding a later conf change but not the commit index that arrived
+with it, `hup` sees no unapplied change, and the node can win an election
+under a configuration the rest of the cluster has left. The schedule ends
+with two entries committed at one index, on the Blood core and on etcd's Go
+code alike (`docs/verification-confchange.md`, "Torn appends";
+`interop/go/tornappend`). The M4 store writes both in the same kv batch, and
+its crash sweep must show that no cut leaves entries without their HardState.
+
 **Crash behaviour.** In a power-cut sweep (1,328 crash checks with the default
 configuration, 7,632 with a tiny memtable) plus EIO and ENOSPC injection,
 nothing acknowledged was lost and nothing torn was accepted.

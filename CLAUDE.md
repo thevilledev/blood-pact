@@ -21,6 +21,8 @@ The workspace pins toolchain `0.0.24`. Do not bump it as a side effect.
 blood test                          # everything
 blood test pkg/pact/pb/             # one package
 blood test -k "majority"            # by test name
+blood test --skip-tag slow          # without the large model-checking runs
+blood test --release --tag slow     # only those, in a release build
 blood check && blood lint           # finish gate, once at the end
 blood pkg lock                      # after changing any deps
 (cd interop/go && go test ./...)    # Go harness

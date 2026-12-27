@@ -5,6 +5,13 @@ namespace pact
 /// What the application must do next. Unless `async_storage_writes` is on:
 /// persist `hard_state`, `entries` and `snapshot` (durably when `must_sync`),
 /// then send `messages`, apply `committed_entries`, and call `advance`.
+///
+/// Write `entries` and `hard_state` in one atomic batch. etcd's README also
+/// allows "entries first, then HardState", but a crash between the two
+/// leaves a node holding a conf change without the commit index that came
+/// with it, and with membership changes in flight that node can then win an
+/// election under a configuration the cluster has left: two leaders in one
+/// term. See docs/verification-confchange.md, "Torn appends".
 pub struct Ready {
     /// Present when the leader or the role changed. Not persisted.
     pub soft_state: Option<SoftState> = .None
