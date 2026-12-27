@@ -449,8 +449,7 @@ kept as a script.
   (next section) was not pinned down. Against grpc-go a sender that never
   waits fails at Blood's own cap on queued bytes, so the bound is needed for
   that alone.
-- **macOS** is in CI's matrix but these tests have only been run on Linux
-  here.
+- CI runs these tests on Linux x86-64.
 
 ## Working around `grpc`
 

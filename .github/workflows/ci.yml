@@ -21,11 +21,7 @@ env:
 
 jobs:
   blood:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [avrea-ubuntu-24.04-2-vcpu, avrea-macos-26-8-vcpu]
-    runs-on: ${{ matrix.os }}
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

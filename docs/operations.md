@@ -378,4 +378,4 @@ not.
 | Client connections | 128 per member by default, one request at a time on each |
 | Security | none: trusted network or tunnel only |
 | Recovery from a lost majority, restore from backup | not implemented |
-| Platforms | built and tested on Linux x86-64; CI also runs the tests on macOS, the kill test only on Linux |
+| Platforms | built and tested on Linux x86-64 |
