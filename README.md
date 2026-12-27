@@ -27,7 +27,7 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 | M2 | Consensus core | etcd's 28 interaction files pass byte for byte; 10,000 random scripts match the Go oracle | done |
 | M3 | Model checking | models and refinement proved; every planted mutant caught | done |
 | M4 | Durable store | power-cut sweep passes on every write edge | done |
-| M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | part 1 done: the node driver and the simulated cluster ([docs/node.md](docs/node.md)); transport not started |
+| M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | parts 1 to 3 done: the node driver and the simulated cluster ([docs/node.md](docs/node.md)), the transport ([docs/net.md](docs/net.md)), the node runtime ([docs/runtime.md](docs/runtime.md)) |
 | M6 | `pactd` and `pactctl` | linearizability across the sweep; real-process kill test | not started |
 | M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | not started |
 | M8 | Hardening and release | 7 clean nightly fuzz runs, then `v0.1.0` | not started |
@@ -44,9 +44,11 @@ pkg/pact/store/    durable Storage on Blood's kv
 pkg/pact/net/      transport: Raft messages over gRPC, and an in-process twin
 proto/             the transport's protocol (scripts/gen_proto.sh generates from it)
 pkg/pact/node/     the node driver: a RawNode on the store with a state machine
+pkg/pact/runtime/  the node runtime: one event loop per node between driver and transport
 pkg/pact/testkit/cluster/ seeded simulation of a cluster: nemesis, checkers, sweeps
 scripts/mutants.sh plants bugs in the core; the proofs must fail
 scripts/planted.sh plants bugs in the driver, the store and the core; the sweeps must fail
+scripts/planted_runtime.sh plants bugs in the runtime; its tests must fail
 tools/replay/      replays interaction scripts through the core
 tools/protogen/    runs Blood's proto.gen for scripts/gen_proto.sh
 testdata/etcd/     etcd's data-driven test files, unmodified (see PROVENANCE.md)

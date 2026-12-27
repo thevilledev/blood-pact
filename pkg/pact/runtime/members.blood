@@ -1,0 +1,269 @@
+/// Where the members are: the address book.
+///
+/// The transport needs an address for every peer, and a node that restarts
+/// or is caught up by snapshot must know them without being told again. So
+/// the addresses are replicated state:
+///
+/// - a configuration change that adds or re-addresses a member carries the
+///   member's address in its context bytes ([[encode_context]]), as etcd's
+///   servers carry their member records;
+/// - every node keeps a [[Book]] of `id -> address` that it updates when
+///   such a change is applied, in log order ([[Machine]] wraps the
+///   application's state machine for that);
+/// - the book is part of the state machine snapshot, so a snapshot from the
+///   leader brings the addresses with it.
+namespace pact.runtime
+
+/// One member of the cluster: its Raft id and where its transport listens
+/// (`host:port`).
+@derive(Eq)
+pub struct Member {
+    pub id: u64
+    pub address: str
+}
+
+priv const CONTEXT_MAGIC: [u8; 4] = b"PMA1"
+priv const SNAPSHOT_MAGIC: [u8; 4] = b"PRS1"
+
+/// The longest address the book takes.
+pub const MAX_ADDRESS_BYTES: u64 = 255
+
+/// The context bytes of a configuration change that adds or re-addresses
+/// `members`: `PMA1`, then for each member its id (8 bytes, big-endian), the
+/// length of its address (1 byte) and the address.
+pub fn encode_context(members: [Member]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(CONTEXT_MAGIC)
+    for m in members {
+        out.push_u64_be(m.id)
+        let n: u64 = std.num.min(m.address.len(), MAX_ADDRESS_BYTES)
+        out.push(n.to_u8())
+        out.push_bytes(std.bytes.of_str(m.address)[0..n])
+    }
+    out
+}
+
+/// The members a context names. `.None` when the bytes are not a context of
+/// this runtime: a change made by something else, which then moves no
+/// address.
+pub fn decode_context(data: [u8]) -> Option<Vec<Member>> {
+    if data.len() < 4 || !data[0..4].eq(CONTEXT_MAGIC) { return .None }
+    let out: Vec<Member> = []
+    let at: u64 = 4
+    while at < data.len() {
+        if at + 9 > data.len() { return .None }
+        let id: u64 = std.bytes.load_u64_be(data, at)
+        let n: u64 = data[at + 8].to_u64()
+        at += 9
+        if at + n > data.len() { return .None }
+        let address: str = match (try std.text.from_utf8_slice(data[at..at + n])) {
+            .Ok(s) => s,
+            .Err(_) => return .None,
+        }
+        at += n
+        out.push(Member { id, address })
+    }
+    .Some(out)
+}
+
+/// The address book: the address of every node the configuration names,
+/// and the ids that were removed from it. Replicated: every node that has
+/// applied the same log prefix holds the same book.
+@derive(Eq)
+pub struct Book {
+    /// Ascending by id. A member whose change carried no address has an
+    /// empty one.
+    pub members: Vec<Member> = []
+    /// Ids that left the configuration, ascending. An id is not used twice.
+    pub removed: Vec<u64> = []
+}
+
+priv fn has_id(ids: [u64], id: u64) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+/// Whether `conf` names `id` at all: as voter, learner, outgoing voter or
+/// learner-to-be. A voter on its way out during a joint change is still
+/// needed, so it keeps its address until the joint configuration is left.
+pub fn conf_names(conf: pact.pb.ConfState, id: u64) -> bool {
+    has_id(conf.voters, id) || has_id(conf.learners, id) || has_id(conf.voters_outgoing, id) || has_id(conf.learners_next, id)
+}
+
+/// The address of member `id`; empty if it is not a member or its address
+/// is not known.
+pub fn Book.address(b: Book, id: u64) -> str {
+    for m in b.members {
+        if m.id == id { return m.address.clone() }
+    }
+    ""
+}
+
+pub fn Book.contains(b: Book, id: u64) -> bool {
+    for m in b.members {
+        if m.id == id { return true }
+    }
+    false
+}
+
+/// Whether `id` was a member once and left.
+pub fn Book.was_removed(b: Book, id: u64) -> bool { has_id(b.removed, id) }
+
+priv fn Book.set(mut b: Book, id: u64, address: str) {
+    for i in 0..b.members.len() {
+        if b.members[i].id == id {
+            b.members[i].address = address.clone()
+            return
+        }
+    }
+    b.members.push(Member { id, address: address.clone() })
+    b.members.sort_by { x, y => x.id.cmp(y.id) }
+}
+
+priv fn insert_sorted(mut ids: Vec<u64>, id: u64) {
+    if has_id(ids, id) { return }
+    ids.push(id)
+    ids.sort()
+}
+
+/// Brings the book in step with one applied configuration change: `context`
+/// is the change's context bytes and `conf` the configuration it left.
+///
+/// Addresses named in the context are taken for the ids `conf` names. An id
+/// `conf` names that has no entry yet gets an empty address. An entry whose
+/// id `conf` no longer names is dropped and the id noted as removed; an id
+/// that comes back is no longer noted.
+pub fn Book.apply(mut b: Book, context: [u8], conf: pact.pb.ConfState) {
+    if decode_context(context) is .Some(named) {
+        for m in named {
+            if conf_names(conf, m.id) { b.set(m.id, m.address) }
+        }
+    }
+    for group in [conf.voters.view_of(), conf.learners.view_of(), conf.voters_outgoing.view_of(), conf.learners_next.view_of()] {
+        for id in group {
+            if !b.contains(id) { b.set(id, "") }
+        }
+    }
+    let kept: Vec<Member> = []
+    for m in b.members {
+        if conf_names(conf, m.id) { kept.push(m.clone()) } else { insert_sorted(mut b.removed, m.id) }
+    }
+    b.members = move kept
+    let gone: Vec<u64> = []
+    for id in b.removed {
+        if !conf_names(conf, id) { gone.push(id) }
+    }
+    b.removed = move gone
+}
+
+/// The book as bytes, for the snapshot: the number of members (4 bytes,
+/// big-endian), each as in a context, then the number of removed ids and
+/// the ids.
+pub fn Book.encode(b: Book) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(b.members.len().to_u32())
+    for m in b.members {
+        out.push_u64_be(m.id)
+        let n: u64 = std.num.min(m.address.len(), MAX_ADDRESS_BYTES)
+        out.push(n.to_u8())
+        out.push_bytes(std.bytes.of_str(m.address)[0..n])
+    }
+    out.push_u32_be(b.removed.len().to_u32())
+    for id in b.removed { out.push_u64_be(id) }
+    out
+}
+
+/// Reads [[Book.encode]]'s bytes, which must be all of `data`.
+pub fn Book.decode(data: [u8]) -> Option<Book> {
+    let b = Book {}
+    if data.len() < 4 { return .None }
+    let count: u64 = std.bytes.load_u32_be(data, 0).to_u64()
+    let at: u64 = 4
+    for _ in 0..count {
+        if at + 9 > data.len() { return .None }
+        let id: u64 = std.bytes.load_u64_be(data, at)
+        let n: u64 = data[at + 8].to_u64()
+        at += 9
+        if at + n > data.len() { return .None }
+        let address: str = match (try std.text.from_utf8_slice(data[at..at + n])) {
+            .Ok(s) => s,
+            .Err(_) => return .None,
+        }
+        at += n
+        b.members.push(Member { id, address })
+    }
+    if at + 4 > data.len() { return .None }
+    let gone: u64 = std.bytes.load_u32_be(data, at).to_u64()
+    at += 4
+    if at + gone * 8 != data.len() { return .None }
+    for _ in 0..gone {
+        b.removed.push(std.bytes.load_u64_be(data, at))
+        at += 8
+    }
+    .Some(b)
+}
+
+/// What the application's state machine adds for the runtime: reads. The
+/// loop calls it for a linearizable read once the node has applied far
+/// enough; it must not change the state.
+pub trait Query {
+    /// Answers `request` from the state as it is.
+    fn query(sm: Self, request: [u8]) -> Vec<u8>;
+}
+
+/// The state machine the node drives: the application's, and beside it the
+/// runtime's own replicated state, the address book. Its snapshot is
+/// `PRS1`, the length of the encoded book (4 bytes, big-endian), the book,
+/// then the application's snapshot.
+pub struct Machine<M> {
+    pub app: M
+    pub book: Book = Book {}
+    /// Grows whenever the book may have changed, so that the loop knows
+    /// when to look at the peer table. Not part of the state.
+    pub epoch: u64 = 0
+    /// Index of the last configuration change applied in this life of the
+    /// node; zero if none. Not part of the state.
+    pub changed_at: u64 = 0
+}
+
+pub fn Machine.new<M>(move app: M) -> Machine<M> { Machine { app: move app } }
+
+impl<M: pact.node.StateMachine> pact.node.StateMachine for Machine<M> {
+    fn apply(mut sm: Self, index: u64, term: u64, data: [u8]) -> Vec<u8> { sm.app.apply(index, term, data) }
+
+    fn skip(mut sm: Self, index: u64, term: u64) { sm.app.skip(index, term) }
+
+    fn snapshot(sm: Self) -> Vec<u8> {
+        let book: Vec<u8> = sm.book.encode()
+        let app: Vec<u8> = sm.app.snapshot()
+        let out: Vec<u8> = Vec.with_capacity(8 + book.len() + app.len())
+        out.push_bytes(SNAPSHOT_MAGIC)
+        out.push_u32_be(book.len().to_u32())
+        out.push_bytes(book)
+        out.push_bytes(app)
+        out
+    }
+
+    fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool {
+        if data.len() < 8 || !data[0..4].eq(SNAPSHOT_MAGIC) { return false }
+        let n: u64 = std.bytes.load_u32_be(data, 4).to_u64()
+        if 8 + n > data.len() { return false }
+        let .Some(book) = Book.decode(data[8..8 + n]) else { return false }
+        if !sm.app.restore(index, term, data[8 + n..]) { return false }
+        sm.book = move book
+        sm.epoch += 1
+        true
+    }
+
+    fn conf_change(mut sm: Self, index: u64, term: u64, change: pact.pb.ConfChangeI, conf: pact.pb.ConfState) {
+        match change {
+            .V1(c) => sm.book.apply(c.context(), conf),
+            .V2(c) => sm.book.apply(c.context(), conf),
+        }
+        sm.epoch += 1
+        sm.changed_at = index
+        sm.app.conf_change(index, term, change, conf)
+    }
+}

@@ -1,0 +1,1086 @@
+/// The node runtime: one event loop per node, between the node driver
+/// (`pact.node`) and a transport (`pact.net`).
+///
+/// A [[Runtime]] owns the driver; nothing else touches it. Each [[Runtime.turn]]
+/// takes one batch of inputs and handles it:
+///
+/// 1. the transport's events: received messages go to `Node.step`,
+///    `Unreachable` to `report_unreachable`, snapshot outcomes to
+///    `report_snapshot`;
+/// 2. the clock: one `Node.tick` per tick interval that has passed;
+/// 3. the requests that are waiting in the [[Port]], up to
+///    `Config.max_batch`: proposals are appended to the log, reads ask for
+///    a read index, and so on;
+/// 4. one `Node.advance_ready`, which persists everything the batch
+///    produced in one synced write per `Ready`, and only then
+/// 5. the outgoing messages are handed to the transport, after the peer
+///    table has been brought in step with the configuration that was just
+///    applied;
+/// 6. the requests whose outcome is now known are answered.
+///
+/// [[Runtime.run]] is that in a loop with a sleep in between; [[serve]] is
+/// the whole life of a node on the network transport. `docs/runtime.md`
+/// describes the contract.
+namespace pact.runtime
+
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// Ticks made up in one turn when the loop has fallen behind the clock.
+/// More than that are dropped: a node that was held up (a slow write) must
+/// not take the time it lost for silence from its leader.
+priv const MAX_TICKS_PER_TURN: u64 = 2
+
+/// The settings of a runtime.
+pub struct Config {
+    /// The cluster this node belongs to: the transport refuses peers of any
+    /// other, and a data directory of another is refused at start.
+    pub cluster_id: u64
+    /// This node's Raft id. Not zero, and never used for another node.
+    pub id: u64
+    /// The length of one Raft tick, in milliseconds.
+    pub tick_ms: u64 = 100
+    /// Ticks without a leader before a follower stands for election.
+    pub election_ticks: u64 = 10
+    /// Ticks between a leader's heartbeats.
+    pub heartbeat_ticks: u64 = 1
+    pub pre_vote: bool = true
+    pub check_quorum: bool = true
+    /// Requests taken from the queue per turn. They share one write.
+    pub max_batch: u64 = 1024
+    /// The largest command accepted. An entry must fit one transport
+    /// message (4 MiB with its framing).
+    pub max_command_bytes: u64 = 1_048_576
+    /// Raft's `max_size_per_msg`: bytes of entries per append message, and
+    /// per batch of committed entries.
+    pub max_append_bytes: u64 = 1_048_576
+    /// Raft's `max_inflight_msgs`.
+    pub max_inflight: u64 = 256
+    /// Raft's `max_uncommitted_entries_size`: how many bytes of commands a
+    /// leader holds that are not committed yet. Beyond it a proposal is
+    /// refused as `Busy`. This is what bounds the log, and the requests
+    /// waiting on it, of a leader that cannot reach a quorum. Zero is no
+    /// limit.
+    pub max_uncommitted_bytes: u64 = 67_108_864
+    /// The driver's snapshot policy: see `pact.node.Options`.
+    pub snapshot_every: u64 = 10000
+    pub keep_entries: u64 = 5000
+    /// The most members the cluster may have.
+    pub max_members: u64 = 12
+    /// Ticks a peer stays in the transport's table after the configuration
+    /// dropped it, so that the last messages for it (the commit index that
+    /// tells it of its own removal) still leave.
+    pub linger_ticks: u64 = 10
+    /// Ticks after which a read that has no read index yet asks again. The
+    /// request for one is a message like any other: it is lost with its
+    /// connection, and dropped by a leader that loses its place.
+    pub read_retry_ticks: u64 = 5
+    /// A pump moves the transport's events to the port ([[pump]]); the loop
+    /// then does not poll the transport itself. [[serve]] sets this.
+    pub pumped: bool = false
+    /// Without a pump: the longest sleep between two looks at the
+    /// transport, in milliseconds.
+    pub poll_ms: u64 = 1
+    /// Seeds the election timeouts and the transport's reconnection delays.
+    pub seed: u64 = 0
+    pub store: pact.store.Options = pact.store.Options {}
+    /// The network transport's settings, for [[serve]]. `cluster_id` and
+    /// `id` are taken from here, not from there.
+    pub net: Option<pact.net.Config> = .None
+    /// How long a pump waits in one go before it looks for the end of the
+    /// loop, in milliseconds.
+    pub pump_slice_ms: u64 = 50
+}
+
+/// How a node starts.
+pub enum Start {
+    /// A new cluster with these first members, this node among them. Every
+    /// first member must be given the same list. Ignored once the data
+    /// directory holds a node: then this is a restart.
+    New { members: Vec<Member> }
+    /// A new, empty node that a membership change has added or will add to
+    /// an existing cluster. `peers` are members to answer to until the node
+    /// has learned the real list from the log: at least the leader, best
+    /// all of them. Once the data directory holds the node's own addition,
+    /// the list is no longer used.
+    Join { peers: Vec<Member> }
+    /// An existing node, from its data directory alone. Refused when the
+    /// directory holds no node.
+    Restart
+}
+
+/// Why a runtime did not start.
+@derive(Eq)
+pub enum Error {
+    /// The settings or the member list make no sense.
+    Config { what: str }
+    /// The data directory belongs to another node or another cluster.
+    WrongIdentity { cluster_id: u64, id: u64 }
+    /// `Start.Restart`, but the data directory holds no node.
+    NoData
+    /// The identity file is damaged or could not be read or written.
+    Identity { what: str }
+    /// The driver did not open: the store is locked by another process,
+    /// damaged, or failed.
+    Node(pact.node.Error)
+}
+
+/// How a loop ended.
+@derive(Copy, Eq)
+pub enum Exit {
+    /// A stop request. The store was closed in order.
+    Stopped
+    /// The driver failed: a store error, a snapshot or an entry that could
+    /// not be applied. The process must restart the node from its
+    /// directory.
+    Failed(pact.node.Failure)
+}
+
+/// Counters of a runtime, since it was opened.
+@derive(Copy, Eq)
+pub struct Stats {
+    pub turns: u64 = 0
+    pub ticks: u64 = 0
+    /// Ticks dropped because the loop had fallen too far behind.
+    pub ticks_skipped: u64 = 0
+    /// Transport events handled.
+    pub events: u64 = 0
+    /// Messages dropped because their sender has been removed.
+    pub from_removed: u64 = 0
+    /// Messages handed to the transport.
+    pub sent: u64 = 0
+    /// Requests taken from the queue.
+    pub requests: u64 = 0
+    /// Commands and membership changes appended to the log here.
+    pub proposals: u64 = 0
+    /// Turns that appended at least one of them.
+    pub batches: u64 = 0
+    /// Answers given, by kind.
+    pub applied: u64 = 0
+    pub reads: u64 = 0
+    pub not_leader: u64 = 0
+    pub lost: u64 = 0
+    pub unknown: u64 = 0
+    pub timed_out: u64 = 0
+    pub shutting_down: u64 = 0
+    pub refused: u64 = 0
+    /// Changes made to the transport's peer table.
+    pub peers_added: u64 = 0
+    pub peers_updated: u64 = 0
+    pub peers_removed: u64 = 0
+}
+
+/// A node as its runtime sees it.
+pub struct Status {
+    pub node: pact.node.Status
+    /// The members and their addresses, as of the applied index.
+    pub members: Vec<Member>
+    /// The peers the transport has been told, lingering ones included.
+    pub peers: Vec<Member>
+    /// This node has applied its own removal.
+    pub removed: bool
+    /// The leader's address; empty if there is no leader or it is not known.
+    pub leader_address: str
+    /// Requests taken and not yet answered.
+    pub waiting: u64
+    /// How many times this node has been started on its directory.
+    pub boots: u64
+    /// The driver's counters: among them `writes`, the synced batches, and
+    /// `installs`, the snapshots taken over from a leader.
+    pub driver: pact.node.Stats
+    pub stats: Stats
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.id == 0 { fail Error.Config { what: "id must not be zero" } }
+    if c.tick_ms == 0 { fail Error.Config { what: "tick_ms must not be zero" } }
+    if c.heartbeat_ticks == 0 || c.election_ticks <= c.heartbeat_ticks {
+        fail Error.Config { what: "election_ticks must be greater than heartbeat_ticks, and neither zero" }
+    }
+    if c.max_batch == 0 { fail Error.Config { what: "max_batch must not be zero" } }
+    if c.max_command_bytes == 0 || c.max_command_bytes > 4_000_000 {
+        fail Error.Config { what: "max_command_bytes must be between 1 and 4000000" }
+    }
+    if c.max_append_bytes > 4_000_000 { fail Error.Config { what: "max_append_bytes must be at most 4000000" } }
+    if c.max_inflight == 0 { fail Error.Config { what: "max_inflight must not be zero" } }
+    if c.read_retry_ticks == 0 { fail Error.Config { what: "read_retry_ticks must not be zero" } }
+    if c.max_members == 0 { fail Error.Config { what: "max_members must not be zero" } }
+    if c.poll_ms == 0 || c.pump_slice_ms == 0 { fail Error.Config { what: "poll_ms and pump_slice_ms must not be zero" } }
+}
+
+/// The transport settings [[serve]] uses: `Config.net` or the defaults,
+/// with this node's cluster and id and room for `max_members` peers and a
+/// few that linger.
+pub fn Config.transport(c: Config) -> pact.net.Config {
+    let n: pact.net.Config = c.net ?? pact.net.Config.new(c.cluster_id, c.id)
+    n.cluster_id = c.cluster_id
+    n.id = c.id
+    if c.net is .None { n.seed = c.seed }
+    if n.max_peers < c.max_members + 4 { n.max_peers = c.max_members + 4 }
+    n
+}
+
+/// Whether `address` is a `host:port` the book can hold.
+pub fn valid_address(address: str) -> bool {
+    if address.len() == 0 || address.len() > MAX_ADDRESS_BYTES { return false }
+    (try pact.net.HostPort.parse(address)) is .Ok(_)
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+
+/// Who a data directory belongs to, and how often it has been started.
+@derive(Copy, Eq)
+pub struct Identity {
+    pub cluster_id: u64
+    pub id: u64
+    /// Starts so far. Part of every read request's name, so that a request
+    /// of this life is never answered by a reply to an earlier one.
+    pub boots: u64
+}
+
+priv const IDENTITY_MAGIC: [u8; 4] = b"PID1"
+priv const IDENTITY_BYTES: u64 = 32
+
+/// The file in a data directory that says whose it is.
+pub fn identity_path(dir: str) -> str { std.path.join(dir, "identity") }
+
+/// Reads the identity of `dir`: `.None` when the directory has none yet.
+pub fn read_identity(dir: str) -> Option<Identity> needs { std.sys.Fs } fails { Error } {
+    let path = identity_path(dir)
+    let there: bool = try { std.sys.Fs.exists(path)? } catch { e => fail Error.Identity { what: "cannot look for $path: ${e.kind}" } }
+    if !there { return .None }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => fail Error.Identity { what: "cannot read $path: ${e.kind}" } }
+    if bytes.len() != IDENTITY_BYTES || !bytes[0..4].eq(IDENTITY_MAGIC) { fail Error.Identity { what: "$path is not an identity file" } }
+    if std.bytes.load_u32_be(bytes, 28) != std.hash.crc32c(bytes[0..28]) { fail Error.Identity { what: "$path is damaged" } }
+    .Some(Identity {
+        cluster_id: std.bytes.load_u64_be(bytes, 4),
+        id: std.bytes.load_u64_be(bytes, 12),
+        boots: std.bytes.load_u64_be(bytes, 20),
+    })
+}
+
+/// Writes the identity so that after a crash the file is the old one or the
+/// new one, whole: a temporary file, synced, renamed, the directory synced.
+priv fn write_identity(dir: str, who: Identity) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.with_capacity(IDENTITY_BYTES)
+    bytes.push_bytes(IDENTITY_MAGIC)
+    bytes.push_u64_be(who.cluster_id)
+    bytes.push_u64_be(who.id)
+    bytes.push_u64_be(who.boots)
+    bytes.push_u32_be(std.hash.crc32c(bytes[0..28]))
+    let path = identity_path(dir)
+    let tmp = "${path}.tmp"
+    {
+        let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.rename(tmp, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+// ---------------------------------------------------------------------------
+// The runtime
+
+/// What a request that has been started is waiting for.
+priv enum Waiting {
+    /// An entry appended here at this position: applied, lost or unknown.
+    Proposal { index: u64, term: u64 }
+    /// A read index for request `seq`, then the applied index to reach it.
+    Read { seq: u64, query: Vec<u8> }
+    /// `to` to become leader.
+    Transfer { to: u64 }
+}
+
+priv linear struct Waiter {
+    deadline: u64
+    /// The tick at which a read last asked for its read index.
+    asked: u64
+    what: Waiting
+    reply: std.sync.Sink<Answer>
+}
+
+/// One node's event loop state. Linear: end it with [[Runtime.close]].
+///
+/// The same transport and the same port must be passed to every call for
+/// one runtime.
+pub linear struct Runtime<M: Discard + pact.node.StateMachine + Query> {
+    priv node: pact.node.Node<Machine<M>>
+    priv cfg: Config
+    priv boots: u64
+    priv tick_ns: u64
+    /// When the next tick is due: a reading of the clock.
+    priv next_tick: u64
+    priv ticks: u64 = 0
+    priv out: pact.node.Output = pact.node.Output {}
+    priv waiting: Vec<Waiter>
+    /// What the transport has been told.
+    priv peers: Vec<Member> = []
+    /// Addresses given at start, used until the book names this node.
+    priv seeds: Vec<Member> = []
+    /// Peers the configuration dropped, with the tick at which the
+    /// transport is to forget them.
+    priv leaving: Vec<(u64, u64)> = []
+    /// `Machine.epoch` when the peer table was last brought in step.
+    priv epoch_seen: u64 = std.u64.MAX
+    priv read_seq: u64 = 0
+    priv removed: bool = false
+    priv exit: Option<Exit> = .None
+    priv released: bool = false
+    priv stats: Stats = Stats {}
+}
+
+priv fn sorted_members(members: [Member]) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for m in members { out.push(m.clone()) }
+    out.sort_by { x, y => x.id.cmp(y.id) }
+    out
+}
+
+priv fn check_members(members: [Member], what: str) fails { Error } {
+    for i in 0..members.len() {
+        if members[i].id == 0 { fail Error.Config { what: "$what: a member has id zero" } }
+        if !valid_address(members[i].address) { fail Error.Config { what: "$what: '${members[i].address}' is not host:port" } }
+        if i > 0 && members[i - 1].id == members[i].id { fail Error.Config { what: "$what: id ${members[i].id} is named twice" } }
+    }
+}
+
+/// Opens the node in `dir` and makes its runtime. Nothing runs yet.
+///
+/// The data directory is claimed for `(cluster_id, id)` the first time and
+/// checked against them ever after; the store's own lock keeps a second
+/// process out. `app` must be in its initial state: it is restored from the
+/// stored snapshot and the log.
+pub fn Runtime.open<M: pact.node.StateMachine + Query>(dir: str, config: Config, start: Start, move app: M) -> Runtime<M>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    config.validate()?
+    let first: Vec<Member> = match start {
+        .New { members } => sorted_members(members),
+        _ => [],
+    }
+    let seeds: Vec<Member> = match start {
+        .New { members } => sorted_members(members),
+        .Join { peers } => sorted_members(peers),
+        .Restart => [],
+    }
+    check_members(seeds, "start")?
+    if start is .New { .. } {
+        if first.len() == 0 { fail Error.Config { what: "a new cluster needs at least one member" } }
+        if first.len() > config.max_members { fail Error.Config { what: "more first members than max_members" } }
+        let me: bool = false
+        for m in first {
+            if m.id == config.id { me = true }
+        }
+        if !me { fail Error.Config { what: "this node is not among the first members" } }
+    }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail Error.Identity { what: "cannot make $dir: ${e.kind}" } }
+    // Whose directory is it? Checked before anything in it is opened; a
+    // directory that is nobody's yet is claimed.
+    let boots: u64 = match read_identity(dir)? {
+        .Some(who) => {
+            if who.cluster_id != config.cluster_id || who.id != config.id { fail Error.WrongIdentity { cluster_id: who.cluster_id, id: who.id } }
+            who.boots + 1
+        },
+        .None => {
+            if start is .Restart { fail Error.NoData }
+            try { write_identity(dir, Identity { cluster_id: config.cluster_id, id: config.id, boots: 0 })? } catch {
+                e => fail Error.Identity { what: "cannot write ${identity_path(dir)}: ${e.kind}" },
+            }
+            1
+        },
+    }
+    let peers: Vec<u64> = []
+    let contexts: Vec<Vec<u8>> = []
+    for m in first {
+        peers.push(m.id)
+        contexts.push(encode_context([m.clone()]))
+    }
+    let options = pact.node.Options {
+        raft: pact.Config {
+            id: config.id,
+            election_tick: config.election_ticks,
+            heartbeat_tick: config.heartbeat_ticks,
+            max_size_per_msg: config.max_append_bytes,
+            max_inflight_msgs: config.max_inflight,
+            max_uncommitted_entries_size: config.max_uncommitted_bytes,
+            check_quorum: config.check_quorum,
+            pre_vote: config.pre_vote,
+            // A follower answers "not leader"; it does not pass a proposal on
+            // and leave its caller without an answer.
+            disable_proposal_forwarding: true,
+            // A leader that applies its own removal steps down at once.
+            step_down_on_removal: true,
+            seed: config.seed,
+        },
+        store: config.store,
+        peers, contexts,
+        snapshot_every: config.snapshot_every,
+        keep_entries: config.keep_entries,
+    }
+    let node = try { pact.node.Node.open(dir, options, Machine.new(move app))? } catch { e => fail Error.Node(e) }
+    // The store's lock is held now: this start counts.
+    let counted: Result<(), std.sys.IoError> = try write_identity(dir, Identity { cluster_id: config.cluster_id, id: config.id, boots })
+    if counted is .Err(e) {
+        pact.node.Node.close_quiet(move node)
+        fail Error.Identity { what: "cannot write ${identity_path(dir)}: ${e.kind}" }
+    }
+    let tick_ns: u64 = config.tick_ms * NS_PER_MS
+    Runtime {
+        node: move node,
+        cfg: config.clone(),
+        boots, tick_ns,
+        next_tick: std.sys.Clock.now() + tick_ns,
+        waiting: Vec.new_linear(),
+        seeds,
+    }
+}
+
+priv fn answer(move reply: std.sync.Sink<Answer>, move a: Answer) {
+    let _ = reply.try_send(a)
+    std.sync.Sink.release(move reply)
+}
+
+priv fn Runtime.count<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, a: Answer) {
+    match a {
+        .Applied { .. } => rt.stats.applied += 1,
+        .Read { .. } => rt.stats.reads += 1,
+        .NotLeader { .. } => rt.stats.not_leader += 1,
+        .Lost => rt.stats.lost += 1,
+        .Unknown => rt.stats.unknown += 1,
+        .TimedOut => rt.stats.timed_out += 1,
+        .ShuttingDown => rt.stats.shutting_down += 1,
+        .Refused(_) => rt.stats.refused += 1,
+        .Status(_) | .Done => (),
+    }
+}
+
+priv fn Runtime.reply<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, move to: std.sync.Sink<Answer>, move a: Answer) {
+    rt.count(a)
+    answer(move to, move a)
+}
+
+/// Notes a failure of the driver: the loop ends.
+priv fn Runtime.died<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, e: pact.node.Error) {
+    if rt.exit is .Some(_) { return }
+    if e is .Stopped(f) { rt.exit = .Some(Exit.Failed(f)) }
+}
+
+priv fn Runtime.book<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> view Book { rt.node.state_machine().book }
+
+priv fn Runtime.not_leader<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Answer {
+    let leader: u64 = rt.node.leader()
+    Answer.NotLeader { leader, address: rt.book().address(leader) }
+}
+
+/// The name of read request `seq`: this node, this life of it, the number.
+priv fn Runtime.read_ctx<M: pact.node.StateMachine + Query>(rt: Runtime<M>, seq: u64) -> Vec<u8> {
+    let ctx: Vec<u8> = Vec.with_capacity(24)
+    ctx.push_u64_be(rt.cfg.id)
+    ctx.push_u64_be(rt.boots)
+    ctx.push_u64_be(seq)
+    ctx
+}
+
+priv fn Runtime.on_event<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, move ev: pact.net.Event) {
+    rt.stats.events += 1
+    let done: Result<(), pact.node.Error> = match move ev {
+        .Received { msg } => {
+            // The transport does not know who is a member. A node that was
+            // removed, and has not heard of it, still stands for election
+            // with ever higher terms: it gets no hearing.
+            if rt.book().was_removed(msg.from()) {
+                rt.stats.from_removed += 1
+                .Ok(())
+            } else {
+                try rt.node.step(move msg)
+            }
+        },
+        .Unreachable { id } => try rt.node.report_unreachable(id),
+        .SnapshotStatus { id, ok } => try rt.node.report_snapshot(id, if ok { pact.SnapshotStatus.Finish } else { pact.SnapshotStatus.Failure }),
+    }
+    if done is .Err(e) { rt.died(e) }
+}
+
+priv fn member_index(members: [Member], id: u64) -> Option<u64> {
+    for i in 0..members.len() {
+        if members[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The peers the transport should know: every member with an address but
+/// this node; and, until the book names this node, the addresses given at
+/// start for ids the book does not have.
+priv fn Runtime.desired<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Vec<Member> {
+    let book: view Book = rt.book()
+    let out: Vec<Member> = []
+    for m in book.members {
+        if m.id != rt.cfg.id && m.address.len() > 0 { out.push(m.clone()) }
+    }
+    if !book.contains(rt.cfg.id) && !book.was_removed(rt.cfg.id) {
+        for s in rt.seeds {
+            if s.id != rt.cfg.id && member_index(out, s.id) is .None && !book.was_removed(s.id) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+/// Brings the transport's peer table in step with the book: new peers are
+/// added and moved ones re-addressed now, before the messages of this turn
+/// leave; dropped ones are forgotten `linger_ticks` later.
+priv fn Runtime.sync_peers<M: pact.node.StateMachine + Query, T: ?Discard + pact.net.Transport>(mut rt: Runtime<M>, t: T) {
+    rt.epoch_seen = rt.node.state_machine().epoch
+    rt.removed = rt.book().was_removed(rt.cfg.id)
+    let want: Vec<Member> = rt.desired()
+    for m in want {
+        match member_index(rt.peers, m.id) {
+            .None => {
+                pact.net.Transport.add_peer(t, m.id, m.address)
+                rt.peers.push(m.clone())
+                rt.stats.peers_added += 1
+            },
+            .Some(i) => {
+                if rt.peers[i].address != m.address {
+                    pact.net.Transport.update_peer(t, m.id, m.address)
+                    rt.peers[i].address = m.address.clone()
+                    rt.stats.peers_updated += 1
+                }
+            },
+        }
+    }
+    // A peer that is wanted again is not leaving.
+    let still: Vec<(u64, u64)> = []
+    for l in rt.leaving {
+        if member_index(want, l.0) is .None { still.push(l) }
+    }
+    rt.leaving = move still
+    for p in rt.peers {
+        if member_index(want, p.id) is .Some(_) { continue }
+        let noted: bool = false
+        for l in rt.leaving {
+            if l.0 == p.id { noted = true }
+        }
+        if !noted { rt.leaving.push((p.id, rt.ticks + rt.cfg.linger_ticks)) }
+    }
+}
+
+/// Forgets the peers whose time to linger is over.
+priv fn Runtime.reap<M: pact.node.StateMachine + Query, T: ?Discard + pact.net.Transport>(mut rt: Runtime<M>, t: T) {
+    if rt.leaving.len() == 0 { return }
+    let still: Vec<(u64, u64)> = []
+    for l in rt.leaving {
+        if l.1 > rt.ticks {
+            still.push(l)
+            continue
+        }
+        pact.net.Transport.remove_peer(t, l.0)
+        rt.stats.peers_removed += 1
+        let kept: Vec<Member> = []
+        for p in rt.peers {
+            if p.id != l.0 { kept.push(p.clone()) }
+        }
+        rt.peers = move kept
+    }
+    rt.leaving = move still
+}
+
+/// The configuration change a request asks for, or why it is refused.
+priv fn Runtime.build_change<M: pact.node.StateMachine + Query>(rt: Runtime<M>, change: Change) -> Result<pact.pb.ConfChangeI, Refusal> {
+    let book: view Book = rt.book()
+    let conf: pact.pb.ConfState = rt.node.status().conf
+    match change {
+        .AddVoter { id, address } => {
+            if id == 0 || book.was_removed(id) || !valid_address(address) { return .Err(.Invalid) }
+            if !book.contains(id) && book.members.len() >= rt.cfg.max_members { return .Err(.Invalid) }
+            .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(id), context: .Some(encode_context([Member { id, address: address.clone() }])) }))
+        },
+        .AddLearner { id, address } => {
+            // Adding a voter as a learner would demote it.
+            if id == 0 || book.was_removed(id) || !valid_address(address) || has_id(conf.voters, id) { return .Err(.Invalid) }
+            if !book.contains(id) && book.members.len() >= rt.cfg.max_members { return .Err(.Invalid) }
+            .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddLearnerNode), node_id: .Some(id), context: .Some(encode_context([Member { id, address: address.clone() }])) }))
+        },
+        .Promote { id } => {
+            if !has_id(conf.learners, id) { return .Err(.Invalid) }
+            .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(id) }))
+        },
+        .Remove { id } => {
+            if !book.contains(id) { return .Err(.Invalid) }
+            .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(id) }))
+        },
+        .Update { id, address } => {
+            if !book.contains(id) || !valid_address(address) { return .Err(.Invalid) }
+            .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeUpdateNode), node_id: .Some(id), context: .Some(encode_context([Member { id, address: address.clone() }])) }))
+        },
+        .Replace { old, id, address } => {
+            if id == 0 || id == old || book.contains(id) || book.was_removed(id) || !valid_address(address) || !has_id(conf.voters, old) { return .Err(.Invalid) }
+            .Ok(.V2(pact.pb.ConfChangeV2 {
+                changes: [
+                    pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeAddNode), node_id: .Some(id) },
+                    pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(old) },
+                ],
+                context: .Some(encode_context([Member { id, address: address.clone() }])),
+            }))
+        },
+    }
+}
+
+/// What the driver said to a proposal: a place in the log to wait for, or
+/// the answer.
+priv fn Runtime.proposed<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, got: Result<pact.node.Proposed, pact.node.Error>) -> Result<Waiting, Answer> {
+    match got {
+        .Ok(.Appended { index, term }) => {
+            rt.stats.proposals += 1
+            .Ok(.Proposal { index, term })
+        },
+        // Not appended, and with forwarding off not sent anywhere either.
+        .Ok(.Forwarded { .. }) => .Err(rt.not_leader()),
+        .Err(.Dropped) => .Err(if rt.node.is_leader() { Answer.Refused(.Busy) } else { rt.not_leader() }),
+        .Err(.ConfChangeRefused) => .Err(Answer.Refused(.ChangeRefused)),
+        .Err(e) => {
+            rt.died(e)
+            .Err(Answer.ShuttingDown)
+        },
+    }
+}
+
+/// Starts one request: answers it at once, or notes what it waits for.
+priv fn Runtime.on_call<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, move call: Call, now: u64) needs { std.sys.Fs } {
+    let Call { request, deadline, reply } = move call
+    rt.stats.requests += 1
+    if rt.exit is .Some(_) {
+        rt.reply(move reply, Answer.ShuttingDown)
+        return
+    }
+    if deadline <= now {
+        rt.reply(move reply, Answer.TimedOut)
+        return
+    }
+    let started: Result<Waiting, Answer> = match request {
+        .Status => .Err(Answer.Status(rt.status())),
+        .Stop => {
+            rt.exit = .Some(Exit.Stopped)
+            .Err(Answer.Done)
+        },
+        .Snapshot => match (try rt.node.snapshot()) {
+            .Ok(_) => .Err(Answer.Done),
+            .Err(e) => {
+                rt.died(e)
+                .Err(Answer.ShuttingDown)
+            },
+        },
+        .Propose { data } => {
+            if rt.removed {
+                .Err(Answer.Refused(.Removed))
+            } else if data.len() == 0 {
+                .Err(Answer.Refused(.Invalid))
+            } else if data.len() > rt.cfg.max_command_bytes {
+                .Err(Answer.Refused(.TooLarge))
+            } else if !rt.node.is_leader() {
+                .Err(rt.not_leader())
+            } else {
+                let got = try rt.node.propose(data)
+                rt.proposed(got)
+            }
+        },
+        .Change(change) => {
+            if rt.removed {
+                .Err(Answer.Refused(.Removed))
+            } else if !rt.node.is_leader() {
+                .Err(rt.not_leader())
+            } else {
+                match rt.build_change(change) {
+                    .Err(why) => .Err(Answer.Refused(why)),
+                    .Ok(cc) => {
+                        let got = try rt.node.propose_conf_change(cc)
+                        rt.proposed(got)
+                    },
+                }
+            }
+        },
+        .Read { query } => {
+            if rt.removed {
+                .Err(Answer.Refused(.Removed))
+            } else if rt.node.leader() == 0 {
+                .Err(rt.not_leader())
+            } else {
+                rt.read_seq += 1
+                let seq: u64 = rt.read_seq
+                match (try rt.node.read_index(rt.read_ctx(seq))) {
+                    .Ok(_) => .Ok(.Read { seq, query: query.clone() }),
+                    // Not a member yet: nobody to ask.
+                    .Err(.Dropped) => .Err(rt.not_leader()),
+                    .Err(e) => {
+                        rt.died(e)
+                        .Err(Answer.ShuttingDown)
+                    },
+                }
+            }
+        },
+        .Transfer { to } => {
+            if rt.removed {
+                .Err(Answer.Refused(.Removed))
+            } else if !rt.node.is_leader() {
+                .Err(rt.not_leader())
+            } else if to == rt.cfg.id {
+                .Err(Answer.Done)
+            } else if !has_id(rt.node.status().conf.voters, to) {
+                .Err(Answer.Refused(.Invalid))
+            } else {
+                match (try rt.node.transfer_leader(to)) {
+                    .Ok(_) => .Ok(.Transfer { to }),
+                    .Err(e) => {
+                        rt.died(e)
+                        .Err(Answer.ShuttingDown)
+                    },
+                }
+            }
+        },
+    }
+    match move started {
+        .Ok(what) => rt.waiting.push_linear(Waiter { deadline, asked: rt.ticks, what, reply }),
+        .Err(a) => rt.reply(move reply, move a),
+    }
+}
+
+/// Asks again for the read index of every read that has waited
+/// `read_retry_ticks` for one. The name of the request is the same, so
+/// whichever answer comes first serves.
+priv fn Runtime.retry_reads<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>) {
+    if rt.waiting.len() == 0 || rt.node.leader() == 0 || rt.removed { return }
+    let again: Vec<u64> = []
+    for i in 0..rt.waiting.len() {
+        if rt.waiting[i].what is .Read { seq, .. } && rt.ticks >= rt.waiting[i].asked + rt.cfg.read_retry_ticks {
+            again.push(seq)
+            rt.waiting[i].asked = rt.ticks
+        }
+    }
+    for seq in again {
+        match (try rt.node.read_index(rt.read_ctx(seq))) {
+            .Ok(_) | .Err(.Dropped) => (),
+            .Err(e) => rt.died(e),
+        }
+    }
+}
+
+/// The entry applied at `index` in this turn, if any.
+priv fn applied_at(applied: [pact.node.Applied], index: u64) -> Option<u64> {
+    if applied.len() == 0 { return .None }
+    let first: u64 = applied[0].index
+    // They are consecutive unless a snapshot was installed in between.
+    if index >= first && index - first < applied.len() && applied[index - first].index == index { return .Some(index - first) }
+    for i in 0..applied.len() {
+        if applied[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_position(ps: [pact.node.Position], index: u64, term: u64) -> bool {
+    for p in ps {
+        if p.index == index && p.term == term { return true }
+    }
+    false
+}
+
+/// The answer to a waiting request, if this turn brought one.
+priv fn Runtime.verdict<M: pact.node.StateMachine + Query>(rt: Runtime<M>, w: Waiter, now: u64) -> Option<Answer> {
+    match w.what {
+        .Proposal { index, term } => {
+            if applied_at(rt.out.applied, index) is .Some(i) {
+                let a = rt.out.applied[i]
+                if a.local && a.term == term { return .Some(Answer.Applied { index, term, result: a.result.clone() }) }
+            }
+            if has_position(rt.out.lost, index, term) { return .Some(Answer.Lost) }
+            if has_position(rt.out.unknown, index, term) { return .Some(Answer.Unknown) }
+        },
+        .Read { seq, query } => {
+            for r in rt.out.reads {
+                if r.ctx.len() == 24 && std.bytes.load_u64_be(r.ctx, 0) == rt.cfg.id && std.bytes.load_u64_be(r.ctx, 8) == rt.boots
+                    && std.bytes.load_u64_be(r.ctx, 16) == seq {
+                    return .Some(Answer.Read { index: r.index, result: rt.node.state_machine().app.query(query) })
+                }
+            }
+            if rt.removed { return .Some(Answer.Refused(.Removed)) }
+        },
+        .Transfer { to } => {
+            if rt.node.leader() == to && !rt.node.is_leader() { return .Some(Answer.Done) }
+            if rt.removed { return .Some(Answer.Refused(.Removed)) }
+        },
+    }
+    if w.deadline <= now { return .Some(Answer.TimedOut) }
+    .None
+}
+
+/// Answers every waiting request whose outcome is known now.
+priv fn Runtime.settle<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, now: u64) {
+    if rt.waiting.len() == 0 { return }
+    let old: Vec<Waiter> = std.mem.replace(mut rt.waiting, Vec.new_linear())
+    for w in move old {
+        match rt.verdict(w, now) {
+            .Some(a) => {
+                let Waiter { deadline: _, asked: _, what: _, reply } = move w
+                rt.reply(move reply, move a)
+            },
+            .None => rt.waiting.push_linear(move w),
+        }
+    }
+}
+
+/// Persists and applies what the inputs of this turn produced, sends the
+/// messages, and answers what can be answered.
+priv fn Runtime.advance<M: pact.node.StateMachine + Query, T: ?Discard + pact.net.Transport>(mut rt: Runtime<M>, t: T, now: u64) needs { std.sys.Fs } {
+    rt.out.clear()
+    match (try rt.node.advance_ready(mut rt.out)) {
+        .Ok(_) => (),
+        .Err(e) => {
+            // Nothing of the failed write is sent or answered.
+            rt.died(e)
+            return
+        },
+    }
+    // Members first: a change applied in this turn may have added the peer
+    // that some of these messages are for.
+    if rt.node.state_machine().epoch != rt.epoch_seen { rt.sync_peers(t) }
+    if rt.out.messages.len() > 0 {
+        let msgs: Vec<pact.pb.Message> = std.mem.take(mut rt.out.messages)
+        rt.stats.sent += msgs.len()
+        pact.net.Transport.send(t, move msgs)
+    }
+    // A membership change is made durable at once: what a node knows of the
+    // configuration after a restart is what it had applied and synced
+    // (docs/node.md, "Removing a node").
+    let changed: bool = false
+    for a in rt.out.applied {
+        if a.kind is .ConfChange { changed = true }
+    }
+    if changed {
+        if (try rt.node.sync()) is .Err(e) {
+            rt.died(e)
+            return
+        }
+    }
+    rt.settle(now)
+}
+
+/// One turn of the loop: takes what has arrived (transport events, clock
+/// ticks, requests), handles it as one batch, and answers what can be
+/// answered. Never blocks. False once the loop has ended: call
+/// [[Runtime.close]].
+pub fn Runtime.turn<M: pact.node.StateMachine + Query, T: ?Discard + pact.net.Transport>(mut rt: Runtime<M>, t: T, port: Port) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    if rt.exit is .Some(_) { return false }
+    let now: u64 = std.sys.Clock.now()
+    rt.stats.turns += 1
+    if rt.epoch_seen == std.u64.MAX { rt.sync_peers(t) }
+
+    // 1. What the transport brought.
+    let events: Vec<pact.net.Event> = []
+    let _ = port.events.drain(mut events)
+    if !rt.cfg.pumped { let _ = pact.net.Transport.poll(t, mut events) }
+    for ev in move events { rt.on_event(move ev) }
+
+    // 2. The clock. After the messages: a heartbeat that was waiting is
+    //    seen before the ticks that would have missed it.
+    let due: u64 = 0
+    while now >= rt.next_tick && due < MAX_TICKS_PER_TURN {
+        if (try rt.node.tick()) is .Err(e) { rt.died(e) }
+        rt.ticks += 1
+        rt.stats.ticks += 1
+        rt.next_tick += rt.tick_ns
+        due += 1
+    }
+    if now >= rt.next_tick {
+        let missed: u64 = (now - rt.next_tick) / rt.tick_ns + 1
+        rt.stats.ticks_skipped += missed
+        rt.next_tick += missed * rt.tick_ns
+    }
+    if due > 0 {
+        rt.reap(t)
+        rt.retry_reads()
+    }
+
+    // 3. Requests: everything taken here shares the write below.
+    let before: u64 = rt.stats.proposals
+    let taken: u64 = 0
+    while taken < rt.cfg.max_batch {
+        match move port.calls.try_recv() {
+            .Ok(call) => {
+                rt.on_call(move call, now)
+                taken += 1
+            },
+            .Err(_) => break,
+        }
+    }
+    if rt.stats.proposals > before { rt.stats.batches += 1 }
+    // More may be waiting: do not sleep on them.
+    if taken == rt.cfg.max_batch { port.ring() }
+
+    // 4 to 6. Persist, send, apply, answer.
+    rt.advance(t, now)
+    rt.exit is .None
+}
+
+/// Runs the loop until a stop request or a failure of the driver. Sleeps
+/// between turns until the next tick is due, a request arrives or a pump
+/// brings transport events; without a pump, at most `poll_ms`.
+pub fn Runtime.run<M: pact.node.StateMachine + Query, T: ?Discard + pact.net.Transport>(mut rt: Runtime<M>, t: T, port: Port)
+    needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        if !rt.turn(t, port) { break }
+        let now: u64 = std.sys.Clock.now()
+        let wait: u64 = if rt.next_tick > now { rt.next_tick - now } else { 0 }
+        if !rt.cfg.pumped && wait > rt.cfg.poll_ms * NS_PER_MS { wait = rt.cfg.poll_ms * NS_PER_MS }
+        if wait > 0 { port.wait(wait) }
+    }
+}
+
+/// Ends the life of the port and answers every request that has none yet:
+/// a proposal that was appended is `Unknown` (it may still be committed by
+/// the others), everything else `ShuttingDown`. Called by
+/// [[Runtime.close]]; may be called before it, to answer early.
+pub fn Runtime.release<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, port: Port) {
+    reach(port, 1)
+    std.sync.Channel.close(port.calls)
+    loop {
+        match move port.calls.try_recv() {
+            .Ok(call) => {
+                let Call { request: _, deadline: _, reply } = move call
+                rt.stats.requests += 1
+                rt.reply(move reply, Answer.ShuttingDown)
+            },
+            .Err(_) => break,
+        }
+    }
+    let old: Vec<Waiter> = std.mem.replace(mut rt.waiting, Vec.new_linear())
+    for w in move old {
+        let Waiter { deadline: _, asked: _, what, reply } = move w
+        let a: Answer = if what is .Proposal { .. } { Answer.Unknown } else { Answer.ShuttingDown }
+        rt.reply(move reply, move a)
+    }
+    rt.released = true
+}
+
+/// Ends the runtime: answers what is unanswered, makes a held-back commit
+/// index durable and closes the store. Answers how the loop ended; a
+/// failure to close is a failure.
+pub fn Runtime.close<M: pact.node.StateMachine + Query>(move rt: Runtime<M>, port: Port) -> Exit needs { std.sys.Fs } {
+    let r = move rt
+    r.release(port)
+    let Runtime { node, waiting, exit, .. } = move r
+    for w in move waiting {
+        let Waiter { deadline: _, asked: _, what: _, reply } = move w
+        answer(move reply, Answer.ShuttingDown)
+    }
+    let failed: Option<pact.node.Failure> = node.failure()
+    let closed: Result<(), pact.node.Error> = try pact.node.Node.close(move node)
+    reach(port, 3)
+    if failed is .Some(f) { return Exit.Failed(f) }
+    if exit is .Some(.Failed(f)) { return Exit.Failed(f) }
+    match closed {
+        .Err(.Stopped(f)) => Exit.Failed(f),
+        _ => Exit.Stopped,
+    }
+}
+
+/// The node, for whoever shares the loop's task: tests, above all.
+pub fn Runtime.node<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> view pact.node.Node<Machine<M>> { rt.node }
+
+/// The application's state machine. Only the loop's own task may look.
+pub fn Runtime.app<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> view M { rt.node.state_machine().app }
+
+/// The peers the transport has been told.
+pub fn Runtime.peers<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Vec<Member> { rt.peers.clone() }
+
+pub fn Runtime.stats<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Stats { rt.stats }
+
+/// Why the loop ended, once it has.
+pub fn Runtime.exit<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Option<Exit> { rt.exit }
+
+pub fn Runtime.status<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Status {
+    let book: view Book = rt.book()
+    let node: pact.node.Status = rt.node.status()
+    let leader_address: str = book.address(node.leader)
+    Status {
+        node,
+        members: book.members.clone(),
+        peers: rt.peers.clone(),
+        removed: rt.removed,
+        leader_address,
+        waiting: rt.waiting.len(),
+        boots: rt.boots,
+        driver: rt.node.stats(),
+        stats: rt.stats,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On the network transport
+
+/// Moves the network transport's events to `port` and wakes the loop, until
+/// the port is shut. Runs on a task of its own beside [[Runtime.run]], so
+/// that the loop sleeps on one thing only.
+pub fn pump(t: pact.net.GrpcTransport, port: Port, slice_ms: u64) {
+    let batch: Vec<pact.net.Event> = []
+    loop {
+        if port.is_shut() { break }
+        if t.poll_wait(mut batch, slice_ms) == 0 { continue }
+        let got: Vec<pact.net.Event> = std.mem.take(mut batch)
+        for ev in move got { let _ = port.events.try_send(ev) }
+        port.ring()
+    }
+}
+
+/// Marks `port` as having no loop: its callers read `ShuttingDown`.
+priv fn abandon(port: Port) {
+    reach(port, 1)
+    std.sync.Channel.close(port.calls)
+    loop {
+        match move port.calls.try_recv() {
+            .Ok(call) => {
+                let Call { request: _, deadline: _, reply } = move call
+                answer(move reply, Answer.ShuttingDown)
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// The whole life of a node on the network transport: opens the node in
+/// `dir`, runs the transport on `listener` and the loop until a stop
+/// request or a failure, then answers what is unanswered, stops the
+/// transport and closes the store. The listener and the port stay the
+/// caller's: close both after this has returned.
+pub fn serve<M: pact.node.StateMachine + Query>(dir: str, config: Config, start: Start, move app: M, listener: pact.net.Listener, port: Port) -> Exit
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    fails { Error } {
+    let cfg: Config = config.clone()
+    cfg.pumped = true
+    let transport = try { pact.net.GrpcTransport.new(cfg.transport())? } catch {
+        pact.net.ConfigError { message } => {
+            abandon(port)
+            reach(port, 3)
+            fail Error.Config { what: message.clone() }
+        },
+    }
+    defer transport.close()
+    let rt = match (try Runtime.open(dir, cfg, start, move app)) {
+        .Ok(r) => r,
+        .Err(e) => {
+            abandon(port)
+            reach(port, 3)
+            fail e
+        },
+    }
+    scope {
+        let io = fork { transport.run(listener) }
+        let feed = fork { pump(transport, port, cfg.pump_slice_ms) }
+        rt.run(transport, port)
+        rt.release(port)
+        transport.stop()
+        std.tasks.Task.join_ok(move feed)
+        std.tasks.Task.join_ok(move io)
+    }
+    reach(port, 2)
+    rt.close(port)
+}

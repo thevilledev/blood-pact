@@ -52,6 +52,10 @@ State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 | A cluster of Blood nodes (core, store and driver) stays safe under crashes with power cuts, restarts, partitions, loss, duplication, reordering, clock skew and membership changes, and settles when the faults stop | `pkg/pact/testkit/cluster`: 256 seeds in the default run and 16,384 in the `slow` run, every "sometimes" site reached, planted bugs caught (`docs/node.md`) | shown in simulation; three upstream liveness hazards are stepped around and listed there |
 | The driver handles a `Ready` in etcd's order: persist, send, apply, advance | `pkg/pact/node` tests; the planted bug that sends first is caught | shown in simulation |
 | Reads through `read_index` and acknowledged writes are linearizable | the simulation's checker, with the applied log as witness (not a black-box history search) | shown in simulation |
+| Every request to a node's runtime gets exactly one answer, and `Applied` is said only for what was applied: a cut-off leader, a stopping node, a full queue, a failed disk and a node without a leader answer with a definite "no", `Unknown` or `TimedOut`, never a success | `-k "mem:"` in `pkg/pact/runtime`: 25 scenarios on whole nodes (runtime, driver, core, store) over the in-process transport, 8 seeds each (200 in CI); every acknowledged command is in every node's state exactly once; four planted bugs are each caught (`scripts/planted_runtime.sh`) | shown in simulation. See `docs/runtime.md` |
+| Members' addresses are replicated state: the transport's peer table follows the applied configuration through adds, removals, a replacement and a re-addressing; a new node is caught up by log or by snapshot; a node restarts with its directory and its own address alone | the same tests, with a recording transport for the order of the changes; the live test for restart and join | shown in simulation and on loopback |
+| Proposals that arrive together share one synced write | 200 proposals: 1 write at the leader and 1 at a follower; one by one, and with `max_batch` 1, a write each | shown in simulation (counted, not timed) |
+| Nodes built from the runtime, the driver, the store and the gRPC transport form a cluster: elect, commit under concurrent clients, lose and regain a node, take in a fourth by snapshot, stop without leaving a thread, socket or descriptor | `-k "live:"` in `pkg/pact/runtime`: four runtimes in one process on localhost sockets and real directories, 500 commands | shown on loopback, 190 runs in a row on the final code; one hang in 277 runs of an earlier version of the test is unexplained (`docs/runtime.md`). Not shown: whole nodes on the network simulator (Blood's `kv` does not run under the VM the simulator needs; only the runtime's pump is tested there), cut links between live nodes, several processes, real networks |
 | The KV server is linearizable | history checker over the sweep, and a real-process kill test (M6) | unproven |
 
 ## Interoperation
@@ -64,7 +68,7 @@ State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 
 These are deliberate and listed in `docs/design.md`:
 
-- No `Node` type with channels; the runtime is `pkg/pact/node` (M5).
+- No `Node` type with channels; the runtime is `pkg/pact/node` with `pkg/pact/runtime` (M5).
 - Where malformed input from a peer makes etcd panic, the port refuses the
   input instead (the hardening table in `docs/design.md`).
 - An invariant violation traps instead of panicking, and cannot be recovered.

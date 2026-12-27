@@ -78,6 +78,11 @@ jobs:
       - name: Cluster simulation, seeds 0 to 255
         run: blood test pkg/pact/testkit/ --seeds 0:256
 
+      # The node runtime on the in-process transport: every seeded test
+      # with 200 orders of turns and timings (docs/runtime.md).
+      - name: Node runtime, seeds 0 to 199
+        run: blood test pkg/pact/runtime/ -k "mem:" --seeds 0:200
+
   go:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

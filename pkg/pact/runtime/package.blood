@@ -1,0 +1,18 @@
+/// `pact.runtime`: one event loop per node. It joins the node driver
+/// (`pact.node`) to a transport (`pact.net`): ticks from the clock, messages
+/// in and out, requests from the rest of the process, and the peer table
+/// kept in step with the applied configuration.
+Package {
+    name: "pact.runtime"
+    version: "0.1.0"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pact", caps: [] }
+        Dep { name: "pact.pb", caps: [] }
+        Dep { name: "pact.store", caps: [.Fs] }
+        Dep { name: "pact.node", caps: [.Fs] }
+        Dep { name: "pact.net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

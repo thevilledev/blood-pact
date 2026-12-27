@@ -1,0 +1,902 @@
+/// The runtime on the in-process transport, the test clock and the
+/// simulated file system. Every test takes a seed: the order of the nodes'
+/// turns, the time between them and the election timeouts are drawn from
+/// it, and a failure repeats with `--seed`.
+namespace pact.runtime
+
+priv fn applied_index(a: Answer) -> u64 {
+    match a {
+        .Applied { index, .. } => index,
+        _ => 0,
+    }
+}
+
+/// The number a read answered with; `u64.MAX` if it is no read.
+priv fn read_number(a: Answer) -> u64 {
+    match a {
+        .Read { result, .. } => number_of(result),
+        _ => std.u64.MAX,
+    }
+}
+
+priv fn read_index(a: Answer) -> u64 {
+    match a {
+        .Read { index, .. } => index,
+        _ => 0,
+    }
+}
+
+priv fn is_not_leader(a: Answer, leader: u64) -> bool {
+    match a {
+        .NotLeader { leader: l, address: at } => l == leader && at == (if leader == 0 { "" } else { address(leader) }),
+        _ => false,
+    }
+}
+
+priv fn range(from: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(from + i) }
+    out
+}
+
+priv fn without(ids: [u64], id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in ids {
+        if x != id { out.push(x) }
+    }
+    out
+}
+
+priv fn read_of(cmd: u64) -> Request { Request.Read { query: command(cmd) } }
+
+test "mem: three nodes elect a leader and know each other's addresses" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        assert lead != 0
+        let _ = m.converge()
+        for id in 1u64..4 {
+            let s = m.status(id)
+            assert s.members == members([1, 2, 3])
+            assert s.node.leader == lead && s.leader_address == address(lead)
+            assert peer_ids(s.peers) == without([1, 2, 3], id)
+            assert !s.removed && s.boots == 1
+        }
+    }
+}
+
+test "mem: five nodes, clients at every node at once: the leader applies, the followers name the leader" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(5)?
+        let lead = m.elect()
+        let tally = Tally {}
+        let cmds = range(1, 60)
+        let answers = m.burst([1, 2, 3, 4, 5], cmds, 5000)
+        for i in 0..cmds.len() {
+            tally.note(cmds[i], answers[i])
+            if 1 + i % 5 == lead {
+                assert answers[i] is .Applied { .. }
+            } else {
+                assert is_not_leader(answers[i], lead)
+            }
+        }
+        assert tally.acked.len() == 12
+        let _ = m.converge()
+        m.check([1, 2, 3, 4, 5], tally)
+        assert m.ids_of(lead).len() == 12
+        // The state machine's answer came back with each: the count so far.
+        let counts: Vec<u64> = []
+        for a in answers {
+            if a is .Applied { result, .. } { counts.push(number_of(result)) }
+        }
+        assert counts == range(1, 12)
+    }
+}
+
+test "mem: a linearizable read at any node sees every write acknowledged before it" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        for round in 0u64..6 {
+            let wrote = m.propose(lead, 100 + round)
+            assert wrote is .Applied { .. }
+            // At once, before the followers have had a turn: each of them
+            // must wait for the write before it answers.
+            for id in 1u64..4 {
+                let r = m.call(id, read_of(100 + round), 5000)
+                assert read_number(r) == 1
+                assert read_index(r) >= applied_index(wrote)
+            }
+        }
+        assert read_number(m.call(2, read_of(999), 5000)) == 0
+        assert read_number(m.call(3, .Read { query: [] }, 5000)) == 6
+        let s = m.status(lead)
+        assert s.stats.reads == 6 || s.stats.reads == 7 || s.stats.reads == 8
+    }
+}
+
+test "mem: the leader stops, the others go on, it restarts from its directory and catches up" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        let first = range(1, 10)
+        let a1 = m.burst([lead], first, 5000)
+        for i in 0..first.len() { tally.note(first[i], a1[i]) }
+        assert m.stop(lead) == Exit.Stopped
+        let others = without([1, 2, 3], lead)
+        let lead2 = m.elect_among(others)
+        assert lead2 != lead
+        let second = range(100, 10)
+        let a2 = m.burst([lead2], second, 5000)
+        for i in 0..second.len() { tally.note(second[i], a2[i]) }
+        assert tally.acked.len() == 20
+        // Back, from nothing but the directory.
+        m.start(lead, Start.Restart)?
+        assert m.status(lead).boots == 2
+        let _ = m.converge()
+        m.check([1, 2, 3], tally)
+        assert peer_ids(m.status(lead).peers) == others
+        assert m.status(lead).node.leader == lead2
+        // And it serves again.
+        assert is_not_leader(m.propose(lead, 500), lead2)
+        assert read_number(m.call(lead, read_of(105), 5000)) == 1
+    }
+}
+
+test "mem: a leader cut off from the others answers no request as a success" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        for c in 1u64..6 { tally.note(c, m.propose(lead, c)) }
+        assert tally.acked.len() == 5
+        let others = without([1, 2, 3], lead)
+        for o in others { m.net.cut(lead, o) }
+        // Clients of the old leader, who do not know.
+        let short: Vec<Ticket> = Vec.new_linear()
+        let long: Vec<Ticket> = Vec.new_linear()
+        let reads: Vec<Ticket> = Vec.new_linear()
+        for c in 101u64..105 { short.push_linear(m.submit(lead, .Propose { data: command(c) }, 50)) }
+        for c in 201u64..205 { long.push_linear(m.submit(lead, .Propose { data: command(c) }, 600_000)) }
+        for _ in 0..2 { reads.push_linear(m.submit(lead, read_of(1), 2000)) }
+        // The others elect and go on.
+        let lead2 = m.elect_among(others)
+        assert lead2 != lead
+        for c in 301u64..306 { tally.note(c, m.propose(lead2, c)) }
+        assert tally.acked.len() == 10
+        // The short deadlines have passed while the old leader still held
+        // its entries.
+        let a_short = m.settle_all(move short)
+        for i in 0..a_short.len() {
+            assert a_short[i] is .TimedOut
+            tally.note(101 + i, a_short[i])
+        }
+        // It has lost its quorum and knows it.
+        for _ in 0..4000 {
+            if !m.hosts[m.at(lead)].rt.node().is_leader() { break }
+            m.step()
+        }
+        assert !m.hosts[m.at(lead)].rt.node().is_leader()
+        let late = m.propose(lead, 401)
+        assert is_not_leader(late, 0)
+        tally.note(401, late)
+        let a_reads = m.settle_all(move reads)
+        for r in a_reads { assert r is .TimedOut || r is .NotLeader { .. } }
+        let late_read = m.call(lead, read_of(1), 300)
+        assert late_read is .TimedOut || late_read is .NotLeader { .. }
+        // The cut ends. What the old leader held gives way to the others'
+        // entries, and its clients are told.
+        m.net.heal_all()
+        let a_long = m.settle_all(move long)
+        for i in 0..a_long.len() {
+            assert a_long[i] is .Lost || a_long[i] is .Unknown
+            tally.note(201 + i, a_long[i])
+        }
+        let _ = m.converge()
+        m.check([1, 2, 3], tally)
+        assert m.ids_of(lead).len() == 10
+        assert read_number(m.call(lead, read_of(303), 5000)) == 1
+        let s = m.status(lead)
+        assert s.stats.timed_out >= 4 && s.stats.lost + s.stats.unknown == 4
+    }
+}
+
+test "mem: a leader that cannot commit holds only so much: beyond the limit it is busy" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.max_uncommitted = 1000
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        tally.note(1, m.propose(lead, 1))
+        let _ = m.converge()
+        let others = without([1, 2, 3], lead)
+        for o in others { m.net.cut(lead, o) }
+        // Six commands of 308 bytes: three fit under 1000 bytes.
+        let held: Vec<Ticket> = Vec.new_linear()
+        let over: Vec<Ticket> = Vec.new_linear()
+        for c in 11u64..14 { held.push_linear(m.submit(lead, .Propose { data: padded(c, 300) }, 600_000)) }
+        for c in 21u64..24 { over.push_linear(m.submit(lead, .Propose { data: padded(c, 300) }, 600_000)) }
+        let a_over = m.settle_all(move over)
+        for i in 0..a_over.len() {
+            assert a_over[i] is .Refused(.Busy)
+            tally.note(21 + i, a_over[i])
+        }
+        assert m.status(lead).waiting == 3
+        // The cut ends before anyone else stands: the three commit, and
+        // there is room again.
+        m.net.heal_all()
+        let a_held = m.settle_all(move held)
+        for i in 0..a_held.len() {
+            assert a_held[i] is .Applied { .. }
+            tally.note(11 + i, a_held[i])
+        }
+        let lead2 = m.elect()
+        let again = m.call(lead2, .Propose { data: padded(31, 300) }, 5000)
+        assert again is .Applied { .. }
+        tally.note(31, again)
+        let _ = m.converge()
+        m.check([1, 2, 3], tally)
+    }
+}
+
+test "mem: a fourth node starts empty and catches up from the log" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        let cmds = range(1, 20)
+        let a = m.burst([lead], cmds, 5000)
+        for i in 0..cmds.len() { tally.note(cmds[i], a[i]) }
+        assert m.change(lead, .AddVoter { id: 4, address: address(4) }) is .Applied { .. }
+        m.start(4, Start.Join { peers: members([1, 2, 3]) })?
+        let _ = m.converge()
+        m.check([1, 2, 3, 4], tally)
+        assert m.ids_of(4).len() == 20
+        assert m.status(4).members == members([1, 2, 3, 4])
+        assert peer_ids(m.status(4).peers) == [1, 2, 3]
+        assert m.status(4).driver.installs == 0
+        assert m.status(4).node.conf.voters == [1, 2, 3, 4]
+        // It counts: with one of the first three down, three of four commit.
+        let down = without([1, 2, 3], lead)[0]
+        let _ = m.stop(down)
+        let more = m.propose(lead, 50)
+        assert more is .Applied { .. }
+        tally.note(50, more)
+        // A client at the new node is sent to the leader.
+        assert is_not_leader(m.propose(4, 51), lead)
+        let up = without([1, 2, 3, 4], down)
+        let _ = m.converge_among(up)
+        m.check(up, tally)
+    }
+}
+
+test "mem: a fourth node behind the compaction point is caught up by a snapshot, addresses included" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.snapshot_every = 10
+        m.keep_entries = 2
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        let cmds = range(1, 50)
+        let a = m.burst([lead], cmds, 5000)
+        for i in 0..cmds.len() { tally.note(cmds[i], a[i]) }
+        assert m.status(lead).node.first > 20
+        assert m.change(lead, .AddVoter { id: 4, address: address(4) }) is .Applied { .. }
+        m.start(4, Start.Join { peers: members([lead]) })?
+        let _ = m.converge()
+        m.check([1, 2, 3, 4], tally)
+        assert m.status(4).driver.installs >= 1
+        assert m.status(4).members == members([1, 2, 3, 4])
+        assert peer_ids(m.status(4).peers) == [1, 2, 3]
+        // Its directory now holds the addresses: alone, after a restart
+        // with nothing else, it knows where the others are.
+        let _ = m.stop(4)
+        for o in [1u64, 2, 3] { m.net.cut(4, o) }
+        m.start(4, Start.Restart)?
+        m.run(20)
+        assert m.status(4).members == members([1, 2, 3, 4])
+        assert m.status(4).peers == members([1, 2, 3])
+        m.net.heal_all()
+        let more = m.propose(lead, 60)
+        tally.note(60, more)
+        let _ = m.converge()
+        m.check([1, 2, 3, 4], tally)
+    }
+}
+
+test "mem: a removed follower notices, stops serving, and is forgotten by the others" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(4)?
+        let lead = m.elect()
+        let tally = Tally {}
+        for c in 1u64..6 { tally.note(c, m.propose(lead, c)) }
+        let _ = m.converge()
+        let gone = without([1, 2, 3, 4], lead)[seed % 3]
+        let rest = without([1, 2, 3, 4], gone)
+        assert m.change(lead, .Remove { id: gone }) is .Applied { .. }
+        for _ in 0..4000 {
+            if m.status(gone).removed { break }
+            m.step()
+        }
+        assert m.status(gone).removed
+        assert m.propose(gone, 900) is .Refused(.Removed)
+        assert m.call(gone, read_of(1), 1000) is .Refused(.Removed)
+        assert m.call(gone, .Transfer { to: lead }, 1000) is .Refused(.Removed)
+        // The others go on as three, and after a while no longer keep a
+        // connection for it.
+        for c in 10u64..15 { tally.note(c, m.propose(lead, c)) }
+        m.run(400)
+        let _ = m.converge_among(rest)
+        m.check(rest, tally)
+        for id in rest {
+            let s = m.status(id)
+            assert s.members == members(rest)
+            assert peer_ids(s.peers) == without(rest, id)
+            assert s.stats.peers_removed == 1
+        }
+        // Its id is spent.
+        assert m.change(lead, .AddVoter { id: gone, address: address(gone) }) is .Refused(.Invalid)
+        // What it holds is what the others held when it left.
+        assert m.ids_of(gone) == range(1, 5)
+    }
+}
+
+test "mem: a leader removes itself, steps down, and the others elect" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        for c in 1u64..4 { tally.note(c, m.propose(lead, c)) }
+        assert m.change(lead, .Remove { id: lead }) is .Applied { .. }
+        let rest = without([1, 2, 3], lead)
+        let lead2 = m.elect_among(rest)
+        assert lead2 != lead
+        assert m.status(lead).removed && !m.hosts[m.at(lead)].rt.node().is_leader()
+        assert m.propose(lead, 900) is .Refused(.Removed)
+        for c in 10u64..13 { tally.note(c, m.propose(lead2, c)) }
+        let _ = m.converge_among(rest)
+        m.check(rest, tally)
+        assert m.status(lead2).members == members(rest)
+    }
+}
+
+test "mem: a node removed behind a partition is not heard by the members" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(4)?
+        let lead = m.elect()
+        let _ = m.converge()
+        let gone = without([1, 2, 3, 4], lead)[seed % 3]
+        let rest = without([1, 2, 3, 4], gone)
+        for o in rest { m.net.cut(gone, o) }
+        assert m.change(lead, .Remove { id: gone }) is .Applied { .. }
+        let _ = m.converge_among(rest)
+        let term = m.status(lead).node.term
+        m.net.heal_all()
+        // It was never told, and stands for election again and again.
+        m.run(3000)
+        assert !m.status(gone).removed
+        let dropped: u64 = 0
+        for id in rest { dropped += m.status(id).stats.from_removed }
+        assert dropped > 0
+        // Nobody listened.
+        assert m.leader() == lead && m.status(lead).node.term == term
+        assert m.propose(lead, 1) is .Applied { .. }
+    }
+}
+
+test "mem: a voter is replaced by a new node in one joint change" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        for c in 1u64..6 { tally.note(c, m.propose(lead, c)) }
+        // Sometimes the leader itself.
+        let old: u64 = 1 + seed % 3
+        assert m.change(lead, .Replace { old, id: 4, address: address(4) }) is .Applied { .. }
+        m.start(4, Start.Join { peers: members([1, 2, 3]) })?
+        let keep = without([1, 2, 3, 4], old)
+        let _ = m.converge_among(keep)
+        for _ in 0..4000 {
+            if m.status(keep[0]).members == members(keep) { break }
+            m.step()
+        }
+        let _ = m.converge_among(keep)
+        for id in keep {
+            let s = m.status(id)
+            assert s.members == members(keep)
+            assert s.node.conf.voters == keep && s.node.conf.voters_outgoing.len() == 0
+        }
+        let lead2 = m.leader()
+        assert lead2 != old
+        for c in 10u64..15 { tally.note(c, m.propose(lead2, c)) }
+        let _ = m.converge_among(keep)
+        m.check(keep, tally)
+        assert tally.acked.len() == 10
+        for _ in 0..4000 {
+            if m.status(old).removed { break }
+            m.step()
+        }
+        assert m.status(old).removed
+    }
+}
+
+test "mem: a member's new address reaches every node and every transport" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let moved = without([1, 2, 3], lead)[seed % 2]
+        let at = address_at(moved, 7100)
+        assert m.change(lead, .Update { id: moved, address: at.clone() }) is .Applied { .. }
+        let _ = m.converge()
+        for id in 1u64..4 {
+            let s = m.status(id)
+            let want = members([1, 2, 3])
+            want[moved - 1].address = at.clone()
+            assert s.members == want
+            if id == moved {
+                assert s.stats.peers_updated == 0
+            } else {
+                assert s.stats.peers_updated == 1
+                for p in s.peers {
+                    if p.id == moved { assert p.address == at }
+                }
+            }
+        }
+        // A node that restarts finds the new address in its directory.
+        let other = without(without([1, 2, 3], lead), moved)[0]
+        let _ = m.stop(other)
+        for o in without([1, 2, 3], other) { m.net.cut(other, o) }
+        m.start(other, Start.Restart)?
+        m.run(20)
+        let found: bool = false
+        for p in m.status(other).peers {
+            if p.id == moved && p.address == at { found = true }
+        }
+        assert found
+        // An address that is none is refused, and so is one for a stranger.
+        assert m.change(lead, .Update { id: moved, address: "nowhere" }) is .Refused(.Invalid)
+        assert m.change(lead, .Update { id: 9, address: address(9) }) is .Refused(.Invalid)
+    }
+}
+
+priv fn solo_run<T: ?Discard + pact.net.Transport>(mut rt: Runtime<Ledger>, t: T, port: Port, steps: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } {
+    for _ in 0..steps {
+        std.sys.Clock.Test.advance(std.time.nanos(2_000_000))
+        let _ = rt.turn(t, port)
+    }
+}
+
+priv fn solo_call<T: ?Discard + pact.net.Transport>(mut rt: Runtime<Ledger>, t: T, port: Port, move request: Request) -> Answer
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } {
+    let ticket = port.submit(move request, 5000)
+    solo_run(mut rt, t, port, 5)
+    let got: Option<Answer> = ticket.poll()
+    ticket.close()
+    got ?? Answer.TimedOut
+}
+
+test "mem: the transport is told of every change of membership, in order, with the address" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let cfg = Config { cluster_id: CLUSTER, id: 1, tick_ms: 10, linger_ticks: 5 }
+        let rt = Runtime.open("/solo", cfg, Start.New { members: members([1]) }, Ledger {})?
+        let rec = Recorder.new()
+        let port = Port.new(16)
+        solo_run(mut rt, rec, port, 200)
+        let lead: bool = rt.node().is_leader()
+        let a1 = solo_call(mut rt, rec, port, .Change(.AddLearner { id: 2, address: address(2) }))
+        let a2 = solo_call(mut rt, rec, port, .Change(.AddLearner { id: 3, address: address(3) }))
+        let a3 = solo_call(mut rt, rec, port, .Change(.Update { id: 2, address: address_at(2, 7100) }))
+        let a4 = solo_call(mut rt, rec, port, .Change(.Remove { id: 3 }))
+        // The removed peer lingers for five ticks, so that the last messages
+        // for it can leave.
+        let before: Vec<str> = rec.table()
+        solo_run(mut rt, rec, port, 40)
+        let after: Vec<str> = rec.table()
+        let sent2: u64 = rec.sent_to(2)
+        let sent3: u64 = rec.sent_to(3)
+        let stats: Stats = rt.stats()
+        let open_stage: Stage = port.stage()
+        let exit = rt.close(port)
+        let closed_stage: Stage = port.stage()
+        port.close()
+        rec.close()
+        // A runtime that is closed without a stop: the port goes from
+        // serving straight to closed.
+        assert open_stage == Stage.Serving
+        assert closed_stage == Stage.Closed
+        assert lead
+        assert a1 is .Applied { .. } && a2 is .Applied { .. } && a3 is .Applied { .. } && a4 is .Applied { .. }
+        assert before == ["add 2 node-2.test:7000", "add 3 node-3.test:7000", "update 2 node-2.test:7100"]
+        assert after == ["add 2 node-2.test:7000", "add 3 node-3.test:7000", "update 2 node-2.test:7100", "remove 3"]
+        assert sent2 > 0 && sent3 > 0
+        assert stats.peers_added == 2 && stats.peers_updated == 1 && stats.peers_removed == 1
+        assert stats.sent >= sent2 + sent3
+        assert exit == Exit.Stopped
+    }
+}
+
+test "mem: leadership moves where it is sent" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        for c in 1u64..4 { tally.note(c, m.propose(lead, c)) }
+        let _ = m.converge()
+        let to = without([1, 2, 3], lead)[seed % 2]
+        let third = without(without([1, 2, 3], lead), to)[0]
+        assert is_not_leader(m.call(third, .Transfer { to }, 5000), lead)
+        assert m.call(lead, .Transfer { to: 9 }, 5000) is .Refused(.Invalid)
+        assert m.call(lead, .Transfer { to: lead }, 5000) is .Done
+        assert m.call(lead, .Transfer { to }, 5000) is .Done
+        assert m.elect() == to
+        for c in 10u64..13 { tally.note(c, m.propose(to, c)) }
+        assert is_not_leader(m.propose(lead, 20), to)
+        let _ = m.converge()
+        m.check([1, 2, 3], tally)
+        assert tally.acked.len() == 6
+    }
+}
+
+test "mem: proposals that arrive together share one synced write; one by one, each costs its own" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let _ = m.converge()
+        let follower = without([1, 2, 3], lead)[0]
+        let tally = Tally {}
+        let w0 = m.status(lead).driver.writes
+        let f0 = m.status(follower).driver.writes
+        let b0 = m.status(lead).stats.batches
+        let cmds = range(1, 200)
+        let a = m.burst([lead], cmds, 5000)
+        for i in 0..cmds.len() { tally.note(cmds[i], a[i]) }
+        assert tally.acked.len() == 200
+        let _ = m.converge()
+        let together: u64 = m.status(lead).driver.writes - w0
+        // Two hundred commands, one batch, one write on the leader and one
+        // on a follower.
+        assert m.status(lead).stats.batches - b0 == 1
+        assert together == 1
+        assert m.status(follower).driver.writes - f0 == 1
+        // The same clients one after another.
+        let w1 = m.status(lead).driver.writes
+        for c in 1000u64..1050 { tally.note(c, m.propose(lead, c)) }
+        let _ = m.converge()
+        assert m.status(lead).driver.writes - w1 == 50
+        m.check([1, 2, 3], tally)
+    }
+}
+
+test "mem: with one request per turn the same load costs a write each" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.max_batch = 1
+        m.boot(3)?
+        let lead = m.elect()
+        let _ = m.converge()
+        let w0 = m.status(lead).driver.writes
+        let a = m.burst([lead], range(1, 40), 5000)
+        for x in a { assert x is .Applied { .. } }
+        assert m.status(lead).driver.writes - w0 == 40
+    }
+}
+
+test "mem: a stop answers every request: done, unknown for what was in the log, shutting down for the rest" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let tally = Tally {}
+        for c in 1u64..4 { tally.note(c, m.propose(lead, c)) }
+        let _ = m.converge()
+        // Cut off, so that what is asked now stays unanswered.
+        let others = without([1, 2, 3], lead)
+        for o in others { m.net.cut(lead, o) }
+        let writes: Vec<Ticket> = Vec.new_linear()
+        let rest: Vec<Ticket> = Vec.new_linear()
+        for c in 101u64..106 { writes.push_linear(m.submit(lead, .Propose { data: command(c) }, 600_000)) }
+        for _ in 0..2 { rest.push_linear(m.submit(lead, read_of(1), 600_000)) }
+        rest.push_linear(m.submit(lead, .Transfer { to: others[0] }, 600_000))
+        m.run(3)
+        assert m.status(lead).waiting == 8
+        // The stop, and behind it in the queue three more requests.
+        let stop = m.submit(lead, .Stop, 1000)
+        let behind: Vec<Ticket> = Vec.new_linear()
+        for c in 201u64..204 { behind.push_linear(m.submit(lead, .Propose { data: command(c) }, 600_000)) }
+        m.run(2)
+        assert m.settle(move stop) is .Done
+        assert m.hosts[m.at(lead)].rt.exit() == .Some(Exit.Stopped)
+        // The loop has ended; nothing is answered until the runtime lets go.
+        assert m.hosts[m.at(lead)].port.stage() == Stage.Serving
+        m.release(lead)
+        assert m.hosts[m.at(lead)].port.stage() == Stage.Answered
+        let a_writes = m.settle_all(move writes)
+        for i in 0..a_writes.len() {
+            assert a_writes[i] is .Unknown
+            tally.note(101 + i, a_writes[i])
+        }
+        let a_rest = m.settle_all(move rest)
+        for x in a_rest { assert x is .ShuttingDown }
+        let a_behind = m.settle_all(move behind)
+        for i in 0..a_behind.len() {
+            assert a_behind[i] is .ShuttingDown
+            tally.note(201 + i, a_behind[i])
+        }
+        // Whoever comes now is told at once.
+        let late = m.submit(lead, .Propose { data: command(301) }, 1000)
+        let got: Option<Answer> = late.poll()
+        late.close()
+        assert got is .Some(.ShuttingDown)
+        let s = m.status(lead)
+        assert s.waiting == 0 && s.stats.unknown == 5 && s.stats.shutting_down == 6
+        assert m.stop(lead) == Exit.Stopped
+        // The others go on; the old leader comes back and nothing of what
+        // was refused is there.
+        m.net.heal_all()
+        let lead2 = m.elect_among(others)
+        for c in 400u64..403 { tally.note(c, m.propose(lead2, c)) }
+        m.start(lead, Start.Restart)?
+        let _ = m.converge()
+        m.check([1, 2, 3], tally)
+    }
+}
+
+test "mem: a full queue refuses at once, and a deadline that has passed is a timeout" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.queue = 4
+        m.boot(3)?
+        let lead = m.elect()
+        let tickets: Vec<Ticket> = Vec.new_linear()
+        for c in 1u64..11 { tickets.push_linear(m.submit(lead, .Propose { data: command(c) }, 5000)) }
+        // Six of the ten are answered before the loop has had a turn.
+        let early: u64 = 0
+        for i in 0..tickets.len() {
+            if tickets[i].poll() is .Some(.Refused(.Overloaded)) { early += 1 }
+        }
+        assert early == 6
+        let tally = Tally {}
+        let n: u64 = 0
+        for t in move tickets {
+            n += 1
+            if n <= 4 {
+                tally.note(n, m.settle(move t))
+            } else {
+                t.close()
+                tally.refused.push(n)
+            }
+        }
+        assert tally.acked == [1, 2, 3, 4]
+        let _ = m.converge()
+        m.check([1, 2, 3], tally)
+        // No time at all to answer in.
+        assert m.call(lead, .Propose { data: command(50) }, 0) is .TimedOut
+        assert m.call(lead, .Status, 0) is .TimedOut
+        assert m.status(lead).stats.timed_out == 2
+    }
+}
+
+test "mem: what makes no sense is refused, and nothing is done" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let _ = m.converge()
+        let last = m.status(lead).node.last
+        assert m.call(lead, .Propose { data: [] }, 1000) is .Refused(.Invalid)
+        assert m.call(lead, .Propose { data: padded(1, 1_048_576) }, 1000) is .Refused(.TooLarge)
+        assert m.change(lead, .AddVoter { id: 0, address: address(9) }) is .Refused(.Invalid)
+        assert m.change(lead, .AddVoter { id: 9, address: "no-port" }) is .Refused(.Invalid)
+        assert m.change(lead, .AddLearner { id: 2, address: address(2) }) is .Refused(.Invalid)
+        assert m.change(lead, .Promote { id: 2 }) is .Refused(.Invalid)
+        assert m.change(lead, .Remove { id: 9 }) is .Refused(.Invalid)
+        assert m.change(lead, .Replace { old: 9, id: 4, address: address(4) }) is .Refused(.Invalid)
+        assert m.change(lead, .Replace { old: 2, id: 3, address: address(3) }) is .Refused(.Invalid)
+        assert m.status(lead).node.last == last
+        // Two changes at once: the second must wait for the first.
+        let one = m.submit(lead, .Change(.AddLearner { id: 4, address: address(4) }), 5000)
+        let two = m.submit(lead, .Change(.AddLearner { id: 5, address: address(5) }), 5000)
+        assert m.settle(move one) is .Applied { .. }
+        assert m.settle(move two) is .Refused(.ChangeRefused)
+        assert m.status(lead).members == members([1, 2, 3, 4])
+        // A learner is promoted without naming its address again.
+        m.start(4, Start.Join { peers: members([1, 2, 3]) })?
+        assert m.change(lead, .Promote { id: 4 }) is .Applied { .. }
+        let _ = m.converge()
+        assert m.status(4).node.conf.voters == [1, 2, 3, 4]
+        assert m.status(4).members == members([1, 2, 3, 4])
+        // A command of the largest size goes through.
+        assert m.call(lead, .Propose { data: padded(7, 1_048_568) }, 5000) is .Applied { .. }
+        let _ = m.converge()
+    }
+}
+
+test "mem: without a leader, requests are answered not-leader with nobody to go to" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        // One of three, alone.
+        m.start(1, Start.New { members: members([1, 2, 3]) })?
+        m.run(1000)
+        assert is_not_leader(m.propose(1, 1), 0)
+        assert is_not_leader(m.call(1, read_of(1), 1000), 0)
+        assert is_not_leader(m.change(1, .Remove { id: 2 }), 0)
+        assert is_not_leader(m.call(1, .Transfer { to: 2 }, 1000), 0)
+        assert m.call(1, .Snapshot, 1000) is .Done
+        let s = m.status(1)
+        assert s.node.leader == 0 && s.leader_address == "" && s.members == members([1, 2, 3])
+        // A joiner that nobody has added yet knows nobody.
+        m.start(7, Start.Join { peers: members([1, 2, 3]) })?
+        m.run(200)
+        assert is_not_leader(m.propose(7, 1), 0)
+        assert is_not_leader(m.call(7, read_of(1), 1000), 0)
+        assert m.status(7).members.len() == 0 && peer_ids(m.status(7).peers) == [1, 2, 3]
+    }
+}
+
+priv fn open_error(dir: str, config: Config, start: Start) -> Option<Error> needs { std.sys.Fs, std.sys.Clock } {
+    let port = Port.new(1)
+    let got: Result<Runtime<Ledger>, Error> = try Runtime.open(dir, config, start, Ledger {})
+    let out: Option<Error> = match move got {
+        .Ok(rt) => {
+            let _ = rt.close(port)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+    port.close()
+    out
+}
+
+test "mem: a data directory belongs to one node of one cluster, and to one process at a time" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        // Nothing there: no restart.
+        assert open_error("/data/n1", m.config(1), Start.Restart) == .Some(Error.NoData)
+        m.boot(3)?
+        let lead = m.elect()
+        assert m.propose(lead, 1) is .Applied { .. }
+        let _ = m.converge()
+        // A second process on a directory in use.
+        let twice = open_error("/data/n1", m.config(1), Start.Restart)
+        assert twice == .Some(Error.Node(.Stopped(pact.node.Failure { phase: .Open, cause: .Store(.Locked) })))
+        // The loser changed nothing: the count of starts is still one.
+        assert read_identity("/data/n1")? == .Some(Identity { cluster_id: CLUSTER, id: 1, boots: 1 })
+        let _ = m.stop(1)
+        // Another cluster, or another node, on this directory.
+        let other = m.config(1)
+        other.cluster_id = CLUSTER + 1
+        assert open_error("/data/n1", other, Start.Restart) == .Some(Error.WrongIdentity { cluster_id: CLUSTER, id: 1 })
+        assert open_error("/data/n1", other, Start.New { members: members([1]) }) == .Some(Error.WrongIdentity { cluster_id: CLUSTER, id: 1 })
+        assert open_error("/data/n1", m.config(2), Start.Join { peers: members([1, 3]) }) == .Some(Error.WrongIdentity { cluster_id: CLUSTER, id: 1 })
+        // A damaged identity is not guessed at.
+        let bytes = std.sys.Fs.read(identity_path("/data/n1"))?
+        let bad = bytes.clone()
+        bad[9] = bad[9] ^ 1
+        std.sys.Fs.write_atomic(identity_path("/data/n1"), bad)?
+        assert open_error("/data/n1", m.config(1), Start.Restart) is .Some(.Identity { .. })
+        std.sys.Fs.write_atomic(identity_path("/data/n1"), bytes)?
+        // The rightful owner comes back, whatever it is started as, and
+        // each start is counted.
+        m.start(1, Start.New { members: members([1, 2, 3]) })?
+        assert m.status(1).boots == 2
+        let _ = m.converge()
+        assert m.ids_of(1) == [1]
+        let _ = m.stop(1)
+        m.start(1, Start.Join { peers: [] })?
+        assert m.status(1).boots == 3
+        let _ = m.converge()
+        // Settings that make no sense.
+        let zero = m.config(0)
+        assert open_error("/data/n9", zero, Start.New { members: members([1]) }) is .Some(.Config { .. })
+        assert open_error("/data/n9", m.config(9), Start.New { members: members([1, 2]) }) is .Some(.Config { .. })
+        assert open_error("/data/n9", m.config(9), Start.New { members: [] }) is .Some(.Config { .. })
+        assert open_error("/data/n9", m.config(9), Start.Join { peers: [Member { id: 1, address: "nowhere" }] }) is .Some(.Config { .. })
+        assert !std.sys.Fs.exists("/data/n9")?
+    }
+}
+
+test "mem: a failed write ends the loop with the reason; a restart recovers" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(1)?
+        let lead = m.elect()
+        let tally = Tally {}
+        tally.note(1, m.propose(lead, 1))
+        let tickets: Vec<Ticket> = Vec.new_linear()
+        for c in 10u64..13 { tickets.push_linear(m.submit(1, .Propose { data: command(c) }, 600_000)) }
+        // The disk goes away under the next write.
+        let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true })
+        m.run(3)
+        let failed = m.hosts[m.at(1)].rt.exit()
+        let .Some(.Failed(why)) = failed else {
+            assert false
+            return
+        }
+        assert why.phase is .Save && why.cause is .Store(.Kv(_))
+        // Not acknowledged, not denied.
+        m.release(1)
+        let a = m.settle_all(move tickets)
+        for i in 0..a.len() {
+            assert a[i] is .Unknown
+            tally.note(10 + i, a[i])
+        }
+        assert m.stop(1) == Exit.Failed(why)
+        let _ = try std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })
+        m.start(1, Start.Restart)?
+        let _ = m.elect()
+        tally.note(20, m.propose(1, 20))
+        let _ = m.converge()
+        m.check([1], tally)
+        assert tally.acked == [1, 20]
+    }
+}
+
+test "mem: (control) with a transport that sends nothing, nobody is elected" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.mute = [1, 2, 3]
+        m.boot(3)?
+        m.run(4000)
+        assert m.leader() == 0
+        for id in 1u64..4 { assert m.status(id).stats.sent > 0 && m.net.stats(id).received == 0 }
+        assert is_not_leader(m.propose(1, 1), 0)
+    }
+}
+
+test "mem: (control) with a peer table that does not follow, a new node hears nothing" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let _ = m.converge()
+        m.frozen = [1, 2, 3]
+        assert m.change(lead, .AddVoter { id: 4, address: address(4) }) is .Applied { .. }
+        m.start(4, Start.Join { peers: members([1, 2, 3]) })?
+        m.run(4000)
+        assert m.hosts[m.at(4)].rt.node().applied() == 0
+        assert m.status(4).members.len() == 0
+        assert m.net.stats(lead).dropped_no_peer > 0
+        // The runtime did tell its transport.
+        assert m.status(lead).stats.peers_added == 3
+    }
+}
