@@ -937,3 +937,33 @@ test "mem: (control) with a peer table that does not follow, a new node hears no
         assert m.status(lead).stats.peers_added == 3
     }
 }
+
+test "mem: the core's log lines are kept from the level asked for, and drained" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(7)
+        defer Mem.close(move m)
+        // Node 1 keeps the core's lines from `Info`; the others keep none.
+        let ids: Vec<u64> = [1, 2, 3]
+        let loud: Config = m.config(1)
+        loud.log_level = .Info
+        let rt = Runtime.open("/data/n1", loud, Start.New { members: members(ids) }, Ledger {})?
+        let _ = m.net.join(1)
+        m.net.set_up(1, true)
+        m.hosts.push_linear(Host { id: 1, rt, port: Port.new(m.queue) })
+        m.start(2, Start.New { members: members(ids) })?
+        m.start(3, Start.New { members: members(ids) })?
+        let _ = m.elect()
+        let lines: Vec<pact.LogLine> = m.hosts[m.at(1)].rt.drain_log()
+        assert lines.len() > 0
+        // The words are etcd's: every node says this when it opens.
+        let opened: bool = false
+        for l in lines {
+            assert l.level.rank() >= pact.LogLevel.Info.rank()
+            if l.text.starts_with("newRaft 1 ") { opened = true }
+        }
+        assert opened
+        // Drained means gone; the silent nodes never had any.
+        assert m.hosts[m.at(1)].rt.drain_log().len() == 0
+        assert m.hosts[m.at(2)].rt.drain_log().len() == 0
+    }
+}

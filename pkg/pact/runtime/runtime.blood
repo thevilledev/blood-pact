@@ -82,6 +82,10 @@ pub struct Config {
     pub poll_ms: u64 = 1
     /// Seeds the election timeouts and the transport's reconnection delays.
     pub seed: u64 = 0
+    /// The lowest level of the core's log lines that are kept. Whoever
+    /// raises this from `Silent` must take the lines away with
+    /// [[Runtime.drain_log]], or they pile up.
+    pub log_level: pact.LogLevel = .Silent
     pub store: pact.store.Options = pact.store.Options {}
     /// The network transport's settings, for [[serve]]. `cluster_id` and
     /// `id` are taken from here, not from there.
@@ -412,6 +416,7 @@ pub fn Runtime.open<M: pact.node.StateMachine + Query>(dir: str, config: Config,
             // A leader that applies its own removal steps down at once.
             step_down_on_removal: true,
             seed: config.seed,
+            log_level: config.log_level,
         },
         store: config.store,
         peers, contexts,
@@ -995,6 +1000,11 @@ pub fn Runtime.app<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> view M 
 pub fn Runtime.peers<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Vec<Member> { rt.peers.clone() }
 
 pub fn Runtime.stats<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Stats { rt.stats }
+
+/// The core's log lines since the last call: what etcd's raft would have
+/// written to its logger, in the same words. Empty unless
+/// `Config.log_level` keeps any.
+pub fn Runtime.drain_log<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>) -> Vec<pact.LogLine> { rt.node.drain_log() }
 
 /// Why the loop ended, once it has.
 pub fn Runtime.exit<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Option<Exit> { rt.exit }
