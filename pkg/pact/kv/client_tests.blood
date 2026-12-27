@@ -36,3 +36,13 @@ test "client: an expired session at the deadline cannot start another session" {
     assert c.advance(mut op, 1_000_000, .Reply(reply)) is .End(.Failed(_))
     assert c.stats.attempts == 2
 }
+
+test "client: skip the failed leader when it is the next configured endpoint" {
+    let c = Client.new(ClientOptions { endpoints: ["first:1", "second:2", "third:3"] })
+    let op = c.begin(.Get { key: b"k".to_vec(), serializable: false }, 0)
+    let hint = Fault { code: .NotLeader, message: "", address: "second:2" }
+    let redirected = c.advance(mut op, 1, .Reply(Reply { header: client_header(), fault: .Some(hint) }))
+    assert redirected is .Send { to, .. } && to == "second:2"
+    let retry = c.advance(mut op, 2, .Unreached("offline"))
+    assert retry is .Send { to, .. } && to == "third:3"
+}

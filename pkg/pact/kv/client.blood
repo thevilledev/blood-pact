@@ -122,11 +122,11 @@ pub fn Client.target(c: Client) -> str {
 
 priv fn Client.rotate(mut c: Client) {
     if c.leader.len() > 0 {
-        // The member a redirect named did not serve: back to the list.
-        c.leader = ""
-    } else {
-        c.at += 1
+        // Resume the list, skipping the member we just tried.
+        let failed = std.mem.replace(mut c.leader, "")
+        if c.target() != failed { return }
     }
+    c.at += 1
 }
 
 /// Whether the client makes a write of `call` exactly-once by itself.
