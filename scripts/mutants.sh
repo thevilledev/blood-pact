@@ -199,7 +199,7 @@ mutant stale-term-processed kill $raft \
     "$two" "a message of an earlier term is acted on"
 mutant first-vote-overwritten known $tracker \
     's/if !p.votes.contains(id) { p.votes.insert(id, v) }/p.votes.insert(id, v)/' \
-    "$two" "a voter's later answer replaces its first"
+    "refine" "a voter's later answer replaces its first"
 
 # Replication.
 mutant no-truncate kill $log \

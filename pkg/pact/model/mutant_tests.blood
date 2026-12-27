@@ -313,6 +313,23 @@ test "mutant: three of them survive two elections" {
 
 @tag("slow")
 @timeout(ms: 600000)
+test "mutant: two of them survive the main bound" {
+    // With appends of any size, every append carries the leader's own
+    // entry, so nothing of an earlier term is ever replicated alone; and no
+    // acknowledgement of an earlier term can reach a node that leads again
+    // within two terms.
+    provide { std.sys.Host } {
+        let a = two_elections()
+        a.mutant = Mutant.CommitOldTerm
+        let b = two_elections()
+        b.mutant = Mutant.StaleAck
+        assert mutant_proof("commit of an earlier term by counting, two_elections", a) is verify.Proof.Proved { .. }
+        assert mutant_proof("stale acknowledgement counted, two_elections", b) is verify.Proof.Proved { .. }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
 test "mutant: Figure 8 from the initial state" {
     provide { std.sys.Host } {
         caught_by("commit of an earlier term by counting", mutant_proof("commit of an earlier term by counting, four scheduled elections", figure_8_bound()), "leader-completeness").assert_caught()
