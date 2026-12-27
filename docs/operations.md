@@ -13,7 +13,7 @@ released; Blood is pre-alpha.
 
 ## Building
 
-Blood 0.0.24 on `PATH` ([installation](../README.md#try-it-locally)). From the repository
+Blood 0.0.25 on `PATH` ([installation](../README.md#try-it-locally)). From the repository
 root:
 
 ```sh
