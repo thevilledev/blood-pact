@@ -1,0 +1,101 @@
+// The peer transport of Blood Pact: how Raft messages travel between the
+// nodes of one cluster. See docs/net.md.
+//
+// A `raftpb.Message` is carried as opaque bytes in etcd's wire encoding
+// (go.etcd.io/raft/v3/raftpb, proto2), so that any node that can marshal a
+// `raftpb.Message` can take part.
+//
+// The Blood code under pkg/pact/net/pact/v1 is generated from this file:
+//
+//     scripts/gen_proto.sh          regenerate
+//     scripts/gen_proto.sh check    fail if the generated code is stale
+syntax = "proto3";
+
+package pact.v1;
+
+// RaftTransport is served by every node. All three calls are made by the
+// sending node on one connection per directed peer link.
+service RaftTransport {
+  // Stream carries ordinary messages from one node to another, in order.
+  // The sender half-closes when it has had the stream open long enough; the
+  // answer says how many envelopes the receiver took. A stream that carries an
+  // envelope for another cluster or another node is ended with
+  // FAILED_PRECONDITION.
+  rpc Stream(stream Envelope) returns (StreamAck);
+
+  // Snapshot carries one MsgSnap. The first chunk holds the message without
+  // the snapshot data, and the size of that data; the data follows in pieces,
+  // in order. The chunk with `last` set carries the checksum of all the data.
+  rpc Snapshot(stream SnapshotChunk) returns (SnapshotAck);
+
+  // Probe answers with the receiver's identity. It refuses a caller from
+  // another cluster, or one that expects another node at this address, with
+  // FAILED_PRECONDITION.
+  rpc Probe(ProbeRequest) returns (ProbeResponse);
+}
+
+// One Raft message on a peer link.
+message Envelope {
+  // The cluster both ends must belong to.
+  uint64 cluster_id = 1;
+  // The sending node. Equals the `from` of the message.
+  uint64 from = 2;
+  // The node the message is for. Equals the `to` of the message.
+  uint64 to = 3;
+  // A raftpb.Message in etcd's wire encoding.
+  bytes message = 4;
+}
+
+// The answer to a Stream, sent when the sender half-closes.
+message StreamAck {
+  // Envelopes handed to the receiving node.
+  uint64 accepted = 1;
+  // Envelopes refused: the payload did not decode, or did not match the
+  // envelope.
+  uint64 rejected = 2;
+  // Envelopes that were valid but dropped because the receiver's inbox was
+  // full.
+  uint64 dropped = 3;
+}
+
+// One piece of a snapshot transfer.
+message SnapshotChunk {
+  // First chunk only: as in Envelope.
+  uint64 cluster_id = 1;
+  uint64 from = 2;
+  uint64 to = 3;
+  // First chunk only: the raftpb.Message of type MsgSnap. Its snapshot data
+  // is left out when `total_size` is not zero.
+  bytes message = 4;
+  // First chunk only: the length in bytes of the snapshot data that follows.
+  uint64 total_size = 5;
+  // The position of `data` in the snapshot data.
+  uint64 offset = 6;
+  // A piece of the snapshot data. May be empty in the first chunk.
+  bytes data = 7;
+  // Set on the final chunk.
+  bool last = 8;
+  // Final chunk only: CRC-32C (Castagnoli) of the whole snapshot data.
+  fixed32 crc32c = 9;
+}
+
+// The answer to a Snapshot, sent once the snapshot has been verified and
+// handed to the receiving node.
+message SnapshotAck {
+  // Bytes of snapshot data received.
+  uint64 received = 1;
+}
+
+message ProbeRequest {
+  uint64 cluster_id = 1;
+  // The calling node.
+  uint64 from = 2;
+  // The node the caller believes it is talking to. Zero skips the check.
+  uint64 to = 3;
+}
+
+message ProbeResponse {
+  uint64 cluster_id = 1;
+  // The answering node.
+  uint64 id = 2;
+}

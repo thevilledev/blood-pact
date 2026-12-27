@@ -1,0 +1,71 @@
+/// Helpers shared by the tests of this package.
+namespace pact.net
+
+/// A heartbeat from `from` to `to`; `commit` tells messages apart.
+priv fn beat(from: u64, to: u64, commit: u64) -> pact.pb.Message {
+    pact.pb.Message { kind: .Some(.MsgHeartbeat), from: .Some(from), to: .Some(to), term: .Some(7), commit: .Some(commit) }
+}
+
+/// An append from `from` to `to` with one entry of `size` bytes.
+priv fn append(from: u64, to: u64, index: u64, size: u64) -> pact.pb.Message {
+    let data: Vec<u8> = Vec.filled(size, (index % 251).to_u8())
+    pact.pb.Message {
+        kind: .Some(.MsgApp), from: .Some(from), to: .Some(to), term: .Some(7),
+        log_term: .Some(6), index: .Some(index), commit: .Some(index),
+        entries: [pact.pb.Entry { term: .Some(7), index: .Some(index + 1), kind: .Some(.EntryNormal), data: .Some(data) }],
+    }
+}
+
+/// Snapshot data of `size` bytes that differs from byte to byte and from seed
+/// to seed.
+priv fn snapshot_bytes(size: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let j = Jitter.new(seed)
+    let word: u64 = 0
+    for i in 0..size {
+        if i % 8 == 0 { word = j.next() }
+        out.push(((word >> ((i % 8) * 8)) & 0xff).to_u8())
+    }
+    out
+}
+
+/// A `MsgSnap` from `from` to `to` at `index` carrying `data`.
+priv fn snapshot(from: u64, to: u64, index: u64, move data: Vec<u8>) -> pact.pb.Message {
+    pact.pb.Message {
+        kind: .Some(.MsgSnap), from: .Some(from), to: .Some(to), term: .Some(7),
+        snapshot: .Some(pact.pb.Snapshot {
+            data: .Some(data),
+            metadata: .Some(pact.pb.SnapshotMetadata {
+                conf_state: .Some(pact.pb.ConfState { voters: [1, 2, 3] }),
+                index: .Some(index), term: .Some(6),
+            }),
+        }),
+    }
+}
+
+/// The `commit` of every received message in `events`, in order.
+priv fn commits(events: Vec<Event>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ev in events {
+        if ev is .Received { msg } { out.push(msg.commit()) }
+    }
+    out
+}
+
+/// How many `Unreachable { id }` are in `events`.
+priv fn unreachable_count(events: Vec<Event>, id: u64) -> u64 {
+    let n: u64 = 0
+    for ev in events {
+        if ev is .Unreachable { id: got } && got == id { n += 1 }
+    }
+    n
+}
+
+/// The outcomes reported for snapshots to `id`, in order.
+priv fn snapshot_reports(events: Vec<Event>, id: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for ev in events {
+        if ev is .SnapshotStatus { id: got, ok } && got == id { out.push(ok) }
+    }
+    out
+}

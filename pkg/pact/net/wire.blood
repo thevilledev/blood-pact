@@ -1,0 +1,198 @@
+/// The pure part of the transport: envelopes, their checks, and the cutting and
+/// joining of snapshots. No I/O here, so all of it is tested directly.
+namespace pact.net
+
+/// Why a receiver refuses an envelope or a snapshot.
+@derive(Copy, Eq, Show)
+pub enum Reject {
+    /// It names another cluster.
+    WrongCluster,
+    /// It is for another node.
+    WrongDestination,
+    /// The payload is larger than the receiver takes.
+    Oversize,
+    /// The payload is not a `raftpb.Message`, or its `from` and `to` differ
+    /// from the envelope's, or a snapshot's pieces do not add up.
+    Malformed,
+}
+
+/// Wraps `msg` for the wire. The payload is exactly `msg.encode()`: the bytes
+/// etcd's `raftpb.Message.Marshal` writes.
+pub fn seal(cluster_id: u64, msg: pact.pb.Message) -> pact.v1.Envelope {
+    seal_encoded(cluster_id, msg.from(), msg.to(), msg.encode())
+}
+
+/// [[seal]] for a message that is already encoded.
+pub fn seal_encoded(cluster_id: u64, from: u64, to: u64, move wire: Vec<u8>) -> pact.v1.Envelope {
+    pact.v1.Envelope { cluster_id, r#from: from, to, message: wire }
+}
+
+/// The decode limits for a payload of at most `max` bytes.
+priv fn limits(max: u64) -> proto.Options {
+    proto.Options { max_message_bytes: max, max_unknown_bytes: max }
+}
+
+/// Checks an envelope's addressing against the receiving node: the checks that
+/// end a stream when they fail.
+pub fn check_route(cluster_id: u64, to: u64, local_cluster: u64, local_id: u64) fails { Reject } {
+    if cluster_id != local_cluster { fail Reject.WrongCluster }
+    if to != local_id { fail Reject.WrongDestination }
+}
+
+/// Decodes a payload of at most `max` bytes and checks it against the `from`
+/// and `to` it travelled under.
+pub fn decode_payload(wire: [u8], from: u64, to: u64, max: u64) -> pact.pb.Message fails { Reject } {
+    if wire.len() > max { fail Reject.Oversize }
+    let msg: pact.pb.Message = try { pact.pb.Message.decode(wire, limits(max))? } catch {
+        proto.Error { .. } => fail Reject.Malformed,
+    }
+    if msg.from() != from || msg.to() != to { fail Reject.Malformed }
+    msg
+}
+
+/// Checks and opens an envelope received by node `local_id` of `local_cluster`.
+pub fn unseal(env: pact.v1.Envelope, local_cluster: u64, local_id: u64, max: u64) -> pact.pb.Message fails { Reject } {
+    check_route(env.cluster_id, env.to, local_cluster, local_id)?
+    decode_payload(env.message.view_of(), env.r#from, env.to, max)?
+}
+
+/// Whether `msg` carries a snapshot and so travels on the snapshot call.
+pub fn is_snapshot(msg: pact.pb.Message) -> bool {
+    msg.kind() is .MsgSnap
+}
+
+/// Takes the snapshot data out of `msg`, leaving the rest as it was. A message
+/// without snapshot data is left whole and the answer is empty.
+pub fn take_snapshot_data(mut msg: pact.pb.Message) -> Vec<u8> {
+    let snap: Option<pact.pb.Snapshot> = std.mem.replace(mut msg.snapshot, .None)
+    match move snap {
+        .Some(s) => {
+            let inner = move s
+            let has: bool = if inner.data is .Some(d) { d.len() > 0 } else { false }
+            if !has {
+                msg.snapshot = .Some(inner)
+                return []
+            }
+            let data: Vec<u8> = std.mem.replace(mut inner.data, .None) ?? []
+            msg.snapshot = .Some(inner)
+            data
+        },
+        .None => [],
+    }
+}
+
+/// Puts snapshot data back where [[take_snapshot_data]] took it from. Empty
+/// `data` changes nothing.
+pub fn put_snapshot_data(mut msg: pact.pb.Message, move data: Vec<u8>) {
+    if data.is_empty() { return }
+    let snap: Option<pact.pb.Snapshot> = std.mem.replace(mut msg.snapshot, .None)
+    let inner: pact.pb.Snapshot = move snap ?? pact.pb.Snapshot {}
+    inner.data = .Some(data)
+    msg.snapshot = .Some(inner)
+}
+
+/// The first chunk of a snapshot transfer: the message without its data.
+/// `first` is the opening piece of the data and `last` says whether it is all
+/// of it.
+pub fn first_chunk(cluster_id: u64, from: u64, to: u64, move head: Vec<u8>, total: u64, first: [u8], last: bool, crc: u32) -> pact.v1.SnapshotChunk {
+    pact.v1.SnapshotChunk {
+        cluster_id, r#from: from, to,
+        message: head,
+        total_size: total,
+        offset: 0,
+        data: first.to_vec(),
+        last,
+        crc32c: if last { crc } else { 0 },
+    }
+}
+
+/// A later chunk: `piece` belongs at `offset`.
+pub fn data_chunk(offset: u64, piece: [u8], last: bool, crc: u32) -> pact.v1.SnapshotChunk {
+    pact.v1.SnapshotChunk {
+        offset,
+        data: piece.to_vec(),
+        last,
+        crc32c: if last { crc } else { 0 },
+    }
+}
+
+/// Cuts a snapshot into the chunks that carry it, in order. `head` is the
+/// encoded message without the data. Every chunk holds at most `chunk` bytes
+/// of data; there is always at least one chunk, and the last one is marked and
+/// carries the CRC-32C of all the data.
+pub fn snapshot_chunks(cluster_id: u64, from: u64, to: u64, head: [u8], data: [u8], chunk: u64) -> Vec<pact.v1.SnapshotChunk> {
+    let total: u64 = data.len()
+    let step: u64 = if chunk == 0 { 1 } else { chunk }
+    let crc: u32 = std.hash.crc32c(data)
+    let out: Vec<pact.v1.SnapshotChunk> = []
+    let end: u64 = std.num.min(step, total)
+    out.push(first_chunk(cluster_id, from, to, head.to_vec(), total, data[0..end], end == total, crc))
+    let at: u64 = end
+    while at < total {
+        let next: u64 = std.num.min(at + step, total)
+        out.push(data_chunk(at, data[at..next], next == total, crc))
+        at = next
+    }
+    out
+}
+
+/// Joins the chunks of one snapshot transfer on the receiving side.
+pub struct Assembler {
+    priv cluster_id: u64
+    priv id: u64
+    priv max_message: u64
+    priv max_snapshot: u64
+    priv started: bool = false
+    priv done: bool = false
+    priv head: Option<pact.pb.Message> = .None
+    priv total: u64 = 0
+    priv data: Vec<u8> = []
+    priv crc: u32 = 0
+}
+
+/// An assembler for node `id` of `cluster_id` that takes messages of at most
+/// `max_message` bytes and snapshot data of at most `max_snapshot` bytes.
+pub fn Assembler.new(cluster_id: u64, id: u64, max_message: u64, max_snapshot: u64) -> Assembler {
+    Assembler { cluster_id, id, max_message, max_snapshot }
+}
+
+/// Bytes of snapshot data taken so far.
+pub fn Assembler.received(a: Assembler) -> u64 { a.data.len() }
+
+/// Whether the final chunk has arrived and checked out.
+pub fn Assembler.is_done(a: Assembler) -> bool { a.done }
+
+/// Takes the next chunk. The first must carry a `MsgSnap` for this node; each
+/// must continue exactly where the one before stopped; the last must bring the
+/// data to the announced size and its checksum must match.
+pub fn Assembler.push(mut a: Assembler, chunk: pact.v1.SnapshotChunk) fails { Reject } {
+    if a.done { fail Reject.Malformed }
+    if !a.started {
+        check_route(chunk.cluster_id, chunk.to, a.cluster_id, a.id)?
+        let head = decode_payload(chunk.message.view_of(), chunk.r#from, chunk.to, a.max_message)?
+        if !is_snapshot(head) { fail Reject.Malformed }
+        if chunk.total_size > a.max_snapshot { fail Reject.Oversize }
+        a.head = .Some(head)
+        a.total = chunk.total_size
+        a.started = true
+    }
+    if chunk.offset != a.data.len() { fail Reject.Malformed }
+    if a.data.len() + chunk.data.len() > a.total { fail Reject.Malformed }
+    a.crc = std.hash.crc32c_from(a.crc, chunk.data.view_of())
+    a.data.push_bytes(chunk.data.view_of())
+    if chunk.last {
+        if a.data.len() != a.total { fail Reject.Malformed }
+        if chunk.crc32c != a.crc { fail Reject.Malformed }
+        a.done = true
+    }
+}
+
+/// The whole `MsgSnap`, once the final chunk has arrived.
+pub fn Assembler.finish(move a: Assembler) -> pact.pb.Message fails { Reject } {
+    if !a.done { fail Reject.Malformed }
+    let whole = move a
+    let head: Option<pact.pb.Message> = std.mem.replace(mut whole.head, .None)
+    let msg: pact.pb.Message = move head ?? fail Reject.Malformed
+    put_snapshot_data(mut msg, std.mem.replace(mut whole.data, []))
+    msg
+}

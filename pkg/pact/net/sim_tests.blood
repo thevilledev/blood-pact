@@ -1,0 +1,880 @@
+/// The network transport on Blood's deterministic network simulator.
+///
+/// Every node listens on its own port of the simulated loopback. The
+/// simulator models one host, so a partition is named by a listening port:
+/// cutting node B's port loses everything sent to B, and everything B's
+/// accepted connections send back, while the connections B opened itself keep
+/// working.
+namespace pact.net
+
+priv const SIM_CLUSTER: u64 = 0xC0FFEE
+priv const SIM_PORT: u16 = 7100
+
+priv fn sim_port(id: u64) -> u16 { SIM_PORT + id.to_u16() }
+priv fn sim_address(id: u64) -> str { "127.0.0.1:${sim_port(id)}" }
+
+/// Settings with short timers, so that a test covers failures and recoveries
+/// in a few simulated seconds.
+priv fn sim_config(id: u64, seed: u64) -> Config {
+    let c = Config.new(SIM_CLUSTER, id)
+    c.seed = seed
+    c.max_peers = 4
+    c.max_inbound = 8
+    c.connect_timeout_ms = 100
+    c.call_timeout_ms = 200
+    c.stream_max_age_ms = 200
+    c.backoff_base_ms = 20
+    c.backoff_cap_ms = 80
+    c.poll_slice_ms = 500
+    c
+}
+
+/// Lets `ms` of simulated time pass.
+priv fn sim_pass(ms: u64) needs { std.sim.ClockCtrl } {
+    coop_sleep(ms * 1_000_000)
+}
+
+/// Polls `t` into `got` until `done` says so or `budget_ms` of simulated time
+/// has passed. Answers whether `done` was reached.
+priv fn sim_await(t: GrpcTransport, mut got: Vec<Event>, budget_ms: u64, done: (Vec<Event>) -> bool) -> bool needs { std.sim.ClockCtrl } {
+    let waited: u64 = 0
+    loop {
+        let _ = Transport.poll(t, mut got)
+        if done(got) { return true }
+        if waited >= budget_ms { return false }
+        sim_pass(1)
+        waited += 1
+    }
+}
+
+/// Cuts (or heals) everything sent to node `id`.
+priv fn sim_cut(id: u64) needs { std.sim.NetCtrl } {
+    std.sim.NetCtrl.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.loopback(sim_port(id)))
+}
+
+priv fn sim_heal(id: u64) needs { std.sim.NetCtrl } {
+    std.sim.NetCtrl.heal_both(std.sim.Endpoint.any(), std.sim.Endpoint.loopback(sim_port(id)))
+}
+
+/// Notes `what` in `log` unless `ok`. A script runs beside the transports'
+/// tasks, where `assert` is not available: it collects what went wrong and
+/// the test asserts that nothing did.
+priv fn expect(mut log: Vec<str>, ok: bool, what: str) {
+    if !ok { log.push(what.clone()) }
+}
+
+/// Everything in `log` on one line: empty when nothing went wrong.
+priv fn told(log: Vec<str>) -> str {
+    let out: str = ""
+    for line in log {
+        if !out.is_empty() { out.push("; ") }
+        out.push(line)
+    }
+    out
+}
+
+/// Runs `script` against two transports, nodes 1 and 2, that know each other,
+/// then stops them. Answers what the script found wrong, plus a line if a
+/// socket was left open.
+priv fn sim_two(seed: u64, tune: (mut Config) -> (), script: (GrpcTransport, GrpcTransport) -> Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl }
+    fails { ConfigError } {
+    let ca = sim_config(1, seed)
+    let cb = sim_config(2, seed)
+    tune(mut ca)
+    tune(mut cb)
+    let a = GrpcTransport.new(ca)?
+    defer a.close()
+    let b = GrpcTransport.new(cb)?
+    defer b.close()
+    let la = listen(sim_address(1))?
+    defer la.close()
+    let lb = listen(sim_address(2))?
+    defer lb.close()
+    Transport.add_peer(a, 2, sim_address(2))
+    Transport.add_peer(b, 1, sim_address(1))
+    let log: Vec<str> = scope {
+        let ra = fork { a.run(la) }
+        let rb = fork { b.run(lb) }
+        let found: Vec<str> = script(a, b)
+        a.stop()
+        b.stop()
+        std.tasks.Task.join_ok(move ra)
+        std.tasks.Task.join_ok(move rb)
+        found
+    }
+    // The two listeners are still open here; nothing else may be.
+    let open: u64 = std.sim.NetCtrl.open_socket_count()
+    expect(mut log, open == 2, "${open - 2} sockets left open")
+    log
+}
+
+/// Like [[sim_two]] with a third node, 3; all three know each other.
+priv fn sim_three(seed: u64, tune: (mut Config) -> (), script: (GrpcTransport, GrpcTransport, GrpcTransport) -> Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl }
+    fails { ConfigError } {
+    let ca = sim_config(1, seed)
+    let cb = sim_config(2, seed)
+    let cc = sim_config(3, seed)
+    tune(mut ca)
+    tune(mut cb)
+    tune(mut cc)
+    let a = GrpcTransport.new(ca)?
+    defer a.close()
+    let b = GrpcTransport.new(cb)?
+    defer b.close()
+    let c = GrpcTransport.new(cc)?
+    defer c.close()
+    let la = listen(sim_address(1))?
+    defer la.close()
+    let lb = listen(sim_address(2))?
+    defer lb.close()
+    let lc = listen(sim_address(3))?
+    defer lc.close()
+    Transport.add_peer(a, 2, sim_address(2))
+    Transport.add_peer(a, 3, sim_address(3))
+    Transport.add_peer(b, 1, sim_address(1))
+    Transport.add_peer(b, 3, sim_address(3))
+    Transport.add_peer(c, 1, sim_address(1))
+    Transport.add_peer(c, 2, sim_address(2))
+    let log: Vec<str> = scope {
+        let ra = fork { a.run(la) }
+        let rb = fork { b.run(lb) }
+        let rc = fork { c.run(lc) }
+        let found: Vec<str> = script(a, b, c)
+        a.stop()
+        b.stop()
+        c.stop()
+        std.tasks.Task.join_ok(move ra)
+        std.tasks.Task.join_ok(move rb)
+        std.tasks.Task.join_ok(move rc)
+        found
+    }
+    let open: u64 = std.sim.NetCtrl.open_socket_count()
+    expect(mut log, open == 3, "${open - 3} sockets left open")
+    log
+}
+
+/// The `commit` of every message in `events` that came from `from`, in order.
+priv fn commits_from(events: Vec<Event>, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ev in events {
+        if ev is .Received { msg } && msg.from() == from { out.push(msg.commit()) }
+    }
+    out
+}
+
+/// `n` heartbeats from `from` to `to` whose commits count up from `base`.
+priv fn beats(from: u64, to: u64, base: u64, n: u64) -> Vec<pact.pb.Message> {
+    [beat(from, to, base + i) for i in 0..n]
+}
+
+/// Whether `events` holds at least `n` received messages.
+priv fn has_received(events: Vec<Event>, n: u64) -> bool {
+    commits(events).len() >= n
+}
+
+/// A connection to node `id` made by the test itself, to say things a
+/// transport never would.
+priv fn raw_channel(id: u64) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let cfg = grpc.ChannelConfig.cleartext("127.0.0.1", sim_port(id))?
+        .with_private_ips()
+        .with_connect_timeout_ms(200)
+        .with_default_timeout_ms(500)
+    grpc.Channel.open(move cfg)?
+}
+
+priv fn status_line(st: grpc.Status) -> str { "${st.code}: ${st.message}" }
+
+/// Sends `envelopes` to node `id` on one stream and answers what came back:
+/// `accepted/rejected/dropped`, or the status that ended the stream.
+priv fn raw_stream(id: u64, envelopes: Vec<pact.v1.Envelope>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch = match (try raw_channel(id)) {
+        .Ok(c) => c,
+        .Err(st) => return status_line(st),
+    }
+    let res: Result<pact.v1.StreamAck, grpc.Status> = try {
+        let (tx, rx) = grpc.Channel.client_stream(mut ch, pact.v1.RAFT_TRANSPORT_STREAM.path, grpc.CallOptions.default())?
+        for env in envelopes {
+            grpc.Channel.send(mut ch, tx, env.encode().view_of())?
+        }
+        grpc.Channel.half_close(mut ch, tx)?
+        let payload: Vec<u8> = grpc.Channel.recv(mut ch, rx)? ?? []
+        let _ = grpc.Channel.recv(mut ch, rx)?
+        grpc.Channel.release(mut ch, rx)
+        let ack: pact.v1.StreamAck = try { pact.v1.StreamAck.decode(payload.view_of(), proto.Options.standard())? } catch {
+            proto.Error { .. } => fail grpc.Status.internal("bad ack"),
+        }
+        .Ok(ack)
+    } catch { st => .Err(st) }
+    grpc.Channel.close(move ch)
+    match res {
+        .Ok(ack) => "${ack.accepted}/${ack.rejected}/${ack.dropped}",
+        .Err(st) => status_line(st),
+    }
+}
+
+/// Sends one probe to node `id` and answers `ok <id>` or the status.
+priv fn raw_probe(id: u64, req: pact.v1.ProbeRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch = match (try raw_channel(id)) {
+        .Ok(c) => c,
+        .Err(st) => return status_line(st),
+    }
+    let res = try grpc.Channel.unary(mut ch, pact.v1.RAFT_TRANSPORT_PROBE.path, req.encode().view_of(), grpc.CallOptions.default())
+    grpc.Channel.close(move ch)
+    match res {
+        .Ok(reply) => match (try pact.v1.ProbeResponse.decode(reply.payload.view_of(), proto.Options.standard())) {
+            .Ok(resp) => "ok ${resp.id}",
+            .Err(_) => "bad answer",
+        },
+        .Err(st) => status_line(st),
+    }
+}
+
+/// Sends `chunks` to node `id` on one snapshot call and answers the bytes the
+/// receiver acknowledged, or the status.
+priv fn raw_snapshot(id: u64, chunks: Vec<pact.v1.SnapshotChunk>, finish: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch = match (try raw_channel(id)) {
+        .Ok(c) => c,
+        .Err(st) => return status_line(st),
+    }
+    let res: Result<u64, grpc.Status> = try {
+        let (tx, rx) = grpc.Channel.client_stream(mut ch, pact.v1.RAFT_TRANSPORT_SNAPSHOT.path, grpc.CallOptions.default())?
+        for c in chunks {
+            grpc.Channel.send(mut ch, tx, c.encode().view_of())?
+        }
+        if !finish { fail grpc.Status.cancelled("left unfinished") }
+        grpc.Channel.half_close(mut ch, tx)?
+        let payload: Vec<u8> = grpc.Channel.recv(mut ch, rx)? ?? []
+        let _ = grpc.Channel.recv(mut ch, rx)?
+        grpc.Channel.release(mut ch, rx)
+        let ack: pact.v1.SnapshotAck = try { pact.v1.SnapshotAck.decode(payload.view_of(), proto.Options.standard())? } catch {
+            proto.Error { .. } => fail grpc.Status.internal("bad ack"),
+        }
+        .Ok(ack.received)
+    } catch { st => .Err(st) }
+    grpc.Channel.close(move ch)
+    match res {
+        .Ok(n) => "ok $n",
+        .Err(st) => status_line(st),
+    }
+}
+
+test "sim: two endpoints exchange messages both ways, in order" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+            let log: Vec<str> = []
+            let n: u64 = 20
+            let out_a: Vec<pact.pb.Message> = []
+            let out_b: Vec<pact.pb.Message> = []
+            for i in 0..n {
+                out_a.push(beat(1, 2, 100 + i))
+                out_b.push(beat(2, 1, 200 + i))
+            }
+            Transport.send(a, out_a)
+            Transport.send(b, out_b)
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            expect(mut log, sim_await(b, mut at_b, 2_000) { evs => evs.len() >= n }, "b did not get $n messages")
+            expect(mut log, sim_await(a, mut at_a, 2_000) { evs => evs.len() >= n }, "a did not get $n messages")
+            let want_b: Vec<u64> = [100 + i for i in 0..n]
+            let want_a: Vec<u64> = [200 + i for i in 0..n]
+            expect(mut log, commits(at_b) == want_b, "b got ${commits(at_b)}")
+            expect(mut log, commits(at_a) == want_a, "a got ${commits(at_a)}")
+            let sa: Stats = a.stats()
+            let sb: Stats = b.stats()
+            expect(mut log, sa.sent == n && sb.sent == n, "sent ${sa.sent} and ${sb.sent}")
+            expect(mut log, sa.received == n && sb.received == n, "received ${sa.received} and ${sb.received}")
+            expect(mut log, sa.connects == 1 && sb.connects == 1, "connects ${sa.connects} and ${sb.connects}")
+            expect(mut log, sa.unreachable == 0 && sb.unreachable == 0, "unreachable ${sa.unreachable} and ${sb.unreachable}")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: three endpoints exchange messages every way, each stream in order" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_three(seed, { mut c => () }) { a, b, c =>
+            let log: Vec<str> = []
+            let n: u64 = 8
+            Transport.send(a, beats(1, 2, 120, n))
+            Transport.send(a, beats(1, 3, 130, n))
+            Transport.send(b, beats(2, 1, 210, n))
+            Transport.send(b, beats(2, 3, 230, n))
+            Transport.send(c, beats(3, 1, 310, n))
+            Transport.send(c, beats(3, 2, 320, n))
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            let at_c: Vec<Event> = []
+            expect(mut log, sim_await(a, mut at_a, 2_000) { evs => has_received(evs, 2 * n) }, "a got ${commits(at_a)}")
+            expect(mut log, sim_await(b, mut at_b, 2_000) { evs => has_received(evs, 2 * n) }, "b got ${commits(at_b)}")
+            expect(mut log, sim_await(c, mut at_c, 2_000) { evs => has_received(evs, 2 * n) }, "c got ${commits(at_c)}")
+            expect(mut log, commits_from(at_a, 2) == [210 + i for i in 0..n], "a from 2: ${commits_from(at_a, 2)}")
+            expect(mut log, commits_from(at_a, 3) == [310 + i for i in 0..n], "a from 3: ${commits_from(at_a, 3)}")
+            expect(mut log, commits_from(at_b, 1) == [120 + i for i in 0..n], "b from 1: ${commits_from(at_b, 1)}")
+            expect(mut log, commits_from(at_b, 3) == [320 + i for i in 0..n], "b from 3: ${commits_from(at_b, 3)}")
+            expect(mut log, commits_from(at_c, 1) == [130 + i for i in 0..n], "c from 1: ${commits_from(at_c, 1)}")
+            expect(mut log, commits_from(at_c, 2) == [230 + i for i in 0..n], "c from 2: ${commits_from(at_c, 2)}")
+            let total: u64 = a.stats().received + b.stats().received + c.stats().received
+            expect(mut log, total == 6 * n, "received $total in all")
+            let conns: u64 = a.stats().connects + b.stats().connects + c.stats().connects
+            expect(mut log, conns == 6, "$conns connections for 6 directed links")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: a partition loses messages, is reported once, and heals onto a new connection" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+            let log: Vec<str> = []
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            Transport.send(a, beats(1, 2, 100, 3))
+            Transport.send(b, beats(2, 1, 200, 3))
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 3) }, "before the cut b got ${commits(at_b)}")
+            expect(mut log, sim_await(a, mut at_a, 1_000) { evs => has_received(evs, 3) }, "before the cut a got ${commits(at_a)}")
+
+            // Cut everything sent to node 2. Node 1 keeps sending for a second.
+            sim_cut(2)
+            for round in 0..20 {
+                Transport.send(a, [beat(1, 2, 300 + round)])
+                Transport.send(b, [beat(2, 1, 400 + round)])
+                sim_pass(50)
+                let _ = Transport.poll(a, mut at_a)
+                let _ = Transport.poll(b, mut at_b)
+            }
+            expect(mut log, unreachable_count(at_a, 2) == 1, "unreachable reported ${unreachable_count(at_a, 2)} times in one outage")
+            expect(mut log, commits(at_b).len() == 3, "b got messages through the cut: ${commits(at_b)}")
+            // The other direction has a connection of its own and is not cut.
+            expect(mut log, commits_from(at_a, 2).len() == 23, "a got ${commits_from(at_a, 2).len()} of 23 from 2")
+            expect(mut log, unreachable_count(at_b, 1) == 0, "b reported 1 unreachable")
+            let cut: Stats = a.stats()
+            expect(mut log, cut.link_failures == 1, "link failures ${cut.link_failures}")
+            expect(mut log, cut.connect_failures >= 1, "no failed dial during the cut")
+            expect(mut log, cut.dropped_unreachable >= 1, "nothing dropped during the cut")
+            expect(mut log, cut.connects == 1, "connects during the cut ${cut.connects}")
+
+            sim_heal(2)
+            sim_pass(200)
+            let mark: u64 = commits(at_b).len()
+            for round in 0..10 {
+                Transport.send(a, [beat(1, 2, 500 + round)])
+                sim_pass(50)
+            }
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => has_received(evs, mark + 5) }, "after the heal b got ${commits(at_b)}")
+            let after: Vec<u64> = commits(at_b)
+            expect(mut log, after[after.len() - 1] == 509, "the last message after the heal was ${after[after.len() - 1]}")
+            let healed: Stats = a.stats()
+            expect(mut log, healed.connects == 2, "connects after the heal ${healed.connects}")
+            expect(mut log, healed.unreachable == 1, "unreachable after the heal ${healed.unreachable}")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: a connection reset is reported and the next messages use a new connection" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+            let log: Vec<str> = []
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            Transport.send(a, beats(1, 2, 100, 3))
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 3) }, "before the reset b got ${commits(at_b)}")
+            // Every socket operation now answers "connection reset".
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { reset_one_in: 1 })
+            Transport.send(a, beats(1, 2, 200, 2))
+            expect(mut log, sim_await(a, mut at_a, 1_000) { evs => unreachable_count(evs, 2) >= 1 }, "the reset was not reported")
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            sim_pass(200)
+            for round in 0..5 {
+                Transport.send(a, [beat(1, 2, 300 + round)])
+                sim_pass(40)
+            }
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => commits(evs).contains(304) }, "after the reset b got ${commits(at_b)}")
+            let _ = Transport.poll(a, mut at_a)
+            let st: Stats = a.stats()
+            expect(mut log, unreachable_count(at_a, 2) == 1, "unreachable reported ${unreachable_count(at_a, 2)} times")
+            expect(mut log, st.link_failures >= 1, "no link failure counted")
+            expect(mut log, st.connects >= 2, "connects ${st.connects}")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: added delay slows delivery and keeps the order" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+            let log: Vec<str> = []
+            let at_b: Vec<Event> = []
+            // Each chunk now takes 5 to 8 ms, each way.
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 5_000_000, max_jitter_ns: 3_000_000 })
+            let t0: u64 = std.tasks.fiber_now()
+            for round in 0..6 {
+                Transport.send(a, beats(1, 2, 100 + round * 5, 5))
+                sim_pass(3)
+            }
+            expect(mut log, sim_await(b, mut at_b, 3_000) { evs => has_received(evs, 30) }, "b got ${commits(at_b)}")
+            let took_ms: u64 = (std.tasks.fiber_now() - t0) / 1_000_000
+            expect(mut log, commits(at_b) == [100 + i for i in 0..30], "out of order: ${commits(at_b)}")
+            // A dial, a probe and its answer, then the messages: at least three delays.
+            expect(mut log, took_ms >= 15, "30 delayed messages arrived in $took_ms ms")
+            expect(mut log, a.stats().unreachable == 0, "delay was taken for an outage")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+/// Starts node 2 late, sends it five messages from node 1 and stops it again.
+priv fn sim_late_start(a: GrpcTransport, b: GrpcTransport, mut log: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.ClockCtrl } {
+    let lb = match (try listen(sim_address(2))) {
+        .Ok(l) => l,
+        .Err(_) => {
+            log.push("node 2 could not listen")
+            return
+        },
+    }
+    scope {
+        let rb = fork { b.run(lb) }
+        sim_pass(100)
+        for round in 0..5 {
+            Transport.send(a, [beat(1, 2, 200 + round)])
+            sim_pass(30)
+        }
+        let at_b: Vec<Event> = []
+        expect(mut log, sim_await(b, mut at_b, 1_000) { evs => commits(evs).contains(204) }, "once up b got ${commits(at_b)}")
+        // Read before node 2 stops: its going away again is a new outage.
+        let up: Stats = a.stats()
+        expect(mut log, up.connects == 1, "connects once up ${up.connects}")
+        expect(mut log, up.unreachable == 1, "unreachable once up ${up.unreachable}")
+        b.stop()
+        std.tasks.Task.join_ok(move rb)
+    }
+    lb.close()
+}
+
+test "sim: a peer that is down when first dialled is reached once it comes up" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let a = GrpcTransport.new(sim_config(1, seed))?
+        defer a.close()
+        let b = GrpcTransport.new(sim_config(2, seed))?
+        defer b.close()
+        let la = listen(sim_address(1))?
+        defer la.close()
+        Transport.add_peer(a, 2, sim_address(2))
+        let wrong: Vec<str> = scope {
+            let log: Vec<str> = []
+            let ra = fork { a.run(la) }
+            // Nothing listens on node 2's port yet.
+            let at_a: Vec<Event> = []
+            for round in 0..10 {
+                Transport.send(a, [beat(1, 2, 100 + round)])
+                sim_pass(30)
+            }
+            let _ = Transport.poll(a, mut at_a)
+            let down: Stats = a.stats()
+            expect(mut log, unreachable_count(at_a, 2) == 1, "unreachable reported ${unreachable_count(at_a, 2)} times while down")
+            expect(mut log, down.connects == 0 && down.connect_failures >= 2, "dials while down: ${down.connects} ok, ${down.connect_failures} failed")
+            expect(mut log, down.dropped_unreachable == 10, "dropped while down ${down.dropped_unreachable}")
+            // Node 2 comes up.
+            sim_late_start(a, b, mut log)
+            a.stop()
+            std.tasks.Task.join_ok(move ra)
+            log
+        }
+        assert told(wrong) == ""
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
+}
+
+test "sim: a snapshot travels in chunks while ordinary messages keep flowing" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c =>
+            c.snapshot_chunk_bytes = 8_192
+            c.stream_max_bytes = 32_768
+        }) { a, b =>
+            let log: Vec<str> = []
+            let data: Vec<u8> = snapshot_bytes(100_000, seed)
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            Transport.send(a, beats(1, 2, 100, 2))
+            // The snapshot is queued first, the heartbeats right behind it.
+            Transport.send(a, [snapshot(1, 2, 900, data.clone())])
+            Transport.send(a, beats(1, 2, 200, 6))
+            expect(mut log, sim_await(b, mut at_b, 5_000) { evs => evs.len() >= 9 }, "b got ${at_b.len()} events")
+            expect(mut log, sim_await(a, mut at_a, 1_000) { evs => snapshot_reports(evs, 2).len() >= 1 }, "no snapshot status at a")
+            expect(mut log, snapshot_reports(at_a, 2) == [true], "snapshot status ${snapshot_reports(at_a, 2)}")
+            // The heartbeats queued behind the snapshot overtook it.
+            let order: Vec<u64> = []
+            let whole: bool = false
+            for ev in at_b {
+                if ev is .Received { msg } {
+                    if is_snapshot(msg) {
+                        order.push(900)
+                        whole = msg.snapshot is .Some(s) && s.data() == data.view_of() && s.index() == 900
+                    } else {
+                        order.push(msg.commit())
+                    }
+                }
+            }
+            expect(mut log, order == [100, 101, 200, 201, 202, 203, 204, 205, 900], "arrival order $order")
+            expect(mut log, whole, "the snapshot did not arrive whole")
+            let sa: Stats = a.stats()
+            let sb: Stats = b.stats()
+            expect(mut log, sa.snapshots_sent == 1 && sa.snapshots_failed == 0, "a snapshots ${sa.snapshots_sent} sent ${sa.snapshots_failed} failed")
+            expect(mut log, sb.snapshots_received == 1 && sb.snapshots_rejected == 0, "b snapshots ${sb.snapshots_received} received ${sb.snapshots_rejected} rejected")
+            // 100,000 bytes at 32 KiB between probes: at least 3 probes beyond the first.
+            expect(mut log, sb.probes_served >= 4, "b served ${sb.probes_served} probes")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: a snapshot cut off by a partition is reported failed, and the retry succeeds" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c =>
+            c.snapshot_chunk_bytes = 4_096
+            c.stream_max_bytes = 8_192
+            c.inbound_idle_ms = 600
+        }) { a, b =>
+            let log: Vec<str> = []
+            let data: Vec<u8> = snapshot_bytes(120_000, seed + 1)
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            // 5 ms each way: the transfer needs a probe every 8 KiB, so it
+            // takes well over 100 ms and the cut lands in the middle of it.
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 5_000_000 })
+            Transport.send(a, [snapshot(1, 2, 900, data.clone())])
+            sim_pass(60)
+            sim_cut(2)
+            expect(mut log, sim_await(a, mut at_a, 2_000) { evs => snapshot_reports(evs, 2).len() >= 1 }, "no status for the cut-off snapshot")
+            expect(mut log, snapshot_reports(at_a, 2) == [false], "status of the cut-off snapshot ${snapshot_reports(at_a, 2)}")
+            expect(mut log, unreachable_count(at_a, 2) == 1, "unreachable ${unreachable_count(at_a, 2)} times")
+            let _ = Transport.poll(b, mut at_b)
+            expect(mut log, at_b.len() == 0, "b was handed ${at_b.len()} events from half a snapshot")
+            let mid: Stats = b.stats()
+            expect(mut log, mid.snapshots_received == 0, "b counted a snapshot received")
+
+            sim_heal(2)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            sim_pass(200)
+            Transport.send(a, [snapshot(1, 2, 900, data.clone())])
+            expect(mut log, sim_await(a, mut at_a, 5_000) { evs => snapshot_reports(evs, 2).len() >= 2 }, "no status for the retry")
+            expect(mut log, snapshot_reports(at_a, 2) == [false, true], "statuses ${snapshot_reports(at_a, 2)}")
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => evs.len() >= 1 }, "b did not get the retried snapshot")
+            let whole: bool = at_b.len() == 1 && at_b[0] is .Received { msg } && msg.snapshot is .Some(s) && s.data() == data.view_of()
+            expect(mut log, whole, "the retried snapshot did not arrive whole")
+            // The half-received transfer is dropped when its dead connection is.
+            sim_pass(1_500)
+            let end: Stats = b.stats()
+            expect(mut log, end.snapshots_received == 1, "b received ${end.snapshots_received} snapshots")
+            expect(mut log, end.snapshots_rejected == 1, "b rejected ${end.snapshots_rejected} snapshots")
+            expect(mut log, end.idle_closed >= 1, "b closed ${end.idle_closed} idle connections")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: a full queue drops the newest, counts it and stays bounded" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c =>
+            c.queue_capacity = 8
+            c.queue_max_bytes = 4_000
+        }) { a, b =>
+            let log: Vec<str> = []
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            // 20 at once: `send` returns before the sending task has run.
+            Transport.send(a, beats(1, 2, 100, 20))
+            expect(mut log, a.queued(2) == 8, "queued ${a.queued(2)} with room for 8")
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 8) }, "b got ${commits(at_b)}")
+            sim_pass(100)
+            let _ = Transport.poll(b, mut at_b)
+            expect(mut log, commits(at_b) == [100 + i for i in 0..8], "b got ${commits(at_b)}")
+            let _ = Transport.poll(a, mut at_a)
+            expect(mut log, a.stats().dropped_queue_full == 12, "dropped ${a.stats().dropped_queue_full}")
+            expect(mut log, unreachable_count(at_a, 2) == 1, "a full queue reported ${unreachable_count(at_a, 2)} times")
+            // The queue has drained: there is room again, and a new overflow is a new report.
+            expect(mut log, a.queued(2) == 0, "queued after draining ${a.queued(2)}")
+            // The byte bound: two appends of 1,500 bytes fit in 4,000, the third does not.
+            Transport.send(a, [append(1, 2, 1, 1_500), append(1, 2, 2, 1_500), append(1, 2, 3, 1_500)])
+            expect(mut log, a.queued(2) == 2, "queued by bytes ${a.queued(2)}")
+            // A snapshot that does not fit is reported failed at once.
+            Transport.send(a, [snapshot(1, 2, 900, snapshot_bytes(5_000, seed))])
+            let _ = Transport.poll(a, mut at_a)
+            expect(mut log, snapshot_reports(at_a, 2) == [false], "snapshot into a full queue: ${snapshot_reports(at_a, 2)}")
+            expect(mut log, unreachable_count(at_a, 2) == 2, "second overflow reported ${unreachable_count(at_a, 2) - 1} times")
+            expect(mut log, a.stats().dropped_queue_full == 14, "dropped in all ${a.stats().dropped_queue_full}")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: a full inbox drops what arrives and says so in the stream's answer" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c => c.inbox_capacity = 4 }) { a, b =>
+            let log: Vec<str> = []
+            let envelopes: Vec<pact.v1.Envelope> = [seal(SIM_CLUSTER, beat(1, 2, 100 + i)) for i in 0..10]
+            let answer: str = raw_stream(2, envelopes)
+            expect(mut log, answer == "4/0/6", "ten into an inbox of four: $answer")
+            let at_b: Vec<Event> = []
+            let _ = Transport.poll(b, mut at_b)
+            expect(mut log, commits(at_b) == [100, 101, 102, 103], "b kept ${commits(at_b)}")
+            expect(mut log, b.stats().recv_dropped_full == 6, "b dropped ${b.stats().recv_dropped_full}")
+            // Polling made room.
+            let again: str = raw_stream(2, [seal(SIM_CLUSTER, beat(1, 2, 200))])
+            expect(mut log, again == "1/0/0", "after polling: $again")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: envelopes for another cluster or another node end the stream and are counted" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+            let log: Vec<str> = []
+            let good = seal(SIM_CLUSTER, beat(1, 2, 100))
+            let other_cluster = seal(SIM_CLUSTER + 1, beat(1, 2, 101))
+            let other_node = seal(SIM_CLUSTER, beat(1, 3, 102))
+            let r1: str = raw_stream(2, [good.clone(), other_cluster, good.clone()])
+            expect(mut log, r1 == "Code.FailedPrecondition: cluster id mismatch", "wrong cluster: $r1")
+            let r2: str = raw_stream(2, [good.clone(), other_node, good.clone()])
+            expect(mut log, r2 == "Code.FailedPrecondition: not the node this was sent to", "wrong node: $r2")
+            let at_b: Vec<Event> = []
+            let _ = Transport.poll(b, mut at_b)
+            // Only what came before the bad envelope on each stream got through.
+            expect(mut log, commits(at_b) == [100, 100], "b got ${commits(at_b)}")
+            let st: Stats = b.stats()
+            expect(mut log, st.recv_wrong_cluster == 1, "wrong cluster counted ${st.recv_wrong_cluster}")
+            expect(mut log, st.recv_wrong_destination == 1, "wrong node counted ${st.recv_wrong_destination}")
+            // The probe refuses the same two things.
+            let p1: str = raw_probe(2, pact.v1.ProbeRequest { cluster_id: SIM_CLUSTER, r#from: 1, to: 2 })
+            let p2: str = raw_probe(2, pact.v1.ProbeRequest { cluster_id: SIM_CLUSTER + 1, r#from: 1, to: 2 })
+            let p3: str = raw_probe(2, pact.v1.ProbeRequest { cluster_id: SIM_CLUSTER, r#from: 1, to: 3 })
+            expect(mut log, p1 == "ok 2", "good probe: $p1")
+            expect(mut log, p2 == "Code.FailedPrecondition: cluster id mismatch", "probe from another cluster: $p2")
+            expect(mut log, p3 == "Code.FailedPrecondition: not the node this was sent to", "probe for another node: $p3")
+            let end: Stats = b.stats()
+            expect(mut log, end.recv_wrong_cluster == 2 && end.recv_wrong_destination == 2, "after probes ${end.recv_wrong_cluster} and ${end.recv_wrong_destination}")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: a transport refuses to talk to a node of another cluster or with another id" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        // Node 2 believes it is in another cluster; node 1 also thinks node 3
+        // lives at node 2's address.
+        let a = GrpcTransport.new(sim_config(1, seed))?
+        defer a.close()
+        let cb = sim_config(2, seed)
+        cb.cluster_id = SIM_CLUSTER + 1
+        let b = GrpcTransport.new(cb)?
+        defer b.close()
+        let la = listen(sim_address(1))?
+        defer la.close()
+        let lb = listen(sim_address(2))?
+        defer lb.close()
+        Transport.add_peer(a, 2, sim_address(2))
+        Transport.add_peer(a, 3, sim_address(2))
+        let wrong: Vec<str> = scope {
+            let log: Vec<str> = []
+            let ra = fork { a.run(la) }
+            let rb = fork { b.run(lb) }
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            for round in 0..4 {
+                Transport.send(a, [beat(1, 2, 100 + round), beat(1, 3, 200 + round)])
+                sim_pass(60)
+            }
+            let _ = Transport.poll(a, mut at_a)
+            let _ = Transport.poll(b, mut at_b)
+            expect(mut log, at_b.len() == 0, "node 2 was handed ${at_b.len()} messages")
+            expect(mut log, unreachable_count(at_a, 2) == 1 && unreachable_count(at_a, 3) == 1, "unreachable ${unreachable_count(at_a, 2)} and ${unreachable_count(at_a, 3)}")
+            let sa: Stats = a.stats()
+            let sb: Stats = b.stats()
+            expect(mut log, sa.connects == 0 && sa.sent == 0, "a connected ${sa.connects} times and sent ${sa.sent}")
+            expect(mut log, sa.connect_failures >= 2, "a counted ${sa.connect_failures} failed dials")
+            expect(mut log, sb.recv_wrong_cluster >= 2, "b counted ${sb.recv_wrong_cluster} from another cluster")
+            a.stop()
+            b.stop()
+            std.tasks.Task.join_ok(move ra)
+            std.tasks.Task.join_ok(move rb)
+            log
+        }
+        assert told(wrong) == ""
+        assert std.sim.NetCtrl.open_socket_count() == 2
+    }
+}
+
+test "sim: malformed and oversized payloads are refused one by one and the stream goes on" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c =>
+            c.max_message_bytes = 2_000
+            c.snapshot_chunk_bytes = 1_000
+        }) { a, b =>
+            let log: Vec<str> = []
+            let good = seal(SIM_CLUSTER, beat(1, 2, 100))
+            // Not a raftpb.Message at all: field 2 announces 100 bytes and has 2.
+            let garbage = seal_encoded(SIM_CLUSTER, 1, 2, [0x12, 0x64, 0x01, 0x02])
+            // A real message under an envelope that names another sender.
+            let forged = seal_encoded(SIM_CLUSTER, 9, 2, beat(1, 2, 101).encode())
+            // 2,100 bytes of entry: over the limit of 2,000, under gRPC's.
+            let big = seal(SIM_CLUSTER, append(1, 2, 5, 2_100))
+            let r1: str = raw_stream(2, [good.clone(), garbage, forged, big, good.clone()])
+            expect(mut log, r1 == "2/3/0", "mixed stream: $r1")
+            let at_b: Vec<Event> = []
+            let _ = Transport.poll(b, mut at_b)
+            expect(mut log, commits(at_b) == [100, 100], "b got ${commits(at_b)}")
+            let st: Stats = b.stats()
+            expect(mut log, st.recv_malformed == 2, "malformed counted ${st.recv_malformed}")
+            expect(mut log, st.recv_oversize == 1, "oversize counted ${st.recv_oversize}")
+            // Far over the limit: gRPC itself refuses the message and ends the stream.
+            let huge = seal(SIM_CLUSTER, append(1, 2, 6, 8_000))
+            let r2: str = raw_stream(2, [huge, good.clone()])
+            expect(mut log, r2.starts_with("Code.ResourceExhausted"), "huge envelope: $r2")
+            let _ = Transport.poll(b, mut at_b)
+            expect(mut log, commits(at_b) == [100, 100], "after the huge envelope b got ${commits(at_b)}")
+            // The sending side refuses an oversized message before it is queued.
+            Transport.send(a, [append(1, 2, 7, 2_100), beat(1, 2, 300)])
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => commits(evs).contains(300) }, "the message behind the oversized one: ${commits(at_b)}")
+            expect(mut log, a.stats().dropped_oversize == 1 && a.stats().sent == 1, "a dropped ${a.stats().dropped_oversize} and sent ${a.stats().sent}")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: a snapshot with a bad checksum, a gap or a missing end is refused" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c => c.max_snapshot_bytes = 50_000 }) { a, b =>
+            let log: Vec<str> = []
+            let data: Vec<u8> = snapshot_bytes(10_000, seed)
+            let msg = snapshot(1, 2, 900, data.clone())
+            let _ = take_snapshot_data(mut msg)
+            let head: Vec<u8> = msg.encode()
+            let good: str = raw_snapshot(2, snapshot_chunks(SIM_CLUSTER, 1, 2, head.view_of(), data.view_of(), 3_000), true)
+            expect(mut log, good == "ok 10000", "whole snapshot: $good")
+            let bad_crc = snapshot_chunks(SIM_CLUSTER, 1, 2, head.view_of(), data.view_of(), 3_000)
+            bad_crc[3].crc32c = bad_crc[3].crc32c ^ 1
+            let r1: str = raw_snapshot(2, bad_crc, true)
+            expect(mut log, r1 == "Code.InvalidArgument: malformed message", "bad checksum: $r1")
+            let flipped = snapshot_chunks(SIM_CLUSTER, 1, 2, head.view_of(), data.view_of(), 3_000)
+            flipped[1].data[7] = flipped[1].data[7] ^ 0x40
+            let r2: str = raw_snapshot(2, flipped, true)
+            expect(mut log, r2 == "Code.InvalidArgument: malformed message", "flipped bit: $r2")
+            let all = snapshot_chunks(SIM_CLUSTER, 1, 2, head.view_of(), data.view_of(), 3_000)
+            let gap: Vec<pact.v1.SnapshotChunk> = [all[0].clone(), all[2].clone(), all[3].clone()]
+            let r3: str = raw_snapshot(2, gap, true)
+            expect(mut log, r3 == "Code.InvalidArgument: malformed message", "gap: $r3")
+            let short: Vec<pact.v1.SnapshotChunk> = [all[0].clone(), all[1].clone()]
+            let r4: str = raw_snapshot(2, short, true)
+            expect(mut log, r4 == "Code.InvalidArgument: snapshot ended before its last chunk", "no last chunk: $r4")
+            let r5: str = raw_snapshot(2, snapshot_chunks(SIM_CLUSTER + 1, 1, 2, head.view_of(), data.view_of(), 3_000), true)
+            expect(mut log, r5 == "Code.FailedPrecondition: cluster id mismatch", "another cluster: $r5")
+            let r6: str = raw_snapshot(2, snapshot_chunks(SIM_CLUSTER, 1, 2, head.view_of(), snapshot_bytes(60_000, 1).view_of(), 30_000), true)
+            expect(mut log, r6 == "Code.ResourceExhausted: message too large", "over the snapshot limit: $r6")
+            let not_snap: Vec<u8> = beat(1, 2, 5).encode()
+            let r7: str = raw_snapshot(2, snapshot_chunks(SIM_CLUSTER, 1, 2, not_snap.view_of(), data.view_of(), 3_000), true)
+            expect(mut log, r7 == "Code.InvalidArgument: malformed message", "a heartbeat as a snapshot: $r7")
+            sim_pass(50)
+            let at_b: Vec<Event> = []
+            let _ = Transport.poll(b, mut at_b)
+            expect(mut log, at_b.len() == 1, "b was handed ${at_b.len()} snapshots")
+            let st: Stats = b.stats()
+            expect(mut log, st.snapshots_received == 1 && st.snapshots_rejected == 7, "b counted ${st.snapshots_received} received, ${st.snapshots_rejected} rejected")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+test "sim: peers are added, removed and re-addressed while running" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        // Node 2 exists twice: at its first address, and where it "moves" to.
+        let a = GrpcTransport.new(sim_config(1, seed))?
+        defer a.close()
+        let b = GrpcTransport.new(sim_config(2, seed))?
+        defer b.close()
+        let moved = GrpcTransport.new(sim_config(2, seed))?
+        defer moved.close()
+        let la = listen(sim_address(1))?
+        defer la.close()
+        let lb = listen(sim_address(2))?
+        defer lb.close()
+        let lm = listen(sim_address(3))?
+        defer lm.close()
+        let wrong: Vec<str> = scope {
+            let log: Vec<str> = []
+            let ra = fork { a.run(la) }
+            let rb = fork { b.run(lb) }
+            let rm = fork { moved.run(lm) }
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            let at_m: Vec<Event> = []
+            // Unknown peer: dropped and counted.
+            Transport.send(a, [beat(1, 2, 100)])
+            expect(mut log, a.stats().dropped_no_peer == 1, "to an unknown peer: ${a.stats().dropped_no_peer} dropped")
+            // Added while running.
+            Transport.add_peer(a, 2, sim_address(2))
+            Transport.send(a, [beat(1, 2, 101)])
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 1) }, "after add_peer b got ${commits(at_b)}")
+            // Re-addressed: the link moves to the new address.
+            Transport.update_peer(a, 2, sim_address(3))
+            Transport.send(a, [beat(1, 2, 102)])
+            expect(mut log, sim_await(moved, mut at_m, 1_000) { evs => has_received(evs, 1) }, "after update_peer the new address got ${commits(at_m)}")
+            let _ = Transport.poll(b, mut at_b)
+            expect(mut log, commits(at_b) == [101] && commits(at_m) == [102], "old address ${commits(at_b)}, new address ${commits(at_m)}")
+            expect(mut log, a.stats().connects == 2, "connects after the move ${a.stats().connects}")
+            // Removed: dropped again, and the link is closed.
+            Transport.remove_peer(a, 2)
+            Transport.send(a, [beat(1, 2, 103)])
+            sim_pass(100)
+            let _ = Transport.poll(moved, mut at_m)
+            expect(mut log, commits(at_m) == [102], "after remove_peer the peer got ${commits(at_m)}")
+            expect(mut log, a.stats().dropped_no_peer == 2, "after remove_peer dropped ${a.stats().dropped_no_peer}")
+            // Removed with messages still queued: they are dropped, not sent to the next occupant.
+            Transport.add_peer(a, 2, sim_address(2))
+            Transport.send(a, beats(1, 2, 200, 5))
+            Transport.remove_peer(a, 2)
+            Transport.add_peer(a, 3, sim_address(3))
+            Transport.send(a, [beat(1, 3, 300)])
+            sim_pass(200)
+            let _ = Transport.poll(b, mut at_b)
+            let _ = Transport.poll(moved, mut at_m)
+            let _ = Transport.poll(a, mut at_a)
+            expect(mut log, commits(at_b) == [101], "messages queued for a removed peer reached ${commits(at_b)}")
+            expect(mut log, a.stats().dropped_removed == 5, "dropped for the removed peer ${a.stats().dropped_removed}")
+            // Node "3" at that address is really node 2: the probe says so and nothing is sent.
+            expect(mut log, commits(at_m) == [102], "a node with another id was sent ${commits(at_m)}")
+            expect(mut log, unreachable_count(at_a, 3) == 1, "the wrong node at the address was reported ${unreachable_count(at_a, 3)} times")
+            // More peers than there are slots: refused and counted.
+            for id in 10..20 { Transport.add_peer(a, id, sim_address(2)) }
+            expect(mut log, a.stats().peers_refused == 7, "peers refused ${a.stats().peers_refused}")
+            a.stop()
+            b.stop()
+            moved.stop()
+            std.tasks.Task.join_ok(move ra)
+            std.tasks.Task.join_ok(move rb)
+            std.tasks.Task.join_ok(move rm)
+            log
+        }
+        assert told(wrong) == ""
+        assert std.sim.NetCtrl.open_socket_count() == 3
+    }
+}
