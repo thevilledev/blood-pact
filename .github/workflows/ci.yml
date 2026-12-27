@@ -1,7 +1,9 @@
 name: ci
 
 on:
+  # Pushes to a branch with a pull request run once, as the pull request.
   push:
+    branches: [main]
   pull_request:
 
 permissions:
