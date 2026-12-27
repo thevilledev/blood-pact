@@ -1,0 +1,55 @@
+/// One simulated disk per node, so that a power cut on one node loses that
+/// node's unsynced writes and nobody else's.
+///
+/// `std.sys.SimFs` answers every file-system call from the `std.sim.Disk`
+/// in scope. `Disks` is a `std.sim.Disk` that holds one `std.sim.SimFs`
+/// value per node and sends each call to the disk of the node that
+/// `Current` names. The simulation selects a node before it calls into it.
+namespace pact.testkit.cluster
+
+/// Which node's disk the file system in scope reaches.
+pub shareable service Current {
+    fn node() -> u64;
+    fn select(node: u64);
+}
+
+pub layer Current.Cell(): Current {
+    let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    fn node() -> u64 { std.sync.Shared.with(cur, { a => a.load(.SeqCst) }) }
+    fn select(node: u64) { std.sync.Shared.with(cur, { a => a.store(node, .SeqCst) }) }
+}
+
+priv fn no_faults() -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at: 0, space: 0 } }
+
+priv fn pool_run(mut pool: Vec<std.sim.SimFs>, i: u64, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    while pool.len() <= i { pool.push(std.sim.sim_fs(no_faults())) }
+    std.sim.sim_fs_run(mut pool[i], op)?
+}
+
+/// A `std.sim.Disk` per node: every operation goes to the disk of the
+/// node `Current` names. Disks are made empty on first use.
+pub layer Disks(): std.sim.Disk needs { Current } {
+    let pool: std.sync.Shared<std.sync.Mutex<Vec<std.sim.SimFs>>> = std.sync.Shared.new_mutex<Vec<std.sim.SimFs>>([])
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let i = Current.node()
+        let got: Result<std.sim.SimOut, std.sys.IoError> = std.sync.Shared.with_mutex(pool, { mut m => try pool_run(mut m, i, op) })
+        match got {
+            .Ok(out) => out,
+            .Err(e) => fail e,
+        }
+    }
+    fn crash(seed: u64) {
+        let i = Current.node()
+        std.sync.Shared.with_mutex(pool, { mut m => if i < m.len() { std.sim.sim_fs_crash(mut m[i], seed) } })
+    }
+    fn crash_from(mut t: std.Tape) {
+        let i = Current.node()
+        std.sync.Shared.with_mutex(pool, { mut m => if i < m.len() { std.sim.sim_fs_crash_from(mut m[i], mut t) } })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        let _ = f
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let _ = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+    }
+}

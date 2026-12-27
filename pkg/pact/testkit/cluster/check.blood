@@ -1,0 +1,318 @@
+/// The checkers: what must hold in every run, kept outside the nodes so
+/// that a crash cannot make a node forget what it did.
+namespace pact.testkit.cluster
+
+/// A broken invariant: which, and what was seen.
+pub struct Violation {
+    pub property: str
+    pub detail: str
+}
+
+priv fn broken(property: str, detail: str) -> Violation { Violation { property: property.clone(), detail: detail.clone() } }
+
+/// One index of the log as the cluster applied it.
+priv struct Slot {
+    term: u64
+    hash: u64
+    command: Option<Command>
+    /// 0 an empty entry, 1 a command, 2 a configuration change.
+    kind: u8
+}
+
+/// What a node's store held when it last finished a write: the state a
+/// restart must find again.
+@derive(Copy, Eq)
+pub struct Claim {
+    pub term: u64 = 0
+    pub vote: u64 = 0
+    pub commit: u64 = 0
+    pub last: u64 = 0
+    pub last_term: u64 = 0
+    pub snapshot: u64 = 0
+}
+
+pub struct Checker {
+    /// `log[i - 1]` is what was applied at index `i`, by whichever node got
+    /// there first. Every other node must apply the same.
+    priv log: Vec<Slot> = []
+    /// The state machine run over `log`.
+    priv model: Kv = Kv {}
+    /// `digests[i]`: the model's fingerprint after index `i`.
+    priv digests: Vec<u64> = []
+    /// The registers after each index, `KEYS` per index.
+    priv values: Vec<u64> = []
+    /// For each command that took effect: `(client, seq)` to its index.
+    priv effective: Map<(u64, u64), u64> = Map.new()
+    /// `(term, leader)` for every leader seen.
+    priv leaders: Map<u64, u64> = Map.new()
+    /// `(voter, term)` to the candidate the vote went to.
+    priv votes: Map<(u64, u64), u64> = Map.new()
+    /// The configuration after each index that changed it, ascending.
+    priv confs: Vec<(u64, pact.pb.ConfState)> = []
+    /// The first members: entries up to this index are the bootstrap, where
+    /// a member holds the whole first configuration before applying it.
+    priv bootstrap: u64 = 0
+    /// The highest position of a finished client operation.
+    priv done: u64 = 0
+    /// Highest term each node has sent a message in.
+    priv sent_terms: Map<u64, u64> = Map.new()
+}
+
+pub fn Checker.new(bootstrap: u64) -> Checker {
+    let c = Checker { bootstrap }
+    c.digests.push(c.model.digest())
+    for v in c.model.values { c.values.push(v) }
+    c
+}
+
+/// The last index any node has applied.
+pub fn Checker.applied(c: Checker) -> u64 { c.log.len() }
+
+pub fn Checker.term_at(c: Checker, index: u64) -> u64 {
+    if index == 0 || index > c.log.len() { return 0 }
+    c.log[index - 1].term
+}
+
+/// Whether the entry applied at `index` was a command.
+pub fn Checker.command_at(c: Checker, index: u64) -> Option<Command> {
+    if index == 0 || index > c.log.len() { return .None }
+    c.log[index - 1].command
+}
+
+/// Election safety: at most one leader per term, ever.
+pub fn Checker.leader(mut c: Checker, id: u64, term: u64) fails { Violation } {
+    match c.leaders.lookup(term) {
+        .Some(other) => if other != id { fail broken("election safety", "nodes $other and $id both led term $term") },
+        .None => c.leaders.insert(term, id),
+    }
+}
+
+/// The leader recorded for `term`, if any.
+pub fn Checker.leader_of(c: Checker, term: u64) -> Option<u64> { c.leaders.lookup(term) }
+
+/// A node votes at most once per term, also across a crash: `voter` told
+/// `candidate` it has its vote in `term`.
+pub fn Checker.vote(mut c: Checker, voter: u64, term: u64, candidate: u64) fails { Violation } {
+    match c.votes.lookup((voter, term)) {
+        .Some(other) => if other != candidate { fail broken("one vote per term", "node $voter voted for $other and for $candidate in term $term") },
+        .None => c.votes.insert((voter, term), candidate),
+    }
+}
+
+/// `node` sent a message stamped `term`: by then the term must be durable.
+pub fn Checker.sent(mut c: Checker, node: u64, term: u64) {
+    if term > (c.sent_terms.lookup(node) ?? 0) { c.sent_terms.insert(node, term) }
+}
+
+/// State machine safety, log matching and durability: `node` gave its
+/// state machine `r`. Nobody may ever apply anything else at that index,
+/// and nobody may apply an index before the one below it was applied by
+/// someone.
+///
+/// `kind`: what the node says the entry was: 0 an empty entry, 1 a
+/// command, 2 a configuration change.
+pub fn Checker.apply(mut c: Checker, node: u64, r: Record, kind: u8) fails { Violation } {
+    if r.index == 0 || r.index > c.log.len() + 1 {
+        fail broken("log matching", "node $node applied index ${r.index}, but nothing was applied at ${c.log.len() + 1} yet")
+    }
+    if r.index <= c.log.len() {
+        let s = c.log[r.index - 1]
+        if s.term != r.term || s.hash != r.hash || s.command != r.command || s.kind != kind {
+            fail broken("state machine safety", "node $node applied a different entry at index ${r.index}: term ${r.term}, where term ${s.term} was applied before")
+        }
+        return
+    }
+    c.log.push(Slot { term: r.term, hash: r.hash, command: r.command, kind })
+    c.model.applied = r.index
+    if r.command is .Some(cmd) {
+        let took = cmd.seq > model_session(c.model, cmd.client)
+        if took {
+            c.model.values[cmd.key] = cmd.value
+            model_set_session(mut c.model, cmd.client, cmd.seq)
+            c.effective.insert((cmd.client, cmd.seq), r.index)
+        }
+        if took != r.effective {
+            fail broken("state machine safety", "node $node treated the command at index ${r.index} as ${if r.effective { "new" } else { "a repeat" }}, the model disagrees")
+        }
+    }
+    c.digests.push(c.model.digest())
+    for v in c.model.values { c.values.push(v) }
+}
+
+priv fn model_session(m: Kv, client: u64) -> u64 {
+    for s in m.sessions {
+        if s.0 == client { return s.1 }
+    }
+    0
+}
+
+priv fn model_set_session(mut m: Kv, client: u64, seq: u64) {
+    for i in 0..m.sessions.len() {
+        if m.sessions[i].0 == client {
+            m.sessions[i] = (client, seq)
+            return
+        }
+    }
+    m.sessions.push((client, seq))
+    m.sessions.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// The state of `node`'s state machine after it applied up to `applied`
+/// must be the state the log gives at that index: this is what catches a
+/// snapshot that does not hold the state it claims, and a restart that
+/// skipped entries.
+pub fn Checker.state(c: Checker, node: u64, applied: u64, digest: u64) fails { Violation } {
+    if applied > c.log.len() {
+        fail broken("state machine safety", "node $node holds state at index $applied, but the log was only applied up to ${c.log.len()}")
+    }
+    if c.digests[applied] != digest {
+        fail broken("state machine safety", "node $node at index $applied does not hold the state the log gives there")
+    }
+}
+
+/// Whether two configurations are the same membership.
+pub fn same_conf(a: pact.pb.ConfState, b: pact.pb.ConfState) -> bool {
+    a.voters == b.voters && a.learners == b.learners && a.voters_outgoing == b.voters_outgoing
+        && a.learners_next == b.learners_next && a.auto_leave() == b.auto_leave()
+}
+
+pub fn conf_str(c: pact.pb.ConfState) -> str {
+    let s = "voters=${ids_str(c.voters)}"
+    if c.voters_outgoing.len() > 0 { s.push(" outgoing=${ids_str(c.voters_outgoing)}") }
+    if c.learners.len() > 0 { s.push(" learners=${ids_str(c.learners)}") }
+    if c.learners_next.len() > 0 { s.push(" learners_next=${ids_str(c.learners_next)}") }
+    if c.auto_leave() { s.push(" autoleave") }
+    s
+}
+
+pub fn ids_str(ids: [u64]) -> str {
+    let s = "("
+    for i in 0..ids.len() {
+        if i > 0 { s.push(" ") }
+        std.text.push_u64(mut s, ids[i])
+    }
+    s.push(")")
+    s
+}
+
+/// Membership: `node` applied a configuration change at `index` and now
+/// holds `conf`. Every node that applies that index must hold the same.
+pub fn Checker.conf_change(mut c: Checker, node: u64, index: u64, conf: pact.pb.ConfState) fails { Violation } {
+    if index < c.bootstrap { return }
+    let i = c.confs.len()
+    while i > 0 {
+        i -= 1
+        if c.confs[i].0 == index {
+            if !same_conf(c.confs[i].1, conf) {
+                fail broken("membership", "node $node holds ${conf_str(conf)} after index $index, another node held ${conf_str(c.confs[i].1)}")
+            }
+            return
+        }
+        if c.confs[i].0 < index { break }
+    }
+    if c.confs.len() > 0 && c.confs[c.confs.len() - 1].0 > index {
+        fail broken("membership", "node $node reported a configuration change at index $index that nobody reported in order")
+    }
+    c.confs.push((index, conf.clone()))
+}
+
+/// The configuration in force after `index`, once the bootstrap is over.
+pub fn Checker.conf_at(c: Checker, index: u64) -> Option<pact.pb.ConfState> {
+    let i = c.confs.len()
+    while i > 0 {
+        i -= 1
+        if c.confs[i].0 <= index { return .Some(c.confs[i].1.clone()) }
+    }
+    .None
+}
+
+/// The index of the latest configuration change any node has applied.
+pub fn Checker.conf_index(c: Checker) -> u64 {
+    if c.confs.len() == 0 { return 0 }
+    c.confs[c.confs.len() - 1].0
+}
+
+/// The latest configuration any node has applied.
+pub fn Checker.conf(c: Checker) -> pact.pb.ConfState {
+    if c.confs.len() == 0 { return pact.pb.ConfState {} }
+    c.confs[c.confs.len() - 1].1.clone()
+}
+
+/// Membership: the configuration a node uses is the one the log gives at
+/// its applied index. Configurations change only by applying entries.
+pub fn Checker.node_conf(c: Checker, node: u64, applied: u64, conf: pact.pb.ConfState) fails { Violation } {
+    if applied < c.bootstrap { return }
+    let .Some(want) = c.conf_at(applied) else { return }
+    if !same_conf(want, conf) {
+        fail broken("membership", "node $node at index $applied uses ${conf_str(conf)}, the log gives ${conf_str(want)}")
+    }
+}
+
+/// The position below which nothing that starts now may be ordered: the
+/// highest position of an operation that has already finished.
+pub fn Checker.floor(c: Checker) -> u64 { c.done }
+
+/// Linearizability, writes: a write was acknowledged to its client after
+/// the node it was proposed at applied index `index`. It must have taken
+/// effect in the log at or before that index, and after everything that
+/// had finished when it was invoked (`floor`).
+pub fn Checker.write_done(mut c: Checker, cmd: Command, index: u64, floor: u64) fails { Violation } {
+    let .Some(at) = c.effective.lookup((cmd.client, cmd.seq)) else {
+        fail broken("durability", "write ${cmd.client}/${cmd.seq} was acknowledged at index $index but never took effect in the log")
+    }
+    if at > index {
+        fail broken("linearizability", "write ${cmd.client}/${cmd.seq} was acknowledged at index $index, before it took effect at $at")
+    }
+    if at <= floor {
+        fail broken("linearizability", "write ${cmd.client}/${cmd.seq} took effect at index $at, not after position $floor that had finished before it began")
+    }
+    if at > c.done { c.done = at }
+}
+
+/// Where the write took effect, if it did.
+pub fn Checker.effect_of(c: Checker, cmd: Command) -> Option<u64> { c.effective.lookup((cmd.client, cmd.seq)) }
+
+/// Linearizability, reads: a read of `key` served by a node that had
+/// applied up to `position` returned `value`. It must be the register's
+/// value at that position, and the position must not be before anything
+/// that had finished when the read was invoked (`floor`).
+pub fn Checker.read_done(mut c: Checker, key: u64, value: u64, position: u64, floor: u64) fails { Violation } {
+    if position > c.log.len() {
+        fail broken("linearizability", "read served at index $position, beyond anything applied")
+    }
+    if position < floor {
+        fail broken("linearizability", "stale read: served at index $position, but position $floor had finished before the read began")
+    }
+    let want = c.values[position * KEYS + key]
+    if want != value {
+        fail broken("linearizability", "read of register $key at index $position returned $value, the log gives $want")
+    }
+    if position > c.done { c.done = position }
+}
+
+/// Durability at a restart: the store must hold what it held when the
+/// node last finished a write. `in_flight`: the node went down inside a
+/// write of a `Ready`, which may have landed whole; then only what cannot
+/// go back is checked. A commit index may always be behind: the store
+/// holds one back until the next write.
+pub fn Checker.restart(c: Checker, node: u64, before: Claim, after: Claim, in_flight: bool) fails { Violation } {
+    let sent = c.sent_terms.lookup(node) ?? 0
+    if after.term < sent {
+        fail broken("durability", "node $node restarted at term ${after.term} after sending a message in term $sent")
+    }
+    if c.votes.lookup((node, after.term)) is .Some(to) {
+        if after.vote != to {
+            fail broken("durability", "node $node restarted in term ${after.term} with vote ${after.vote}, it had told node $to it has its vote")
+        }
+    }
+    if after.term < before.term || (after.term == before.term && before.vote != 0 && after.vote != before.vote) {
+        fail broken("durability", "node $node restarted with term ${after.term} vote ${after.vote}, it had saved term ${before.term} vote ${before.vote}")
+    }
+    if after.snapshot < before.snapshot {
+        fail broken("durability", "node $node restarted with its snapshot at ${after.snapshot}, it had saved one at ${before.snapshot}")
+    }
+    if in_flight { return }
+    if after.term != before.term || after.vote != before.vote || after.last != before.last || after.last_term != before.last_term || after.snapshot != before.snapshot || after.commit > before.commit {
+        fail broken("durability", "node $node restarted with term ${after.term} vote ${after.vote} commit ${after.commit} last ${after.last}@${after.last_term} snapshot ${after.snapshot}; it had saved term ${before.term} vote ${before.vote} commit ${before.commit} last ${before.last}@${before.last_term} snapshot ${before.snapshot}")
+    }
+}

@@ -1,0 +1,535 @@
+/// The nodes of the simulation and everything that touches them: starting
+/// and stopping, power cuts, handing messages over, and reading what each
+/// `advance_ready` produced into the checkers.
+namespace pact.testkit.cluster
+
+/// Every node keeps its store here, each on its own disk.
+priv const DIR: str = "/pact"
+
+/// A link holds at most this many messages; the oldest goes first.
+priv const QUEUE_MAX: u64 = 48
+
+priv fn broke(property: str, detail: str) -> Violation { Violation { property: property.clone(), detail: detail.clone() } }
+
+/// One call on the selected node's disk. These control calls do not fail.
+priv fn disk(op: std.sim.SimOp) -> std.sim.SimOut needs { std.sim.Disk } {
+    (try std.sim.Disk.run(op)).ok() ?? std.sim.SimOut.Done
+}
+
+/// Whether the cut armed on the selected disk has fired.
+priv fn cut_hit() -> bool needs { std.sim.Disk } {
+    match disk(.CutState) {
+        .Cut { hit, .. } => hit,
+        _ => false,
+    }
+}
+
+/// A fingerprint of every file under `path` on the selected disk, as the
+/// running system sees them.
+priv fn fingerprint(path: str) -> u64 needs { std.sim.Disk } {
+    let sum: u64 = 0
+    match disk(.List { path: path.clone() }) {
+        .Entries { entries } => {
+            for e in entries {
+                let p = "$path/${e.name}"
+                if e.kind is .Dir {
+                    sum = sum.wrapping_add(fingerprint(p))
+                } else {
+                    match disk(.Read { path: p.clone() }) {
+                        .Bytes { bytes } => sum = sum.wrapping_add(std.hash.xxh64(bytes, std.hash.xxh64(std.bytes.of_str(p), 1))),
+                        _ => sum = sum.wrapping_add(std.hash.xxh64(std.bytes.of_str(p), 2)),
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    sum
+}
+
+pub fn claim_of(d: pact.node.Durable) -> Claim {
+    Claim { term: d.term, vote: d.vote, commit: d.commit, last: d.last, last_term: d.last_term, snapshot: d.snapshot }
+}
+
+priv fn failure_str(f: pact.node.Failure) -> str {
+    let cause = match f.cause {
+        .Store(e) => match e {
+            .Io => "store: i/o error",
+            .Failed => "store: failed earlier",
+            .Corrupt(_) => "store: corrupt",
+            .Kv(_) => "store: engine error",
+            .Storage(_) => "store: storage error",
+            .OutOfBound => "store: out of bound",
+            .LogFull => "store: log full",
+            .Locked => "store: locked",
+            .Mismatch => "store: mismatch",
+        },
+        .BadSnapshot => "the state machine refused the snapshot",
+        .BadEntry => "an entry that cannot be applied",
+    }
+    "${f.phase}: $cause"
+}
+
+priv fn error_str(e: pact.node.Error) -> str {
+    match e {
+        .Stopped(f) => failure_str(f),
+        .Config => "bad configuration",
+        .Dropped => "dropped",
+        .ConfChangeRefused => "conf change refused",
+    }
+}
+
+pub fn msg_str(m: pact.pb.Message) -> str {
+    let s = "${m.kind().name()} ${m.from()}->${m.to()} t${m.term()}"
+    match m.kind() {
+        .MsgApp => s.push(" prev ${m.index()}@${m.log_term()} +${m.entries.len()} commit ${m.commit()}"),
+        .MsgAppResp => s.push(if m.reject() { " reject ${m.index()} hint ${m.reject_hint()}" } else { " ok ${m.index()}" }),
+        .MsgVote | .MsgPreVote => s.push(" last ${m.index()}@${m.log_term()}"),
+        .MsgVoteResp | .MsgPreVoteResp => s.push(if m.reject() { " reject" } else { " grant" }),
+        .MsgSnap => {
+            if m.snapshot is .Some(sn) { s.push(" snapshot ${sn.index()}@${sn.term()}") }
+        },
+        .MsgHeartbeat => s.push(" commit ${m.commit()}"),
+        _ => {},
+    }
+    s
+}
+
+/// The power goes: what the disk had not made durable is lost, torn or
+/// kept, as the seed says. Reports whether anything written was lost.
+priv fn power_loss(mut w: World, id: u64, mut rt: verify.ReachTracker) needs { std.sim.Disk } {
+    let before = fingerprint(DIR)
+    let _ = disk(.CutCrash { seed: w.rng.next() })
+    let after = fingerprint(DIR)
+    if before != after {
+        let _ = rt.sometimes(SITE_UNSYNCED, true)
+        w.note("node $id: the power cut lost unsynced writes")
+    }
+    w.members[id].armed = false
+}
+
+/// Opens node `id`: its first start or a restart. With `stall`, it does
+/// not handle a `Ready` for a while: a slow recovery.
+pub fn start(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, stall: bool, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    Current.select(id)
+    let was = w.members[id]
+    let first = !was.used
+    let peers: Vec<u64> = []
+    if id <= w.plan.initial {
+        for p in 1..w.plan.initial + 1 { peers.push(p) }
+    }
+    // Sometimes the power goes again while the node recovers.
+    let arm = !first && !w.quiet && w.plan.crashes && !was.armed && w.rng.chance(1, 6)
+    if arm {
+        let _ = disk(.Cut { at: w.rng.span(1, 14), before: w.rng.chance(1, 2) })
+        w.members[id].armed = true
+    }
+    if !first && w.config.sabotage is .Amnesia && w.rng.chance(1, 3) {
+        let _ = disk(.Reset)
+        w.note("sabotage: node $id's disk comes back empty")
+    }
+    let opened = try pact.node.Node.open(DIR, w.plan.options(id, peers), Kv {})
+    match move opened {
+        .Err(e) => {
+            if !cut_hit() { fail broke("recovery", "node $id could not open its store: ${error_str(e)}") }
+            power_loss(mut w, id, mut rt)
+            let _ = rt.sometimes(SITE_RECOVERY_CRASH, true)
+            w.counts.crashes += 1
+            w.note("node $id lost power while recovering")
+            return
+        },
+        .Ok(node) => nodes.push(move node),
+    }
+    let pos = nodes.len() - 1
+    w.order.push(id)
+    let now = claim_of(nodes[pos].durable())
+    let applied = nodes[pos].applied()
+    let repaired = nodes[pos].stats().repaired_bytes
+    w.members[id].used = true
+    w.members[id].up = true
+    w.members[id].pos = pos
+    w.members[id].life = was.life + 1
+    w.members[id].journal_at = 0
+    w.members[id].dirty = true
+    w.members[id].high_before = was.high
+    w.members[id].stalled_until = if stall { w.step + w.rng.span(40, 300) } else { 0 }
+    w.members[id].stalled_ticks = 0
+    w.counts.restarts += 1
+    if first {
+        w.members[id].joining = id > w.plan.initial
+        w.members[id].was_member = id <= w.plan.initial
+        w.note("node $id starts")
+    } else {
+        w.note("node $id restarts: term ${now.term} vote ${now.vote} commit ${now.commit} last ${now.last}@${now.last_term} snapshot ${now.snapshot}${if stall { ", stalled" } else { "" }}")
+        w.check.restart(id, was.claim, now, was.in_flight)?
+        if repaired > 0 {
+            let _ = rt.sometimes(SITE_REPAIR, true)
+            w.note("node $id: the store cut $repaired bytes of a holed WAL tail")
+        }
+        if was.mid_install && now.snapshot > was.claim.snapshot {
+            // The install had reached the disk whole before the power went.
+            let _ = rt.sometimes(SITE_INSTALL_AFTER_CRASH, true)
+            w.members[id].mid_install = false
+        }
+    }
+    w.members[id].claim = now
+    w.members[id].in_flight = false
+    w.check.state(id, applied, nodes[pos].state_machine().digest())?
+    observe(mut w, nodes, id, mut rt)?
+}
+
+/// How a node goes down.
+@derive(Copy, Eq)
+pub enum Down {
+    /// The power goes.
+    Power
+    /// The process is killed; the operating system keeps what it wrote.
+    Kill
+    /// A clean shutdown.
+    Stop
+}
+
+/// Takes node `id` out of the running nodes.
+pub fn take_down(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, how: Down, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } {
+    Current.select(id)
+    let m = w.members[id]
+    if !m.up { return }
+    let pos = m.pos
+    if nodes[pos].flushed() > 0 { let _ = rt.sometimes(SITE_KV_FLUSH, true) }
+    let power = how is .Power || m.armed
+    let taken = (try nodes.swap_remove(pos)).ok()
+    let _ = try w.order.swap_remove(pos)
+    if pos < w.order.len() { w.members[w.order[pos]].pos = pos }
+    if move taken is .Some(node) {
+        if power {
+            // Nothing more reaches the disk, also not from closing.
+            if !cut_hit() { let _ = disk(.Cut { at: 1, before: true }) }
+            pact.node.Node.close_quiet(move node)
+        } else if how is .Stop {
+            let _ = try pact.node.Node.close(move node)
+        } else {
+            pact.node.Node.close_quiet(move node)
+        }
+    }
+    if power { power_loss(mut w, id, mut rt) }
+    w.members[id].up = false
+    w.members[id].dirty = false
+    w.members[id].stalled_until = 0
+    // Nobody will report on what was proposed there.
+    for i in 0..w.writes.len() {
+        if w.writes[i].state is .Pending && w.writes[i].node == id { w.writes[i].state = .Open }
+    }
+}
+
+/// Node `id` stopped itself: a write to its store failed. That is right
+/// only if the simulation cut the power under it.
+pub fn fail_node(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, f: pact.node.Failure, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    Current.select(id)
+    if !cut_hit() { fail broke("fatal store error", "node $id stopped without a fault: ${failure_str(f)}") }
+    let pos = w.members[id].pos
+    if nodes[pos].is_leader() { w.crashed_leaders.push((id, nodes[pos].term())) }
+    if f.phase is .SaveSnapshot { w.members[id].mid_install = true }
+    w.members[id].in_flight = true
+    w.counts.crashes += 1
+    let _ = rt.sometimes(SITE_WRITE_CRASH, true)
+    w.note("node $id lost power inside a write (${failure_str(f)})")
+    take_down(mut w, mut nodes, id, .Power, mut rt)
+}
+
+/// Looks at what node `id` has become: leaders and candidates are recorded.
+pub fn observe(mut w: World, nodes: Vec<pact.node.Node<Kv>>, id: u64, mut rt: verify.ReachTracker) fails { Violation } {
+    let pos = w.members[id].pos
+    let term = nodes[pos].term()
+    match nodes[pos].role() {
+        .Leader => {
+            if w.check.leader_of(term) is .None {
+                w.check.leader(id, term)?
+                w.counts.leaders += 1
+                w.note("node $id leads term $term")
+                for c in w.crashed_leaders {
+                    if c.0 != id && c.1 < term { let _ = rt.sometimes(SITE_LEADER_CRASH, true) }
+                }
+                w.crashed_leaders.clear()
+                if w.isolated is .Some(old) {
+                    if old.0 != id && old.1 < term {
+                        let _ = rt.sometimes(SITE_DEPOSED, true)
+                        w.isolated = .None
+                    }
+                }
+                if w.transfer is .Some(t) {
+                    if t.0 == id && term > t.1 { let _ = rt.sometimes(SITE_TRANSFER, true) }
+                    w.transfer = .None
+                }
+            } else {
+                w.check.leader(id, term)?
+            }
+        },
+        .Candidate => {
+            if w.members[id].cand_term != term {
+                w.members[id].cand_term = term
+                w.candidates.push((term, id))
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Puts a message a node handed out on the network.
+priv fn send(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, move m: pact.pb.Message) fails { Violation } {
+    let from = m.from()
+    let to = m.to()
+    let term = m.term()
+    match m.kind() {
+        // A pre-vote names the term the candidate would move to, not one
+        // anybody is in.
+        .MsgPreVote | .MsgPreVoteResp => {},
+        _ => if term > 0 { w.check.sent(from, term) },
+    }
+    match m.kind() {
+        .MsgVote => w.check.vote(from, term, from)?,
+        .MsgVoteResp => if !m.reject() { w.check.vote(from, term, to)? },
+        _ => {},
+    }
+    if to == 0 || to > MAX_ID || to == from { return }
+    if w.net.is_blocked(from, to) || w.members[to].retired {
+        w.counts.dropped += 1
+        lost(mut w, mut nodes, m)
+        return
+    }
+    let l = link(from, to)
+    if w.net.queues[l].len() >= QUEUE_MAX {
+        let old = (try w.net.queues[l].remove(0)).ok()
+        w.net.queued -= 1
+        w.counts.dropped += 1
+        if old is .Some(o) { lost(mut w, mut nodes, o) }
+    }
+    w.net.push(move m)
+}
+
+/// A message did not arrive. The sender's transport notices some of that:
+/// always for a snapshot, as etcd requires.
+pub fn lost(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, m: pact.pb.Message) {
+    let from = m.from()
+    if !w.members[from].up { return }
+    let pos = w.members[from].pos
+    if m.kind() is .MsgSnap {
+        let _ = try nodes[pos].report_snapshot(m.to(), .Failure)
+        w.members[from].dirty = true
+    } else if w.rng.chance(1, 4) {
+        let _ = try nodes[pos].report_unreachable(m.to())
+        w.members[from].dirty = true
+    }
+}
+
+/// Hands `m` to its receiver.
+pub fn hand(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, move m: pact.pb.Message, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let to = m.to()
+    let from = m.from()
+    if !w.members[to].up {
+        w.counts.dropped += 1
+        lost(mut w, mut nodes, m)
+        return
+    }
+    let snapshot = m.kind() is .MsgSnap
+    Current.select(to)
+    if snapshot && !w.quiet && w.plan.crashes && !w.members[to].armed && w.rng.chance(1, 3) {
+        // The power goes while the snapshot is being installed.
+        let _ = disk(.Cut { at: w.rng.span(1, 10), before: w.rng.chance(1, 2) })
+        w.members[to].armed = true
+    }
+    let pos = w.members[to].pos
+    let _ = try nodes[pos].step(move m)
+    w.counts.delivered += 1
+    w.members[to].dirty = true
+    observe(mut w, nodes, to, mut rt)?
+    if snapshot {
+        if w.step >= w.members[to].stalled_until { ready(mut w, mut nodes, to, mut rt)? }
+        if w.members[from].up {
+            let _ = try nodes[w.members[from].pos].report_snapshot(to, .Finish)
+            w.members[from].dirty = true
+        }
+    } else {
+        maybe_ready(mut w, mut nodes, to, mut rt)?
+    }
+}
+
+/// After an input: most of the time the node handles its `Ready` at once,
+/// sometimes it waits and takes several inputs in one.
+pub fn maybe_ready(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    if !w.members[id].up || w.step < w.members[id].stalled_until { return }
+    if w.quiet || w.rng.chance(4, 5) { ready(mut w, mut nodes, id, mut rt)? }
+}
+
+/// Node `id` handles everything pending, and the simulation reads the
+/// result: persist, send, apply, advance happened inside.
+pub fn ready(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    if !w.members[id].up { return }
+    Current.select(id)
+    let pos = w.members[id].pos
+    let was_leader = nodes[pos].is_leader()
+    let out = pact.node.Output {}
+    let got = try nodes[pos].advance_ready(mut out)
+    w.members[id].dirty = false
+    w.members[id].stalled_ticks = 0
+    w.counts.readies += 1
+    absorb(mut w, mut nodes, id, out, was_leader, mut rt)?
+    match got {
+        .Ok(_) => {
+            w.members[id].claim = claim_of(nodes[pos].durable())
+            observe(mut w, nodes, id, mut rt)?
+        },
+        .Err(.Stopped(f)) => fail_node(mut w, mut nodes, id, f, mut rt)?,
+        .Err(_) => {},
+    }
+}
+
+priv fn kind_code(k: pact.node.Kind) -> u8 {
+    match k {
+        .Empty => 0,
+        .Command => 1,
+        .ConfChange => 2,
+    }
+}
+
+/// Reads what one `advance_ready` of node `id` produced.
+priv fn absorb(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, out: pact.node.Output, was_leader: bool, mut rt: verify.ReachTracker) fails { Violation } {
+    let pos = w.members[id].pos
+    let life = w.members[id].life
+    // What the state machine was given must be what the node reports.
+    let from = w.members[id].journal_at
+    let journal_len = nodes[pos].state_machine().journal.len()
+    if journal_len - from != out.applied.len() {
+        fail broke("state machine safety", "node $id reports ${out.applied.len()} applied entries, its state machine was given ${journal_len - from}")
+    }
+    for i in 0..out.applied.len() {
+        let a = out.applied[i]
+        let r = nodes[pos].state_machine().journal[from + i]
+        if r.index != a.index || r.term != a.term {
+            fail broke("state machine safety", "node $id reports index ${a.index} term ${a.term} applied, its state machine was given index ${r.index} term ${r.term}")
+        }
+        let fresh = r.index > w.check.applied()
+        w.check.apply(id, r, kind_code(a.kind))?
+        if fresh { w.counts.applied += 1 }
+        if r.index <= w.members[id].high_before { let _ = rt.sometimes(SITE_REAPPLIED, true) }
+        if r.index > w.members[id].high { w.members[id].high = r.index }
+        if w.members[id].joining {
+            w.members[id].joining = false
+            let _ = rt.sometimes(SITE_JOINED, true)
+        }
+        if a.conf is .Some(conf) { conf_applied(mut w, id, a.index, conf, was_leader, mut rt)? }
+    }
+    w.members[id].journal_at = journal_len
+    for p in out.installed {
+        w.counts.installs += 1
+        let _ = rt.sometimes(SITE_SNAPSHOT, true)
+        w.note("node $id installed the snapshot at ${p.index}@${p.term}")
+        if p.index > w.members[id].high { w.members[id].high = p.index }
+        if w.members[id].mid_install {
+            let _ = rt.sometimes(SITE_INSTALL_AFTER_CRASH, true)
+            w.members[id].mid_install = false
+        }
+        if w.members[id].joining {
+            w.members[id].joining = false
+            let _ = rt.sometimes(SITE_JOINED, true)
+        }
+    }
+    let applied = nodes[pos].applied()
+    w.check.state(id, applied, nodes[pos].state_machine().digest())?
+    if out.applied.len() > 0 || out.installed.len() > 0 {
+        w.check.node_conf(id, applied, nodes[pos].status().conf)?
+    }
+    // Outcomes of what clients proposed here.
+    for a in out.applied {
+        if !a.local || !(a.kind is .Command) { continue }
+        // "Proposed here" must be true: this node, in this life, appended
+        // an entry at that index in that term.
+        if w.attempts.lookup((id, life, a.index)) != .Some(a.term) {
+            fail broke("proposal results", "node $id reports the entry at ${a.index}@${a.term} as proposed there, but it accepted no such proposal")
+        }
+        write_applied(mut w, id, life, a, mut rt)?
+    }
+    for p in out.lost {
+        // "Lost" must be true: another entry was applied at that index.
+        if w.attempts.lookup((id, life, p.index)) == .Some(p.term) && w.check.term_at(p.index) == p.term {
+            fail broke("proposal results", "node $id reports its proposal at ${p.index}@${p.term} lost, but that entry was applied")
+        }
+        let _ = rt.sometimes(SITE_LOST, true)
+        w.note("node $id: its proposal at ${p.index}@${p.term} is lost")
+        reopen(mut w, id, life, p)
+    }
+    for p in out.unknown { reopen(mut w, id, life, p) }
+    for r in out.reads { read_served(mut w, nodes, id, life, r, mut rt)? }
+    for m in out.messages { send(mut w, mut nodes, m.clone())? }
+}
+
+/// A configuration change was applied at `id`.
+priv fn conf_applied(mut w: World, id: u64, index: u64, conf: pact.pb.ConfState, was_leader: bool, mut rt: verify.ReachTracker) fails { Violation } {
+    let before = w.check.conf()
+    let known = w.check.conf_index()
+    w.check.conf_change(id, index, conf)?
+    let ids = conf_ids(conf)
+    if was_leader && !has_id(ids, id) && index > w.plan.initial {
+        let _ = rt.sometimes(SITE_LEADER_REMOVED, true)
+        w.note("node $id applied its own removal while leader")
+    }
+    if index <= known || index <= w.plan.initial { return }
+    // The first node to apply it.
+    w.counts.conf_changes += 1
+    let _ = rt.sometimes(SITE_CONF, true)
+    w.note("configuration after index $index: ${conf_str(conf)}")
+    for x in ids { w.members[x].was_member = true }
+    if conf.voters_outgoing.len() > 0 {
+        w.joint_entered = true
+    } else if before.voters_outgoing.len() > 0 && w.joint_entered {
+        let _ = rt.sometimes(SITE_JOINT, true)
+    }
+    for x in conf.voters {
+        if has_id(before.learners, x) || has_id(before.learners_next, x) { let _ = rt.sometimes(SITE_PROMOTED, true) }
+    }
+}
+
+/// A command proposed at node `id` in this life was applied there: its
+/// client is told.
+priv fn write_applied(mut w: World, id: u64, life: u64, a: pact.node.Applied, mut rt: verify.ReachTracker) fails { Violation } {
+    for i in 0..w.writes.len() {
+        let wr = w.writes[i]
+        if wr.node != id || wr.life != life || wr.index != a.index || wr.term != a.term { continue }
+        if !(wr.state is .Pending || wr.state is .Open) { continue }
+        w.check.write_done(wr.cmd, a.index, wr.floor)?
+        w.writes[i].state = .Done
+        w.counts.acked += 1
+        if a.result.len() == 1 && a.result[0] == 0 { let _ = rt.sometimes(SITE_REPEAT, true) }
+        if wr.cmd.client >= 1 && wr.cmd.client <= w.clients.len() { w.clients[wr.cmd.client - 1].current = .None }
+        return
+    }
+}
+
+/// No outcome will come for the proposal at `p`.
+priv fn reopen(mut w: World, id: u64, life: u64, p: pact.node.Position) {
+    for i in 0..w.writes.len() {
+        if w.writes[i].state is .Pending && w.writes[i].node == id && w.writes[i].life == life && w.writes[i].index == p.index && w.writes[i].term == p.term {
+            w.writes[i].state = .Open
+        }
+    }
+}
+
+/// A read may be served at node `id`: the client gets the register as the
+/// node holds it now.
+priv fn read_served(mut w: World, nodes: Vec<pact.node.Node<Kv>>, id: u64, life: u64, r: pact.node.Read, mut rt: verify.ReachTracker) fails { Violation } {
+    if r.ctx.len() != 8 { return }
+    let op = std.bytes.load_u64_be(r.ctx, 0)
+    if op >= w.reads.len() { return }
+    let rd = w.reads[op]
+    if rd.done || rd.node != id || rd.life != life { return }
+    let pos = w.members[id].pos
+    if r.index < rd.floor {
+        fail broke("linearizability", "node $id was given read index ${r.index} for a read that began after position ${rd.floor} had finished")
+    }
+    let applied = nodes[pos].applied()
+    let value = nodes[pos].state_machine().values[rd.key]
+    w.check.read_done(rd.key, value, applied, rd.floor)?
+    w.reads[op].done = true
+    w.counts.reads_served += 1
+    let _ = rt.sometimes(SITE_READ, true)
+    if !nodes[pos].is_leader() { let _ = rt.sometimes(SITE_FOLLOWER_READ, true) }
+}

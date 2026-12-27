@@ -1,0 +1,17 @@
+/// `pact.testkit.cluster`: a deterministic simulation of a Blood Pact
+/// cluster: real nodes on real stores over a simulated disk per node and an
+/// in-memory network, driven from a seed.
+Package {
+    name: "pact.testkit.cluster"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "pact", caps: [] }
+        Dep { name: "pact.pb", caps: [] }
+        Dep { name: "pact.store", caps: [.Fs] }
+        Dep { name: "pact.node", caps: [.Fs] }
+        Dep { name: "verify", source: .Blood }
+    ]
+}
