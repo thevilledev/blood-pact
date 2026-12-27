@@ -312,8 +312,8 @@ All numbers below are from Blood 0.0.24 on Linux x86-64.
 
 **Simulator** (`sim_tests.blood`, deterministic, each test on seeds 0 to 7;
 `blood test pkg/pact/net -k sim: --seeds 0:64` was also run: 16 seeded tests on
-64 seeds, 1,024 cases, all passed, in six and a half minutes. The seed feeds the simulator and
-`Config.seed`):
+64 seeds, 1,024 cases, all passed, in about eight minutes. The seed feeds the
+simulator and `Config.seed`):
 
 | Test | What it shows |
 |---|---|
@@ -347,7 +347,7 @@ has no socket open except the listeners the test still holds.
 | large messages | ten messages of exactly 4 MiB with small ones between and two 3 MiB snapshots, on one connection without a failure; 4 MiB + 1 byte is refused by `send` |
 
 The three live tests were run 30 times in a row after the last change to the
-sending order: 90 passes, no failure.
+sending order, and 15 times more on the final code: 135 passes, no failure.
 
 **Wire** (`wire_tests.blood`, `interop/go/transport`):
 
@@ -430,8 +430,8 @@ Things in Blood 0.0.24's `pkg/grpc` and `pkg/http` that shaped the design:
   the first chunk of a snapshot had been written without a read, the next read
   ended the connection with `Internal: http/2 protocol error`. The sender now
   waits for an answer before more than `stream_max_bytes` are outstanding
-  (`GrpcTransport.settle`). With that, 90 consecutive runs of the live tests
-  passed, including ten messages of exactly 4 MiB in a row.
+  (`GrpcTransport.settle`). With that, 45 consecutive runs of each live test
+  passed, one of which sends ten messages of exactly 4 MiB in a row.
 - **A call without a deadline can block forever** in a write to a peer that
   has stopped reading. Every call here has a deadline, which is why the
   message stream is renewed by age.
