@@ -1,0 +1,218 @@
+/// The client API's wire format against Go protobuf.
+///
+/// `interop/go/kv` compiles `proto/pact/v1/kv.proto` and writes
+/// `interop/go/kv/testdata/kv_vectors.txt`: one line per message with its
+/// type, a label and its bytes as Go protobuf encodes them. The list here
+/// holds the same messages, built from the Blood code generated from the
+/// same file. The bytes must be the same; every line must also decode and
+/// encode back to itself. What Blood writes is stored beside Go's file and
+/// read by the Go test.
+namespace pact.kv
+
+priv const GO_KV_VECTORS: str = "interop/go/kv/testdata/kv_vectors.txt"
+priv const BLOOD_KV_VECTORS: str = "interop/go/kv/testdata/kv_vectors_blood.txt"
+
+priv struct WireVector {
+    kind: str
+    label: str
+    wire: Vec<u8>
+}
+
+priv fn vec_of(kind: str, label: str, move wire: Vec<u8>) -> WireVector { WireVector { kind: kind.clone(), label: label.clone(), wire } }
+
+priv fn vector_header() -> std.Option<pact.v1.ResponseHeader> {
+    .Some(pact.v1.ResponseHeader { cluster_id: 7, member_id: 2, raft_term: 5, revision: 1234 })
+}
+
+priv fn k1() -> Vec<u8> { std.bytes.of_str("k1") }
+priv fn v1() -> Vec<u8> { std.bytes.of_str("v1") }
+priv fn k2() -> Vec<u8> { std.bytes.of_str("k2") }
+priv fn raw_bytes() -> Vec<u8> { [0x00, 0xff, 0x10] }
+
+/// The same messages, in the same order, as `Vectors` in
+/// `interop/go/kv/vectors.go`.
+priv fn kv_vectors() -> Vec<WireVector> {
+    let max: u64 = std.u64.MAX
+    [
+        vec_of("ResponseHeader", "plain", pact.v1.ResponseHeader { cluster_id: 7, member_id: 2, raft_term: 5, revision: 1234 }.encode()),
+        vec_of("ResponseHeader", "largest", pact.v1.ResponseHeader { cluster_id: max, member_id: max, raft_term: max, revision: max }.encode()),
+        vec_of("Error", "not-leader", pact.v1.Error { code: .ErrorNotLeader, message: "not the leader", leader_id: 3, leader_address: "127.0.0.1:2379" }.encode()),
+        vec_of("Error", "not-ready", pact.v1.Error { code: .ErrorNotReady, message: "learner 4 has 0 of 9 entries" }.encode()),
+        vec_of("KeyValue", "plain", pact.v1.KeyValue { key: k1(), value: v1(), version: 3, create_revision: 10, mod_revision: 12 }.encode()),
+        vec_of("OpenSessionRequest", "empty", pact.v1.OpenSessionRequest {}.encode()),
+        vec_of("OpenSessionResponse", "opened", pact.v1.OpenSessionResponse { header: vector_header(), session_id: 41 }.encode()),
+        vec_of("CloseSessionRequest", "plain", pact.v1.CloseSessionRequest { session_id: 41 }.encode()),
+        vec_of("GetRequest", "serializable", pact.v1.GetRequest { key: k1(), serializable: true }.encode()),
+        vec_of("GetResponse", "found", pact.v1.GetResponse {
+            header: vector_header(), found: true,
+            kv: .Some(pact.v1.KeyValue { key: k1(), value: raw_bytes(), version: 3, create_revision: 10, mod_revision: 12 }),
+        }.encode()),
+        vec_of("GetResponse", "timed-out", pact.v1.GetResponse {
+            header: vector_header(), error: .Some(pact.v1.Error { code: .ErrorTimedOut, message: "no answer in time" }),
+        }.encode()),
+        vec_of("PutRequest", "in-session", pact.v1.PutRequest { session_id: 41, sequence: 2, key: k1(), value: raw_bytes() }.encode()),
+        vec_of("PutRequest", "no-session", pact.v1.PutRequest { key: k2(), value: v1() }.encode()),
+        vec_of("PutResponse", "done", pact.v1.PutResponse { header: vector_header(), version: 4 }.encode()),
+        vec_of("DeleteRequest", "plain", pact.v1.DeleteRequest { session_id: 41, sequence: 3, key: k1() }.encode()),
+        vec_of("DeleteResponse", "deleted", pact.v1.DeleteResponse { header: vector_header(), deleted: true }.encode()),
+        vec_of("CompareAndSwapRequest", "version", pact.v1.CompareAndSwapRequest { session_id: 41, sequence: 4, key: k1(), expect_version: 4, value: v1() }.encode()),
+        vec_of("CompareAndSwapRequest", "value", pact.v1.CompareAndSwapRequest { session_id: 41, sequence: 5, key: k1(), compare: .Value, expect_value: raw_bytes(), value: v1() }.encode()),
+        vec_of("CompareAndSwapRequest", "mod-revision-delete", pact.v1.CompareAndSwapRequest { session_id: 41, sequence: 6, key: k1(), compare: .ModRevision, expect_mod_revision: 12, delete: true }.encode()),
+        vec_of("CompareAndSwapResponse", "succeeded", pact.v1.CompareAndSwapResponse { header: vector_header(), succeeded: true, version: 5, mod_revision: 20 }.encode()),
+        vec_of("RangeRequest", "all-fields", pact.v1.RangeRequest { start: k1(), end: k2(), prefix: raw_bytes(), limit: 100, serializable: true, keys_only: true }.encode()),
+        vec_of("RangeResponse", "two", pact.v1.RangeResponse {
+            header: vector_header(),
+            kvs: [
+                pact.v1.KeyValue { key: k1(), value: v1(), version: 1, create_revision: 8, mod_revision: 8 },
+                pact.v1.KeyValue { key: k2(), version: 2, create_revision: 9, mod_revision: 11 },
+            ],
+            more: true, next: k2(),
+        }.encode()),
+        vec_of("StatusRequest", "digest", pact.v1.StatusRequest { digest: true }.encode()),
+        vec_of("StatusResponse", "leader", pact.v1.StatusResponse {
+            header: vector_header(), version: "0.1.0", role: "leader", leader_id: 2, term: 5, commit_index: 1234, applied_index: 1233,
+            snapshot_index: 1000, first_index: 501, last_index: 1240, boots: 3, keys: 17, store_bytes: 4096, sessions: 5, pending: 1,
+            voters: [1, 2, 3], learners: [4],
+            progress: [
+                pact.v1.PeerProgress { id: 1, matched: 1240, active: true },
+                pact.v1.PeerProgress { id: 4, matched: 7, learner: true },
+            ],
+            store_writes: 900, snapshots: 2, installs: 1, ticks_skipped: 6, connections: 9, state_digest: max,
+        }.encode()),
+        vec_of("StatusResponse", "removed", pact.v1.StatusResponse { header: vector_header(), role: "follower", removed: true }.encode()),
+        vec_of("MemberListRequest", "serializable", pact.v1.MemberListRequest { serializable: true }.encode()),
+        vec_of("MemberListResponse", "two", pact.v1.MemberListResponse {
+            header: vector_header(),
+            members: [
+                pact.v1.Member { id: 1, peer_address: "10.0.0.1:2380", client_address: "10.0.0.1:2379" },
+                pact.v1.Member { id: 4, peer_address: "10.0.0.4:2380", client_address: "10.0.0.4:2379", learner: true },
+            ],
+        }.encode()),
+        vec_of("MemberAddRequest", "plain", pact.v1.MemberAddRequest { id: 4, peer_address: "10.0.0.4:2380", client_address: "10.0.0.4:2379" }.encode()),
+        vec_of("MemberPromoteRequest", "plain", pact.v1.MemberPromoteRequest { id: 4 }.encode()),
+        vec_of("MemberRemoveRequest", "plain", pact.v1.MemberRemoveRequest { id: 3 }.encode()),
+        vec_of("TransferLeadershipRequest", "plain", pact.v1.TransferLeadershipRequest { target_id: 2 }.encode()),
+        vec_of("SnapshotResponse", "plain", pact.v1.SnapshotResponse { header: vector_header(), snapshot_index: 1000 }.encode()),
+    ]
+}
+
+priv fn vector_hex(wire: Vec<u8>) -> str {
+    if wire.is_empty() { "-" } else { std.enc.hex_str(wire) }
+}
+
+/// The corpus as Blood writes it.
+priv fn blood_kv_corpus() -> str {
+    let out = std.text.Builder.new()
+    out.push_str("# pact.v1 KV vectors (proto/pact/v1/kv.proto), encoded by the Blood code generated from it.\n")
+    out.push_str("# Written by `PACT_WRITE_VECTORS=1 blood test pkg/pact/kv/ -k \"vectors:\"`; read by interop/go/kv. Do not edit.\n")
+    for v in kv_vectors() { out.push_str("${v.kind} ${v.label} ${vector_hex(v.wire)}\n") }
+    out.to_str()
+}
+
+/// Decodes `wire` as the message `kind` names and encodes it again;
+/// `.None` if it does not decode or the kind is not known.
+priv fn again(kind: str, wire: [u8]) -> Option<Vec<u8>> {
+    let o = proto.Options.standard()
+    match kind {
+        "ResponseHeader" => (try pact.v1.ResponseHeader.decode(wire, o)).ok().map { move m => m.encode() },
+        "Error" => (try pact.v1.Error.decode(wire, o)).ok().map { move m => m.encode() },
+        "KeyValue" => (try pact.v1.KeyValue.decode(wire, o)).ok().map { move m => m.encode() },
+        "OpenSessionRequest" => (try pact.v1.OpenSessionRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "OpenSessionResponse" => (try pact.v1.OpenSessionResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        "CloseSessionRequest" => (try pact.v1.CloseSessionRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "GetRequest" => (try pact.v1.GetRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "GetResponse" => (try pact.v1.GetResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        "PutRequest" => (try pact.v1.PutRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "PutResponse" => (try pact.v1.PutResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        "DeleteRequest" => (try pact.v1.DeleteRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "DeleteResponse" => (try pact.v1.DeleteResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        "CompareAndSwapRequest" => (try pact.v1.CompareAndSwapRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "CompareAndSwapResponse" => (try pact.v1.CompareAndSwapResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        "RangeRequest" => (try pact.v1.RangeRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "RangeResponse" => (try pact.v1.RangeResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        "StatusRequest" => (try pact.v1.StatusRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "StatusResponse" => (try pact.v1.StatusResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        "MemberListRequest" => (try pact.v1.MemberListRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "MemberListResponse" => (try pact.v1.MemberListResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        "MemberAddRequest" => (try pact.v1.MemberAddRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "MemberPromoteRequest" => (try pact.v1.MemberPromoteRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "MemberRemoveRequest" => (try pact.v1.MemberRemoveRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "TransferLeadershipRequest" => (try pact.v1.TransferLeadershipRequest.decode(wire, o)).ok().map { move m => m.encode() },
+        "SnapshotResponse" => (try pact.v1.SnapshotResponse.decode(wire, o)).ok().map { move m => m.encode() },
+        _ => .None,
+    }
+}
+
+/// What is wrong with a corpus, line by line; empty if nothing.
+priv fn check_kv_corpus(text: str) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let want: Vec<WireVector> = kv_vectors()
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if line.len() == 0 || line.starts_with("#") { continue }
+        let words: Vec<str> = line.split(" ")
+        if words.len() != 3 {
+            wrong.push("a line of ${words.len()} words")
+            continue
+        }
+        if n >= want.len() {
+            wrong.push("more lines than vectors")
+            break
+        }
+        let v = want[n]
+        n += 1
+        if words[0] != v.kind || words[1] != v.label {
+            wrong.push("line $n is ${words[0]} ${words[1]}, want ${v.kind} ${v.label}")
+            continue
+        }
+        // The same message, the same bytes.
+        if words[2] != vector_hex(v.wire) {
+            wrong.push("${v.kind} ${v.label}: Go wrote ${words[2]}, Blood writes ${vector_hex(v.wire)}")
+            continue
+        }
+        // And read back from them.
+        match again(v.kind, v.wire.view_of()) {
+            .Some(b) => {
+                if b != v.wire { wrong.push("${v.kind} ${v.label}: decoded and encoded again, the bytes differ") }
+            },
+            .None => wrong.push("${v.kind} ${v.label}: does not decode"),
+        }
+    }
+    if n != want.len() { wrong.push("$n lines for ${want.len()} vectors") }
+    wrong
+}
+
+test "vectors: Go protobuf and the generated Blood code write the same bytes for the same messages, and Blood reads them back" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(GO_KV_VECTORS)?
+        let wrong = check_kv_corpus(text)
+        if wrong.len() > 0 { std.test.fail_msg("${wrong}") }
+        assert kv_vectors().len() == 32
+    }
+}
+
+test "vectors: the Blood vector file is current" {
+    provide { std.sys.Host } {
+        let fresh: str = blood_kv_corpus()
+        // PACT_WRITE_VECTORS=1 blood test pkg/pact/kv/ -k "vectors:" rewrites the file.
+        if std.sys.Env.var_non_empty("PACT_WRITE_VECTORS") is .Some(_) {
+            std.sys.Fs.write(BLOOD_KV_VECTORS, std.bytes.of_str(fresh))?
+        }
+        let stored = std.sys.Fs.read_text(BLOOD_KV_VECTORS)?
+        assert stored == fresh
+        assert check_kv_corpus(fresh).len() == 0
+    }
+}
+
+test "vectors: the check can fail: a changed byte, a swapped line and a missing line are noticed" {
+    provide { std.sys.Host } {
+        let good: str = blood_kv_corpus()
+        assert check_kv_corpus(good).len() == 0
+        let changed: str = good.replace("ResponseHeader plain 0807", "ResponseHeader plain 0808")
+        assert changed != good && check_kv_corpus(changed).len() == 1
+        let renamed: str = good.replace("CloseSessionRequest plain", "MemberRemoveRequest plain")
+        assert renamed != good && check_kv_corpus(renamed).len() > 0
+        let short: str = good.replace("MemberPromoteRequest plain 0804\n", "")
+        assert short != good && check_kv_corpus(short).len() > 0
+    }
+}
