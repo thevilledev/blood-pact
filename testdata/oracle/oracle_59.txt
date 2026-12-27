@@ -1,0 +1,212 @@
+log-level NONE
+----
+ok
+
+add-nodes 2 voters=(1,2) index=3 read-only=sometimes
+----
+invalid read-only option "sometimes"
+
+add-nodes 5 voters=(1,2,3,4,5) index=4 step-down-on-removal=true prevote=true
+----
+ok
+
+campaign 5
+----
+ok
+
+stabilize
+----
+ok
+
+log-level WARN
+----
+ok
+
+propose-conf-change 5 transition=implicit
+r5
+----
+ok
+
+transfer-leadership from=5 to=3
+----
+ok
+
+set-randomized-election-timeout 5 timeout=3
+----
+ok
+
+tick-heartbeat 5
+----
+ok
+
+compact 5 5
+----
+log is empty: first index=6, last index=5
+
+compact 1 5
+----
+log is empty: first index=6, last index=5
+
+propose 5 prop_1
+----
+raft proposal dropped
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+stabilize
+----
+> 5 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  5->1 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryConfChangeV2 r5]
+  5->2 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryConfChangeV2 r5]
+  5->3 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryConfChangeV2 r5]
+  5->4 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryConfChangeV2 r5]
+  5->3 MsgApp Term:1 Log:1/6 Commit:5
+  5->1 MsgHeartbeat Term:1 Log:0/0 Commit:5
+  5->2 MsgHeartbeat Term:1 Log:0/0 Commit:5
+  5->3 MsgHeartbeat Term:1 Log:0/0 Commit:5
+  5->4 MsgHeartbeat Term:1 Log:0/0 Commit:5
+> 1 receiving messages
+  5->1 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryConfChangeV2 r5]
+  5->1 MsgHeartbeat Term:1 Log:0/0 Commit:5
+> 2 receiving messages
+  5->2 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryConfChangeV2 r5]
+  5->2 MsgHeartbeat Term:1 Log:0/0 Commit:5
+> 3 receiving messages
+  5->3 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryConfChangeV2 r5]
+  5->3 MsgApp Term:1 Log:1/6 Commit:5
+  5->3 MsgHeartbeat Term:1 Log:0/0 Commit:5
+> 4 receiving messages
+  5->4 MsgApp Term:1 Log:1/5 Commit:5 Entries:[1/6 EntryConfChangeV2 r5]
+  5->4 MsgHeartbeat Term:1 Log:0/0 Commit:5
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  1->5 MsgHeartbeatResp Term:1 Log:0/0
+  1->5 MsgAppResp Term:1 Log:0/6
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  2->5 MsgHeartbeatResp Term:1 Log:0/0
+  2->5 MsgAppResp Term:1 Log:0/6
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  3->5 MsgHeartbeatResp Term:1 Log:0/0
+  3->5 MsgAppResp Term:1 Log:0/6
+  3->5 MsgAppResp Term:1 Log:0/6
+> 4 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  4->5 MsgHeartbeatResp Term:1 Log:0/0
+  4->5 MsgAppResp Term:1 Log:0/6
+> 5 receiving messages
+  1->5 MsgHeartbeatResp Term:1 Log:0/0
+  1->5 MsgAppResp Term:1 Log:0/6
+  2->5 MsgHeartbeatResp Term:1 Log:0/0
+  2->5 MsgAppResp Term:1 Log:0/6
+  3->5 MsgHeartbeatResp Term:1 Log:0/0
+  3->5 MsgAppResp Term:1 Log:0/6
+  3->5 MsgAppResp Term:1 Log:0/6
+  4->5 MsgHeartbeatResp Term:1 Log:0/0
+  4->5 MsgAppResp Term:1 Log:0/6
+> 5 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:5 Commit:6
+  CommittedEntries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  5->1 MsgApp Term:1 Log:1/6 Commit:5
+  5->2 MsgApp Term:1 Log:1/6 Commit:5
+  5->1 MsgApp Term:1 Log:1/6 Commit:6
+  5->2 MsgApp Term:1 Log:1/6 Commit:6
+  5->3 MsgApp Term:1 Log:1/6 Commit:6
+  5->4 MsgApp Term:1 Log:1/6 Commit:6
+  5->3 MsgApp Term:1 Log:1/6 Commit:6
+  5->3 MsgTimeoutNow Term:1 Log:0/0
+  5->4 MsgApp Term:1 Log:1/6 Commit:6
+> 1 receiving messages
+  5->1 MsgApp Term:1 Log:1/6 Commit:5
+  5->1 MsgApp Term:1 Log:1/6 Commit:6
+> 2 receiving messages
+  5->2 MsgApp Term:1 Log:1/6 Commit:5
+  5->2 MsgApp Term:1 Log:1/6 Commit:6
+> 3 receiving messages
+  5->3 MsgApp Term:1 Log:1/6 Commit:6
+  5->3 MsgApp Term:1 Log:1/6 Commit:6
+  5->3 MsgTimeoutNow Term:1 Log:0/0
+  WARN 3 cannot campaign at term 1 since there are still pending configuration changes to apply
+> 4 receiving messages
+  5->4 MsgApp Term:1 Log:1/6 Commit:6
+  5->4 MsgApp Term:1 Log:1/6 Commit:6
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:5 Commit:6
+  CommittedEntries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  1->5 MsgAppResp Term:1 Log:0/6
+  1->5 MsgAppResp Term:1 Log:0/6
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:5 Commit:6
+  CommittedEntries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  2->5 MsgAppResp Term:1 Log:0/6
+  2->5 MsgAppResp Term:1 Log:0/6
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:5 Commit:6
+  CommittedEntries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  3->5 MsgAppResp Term:1 Log:0/6
+  3->5 MsgAppResp Term:1 Log:0/6
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:5 Commit:6
+  CommittedEntries:
+  1/6 EntryConfChangeV2 r5
+  Messages:
+  4->5 MsgAppResp Term:1 Log:0/6
+  4->5 MsgAppResp Term:1 Log:0/6
+> 5 receiving messages
+  1->5 MsgAppResp Term:1 Log:0/6
+  1->5 MsgAppResp Term:1 Log:0/6
+  2->5 MsgAppResp Term:1 Log:0/6
+  2->5 MsgAppResp Term:1 Log:0/6
+  3->5 MsgAppResp Term:1 Log:0/6
+  3->5 MsgAppResp Term:1 Log:0/6
+  4->5 MsgAppResp Term:1 Log:0/6
+  4->5 MsgAppResp Term:1 Log:0/6
+
+send-snapshot 5 1
+----
+5->1 MsgSnap Term:1 Log:0/0
+  Snapshot: Index:6 Term:1 ConfState:Voters:[1 2 3 4] VotersOutgoing:[1 2 3 4 5] Learners:[] LearnersNext:[] AutoLeave:true
+
+raft-state
+----
+1: StateFollower (Voter) Term:1 Lead:5
+2: StateFollower (Voter) Term:1 Lead:5
+3: StateFollower (Voter) Term:1 Lead:5
+4: StateFollower (Voter) Term:1 Lead:5
+5: StateLeader (Voter) Term:1 Lead:5

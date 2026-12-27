@@ -1,0 +1,132 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 raft_flow_control_test.go.
+//
+// Go keeps `pr2 := r.trk.Progress[2]`, a pointer. Here `pr2` is the position
+// of node 2 in the progress map, and `r.trk.progress.vals[pr2]` is the
+// progress. Go discards the error of `r.Step`; none is expected, so the port
+// writes `?`.
+
+/// The proposal every test in this file steps.
+priv fn prop_somedata() -> pb.Message {
+    pb.Message {
+        from: .Some(1)
+        to: .Some(1)
+        kind: .Some(.MsgProp)
+        entries: [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }]
+    }
+}
+
+// TestMsgAppFlowControlFull ensures:
+// 1. msgApp can fill the sending window until full
+// 2. when the window is full, no more msgApp can be sent.
+test "TestMsgAppFlowControlFull" {
+    let r = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    r.become_candidate()
+    r.become_leader()
+
+    let pr2 = progress_index(r, 2)
+    // force the progress to be in replicate state
+    r.trk.progress.vals[pr2].become_replicate()
+    // fill in the inflights window
+    for _ in 0..r.trk.max_inflight {
+        r.step(prop_somedata())?
+        let ms = r.read_messages()
+        assert ms.len() == 1
+        assert ms[0].kind() is .MsgApp
+    }
+
+    // ensure 1
+    assert r.trk.progress.vals[pr2].is_paused()
+
+    // ensure 2
+    for _ in 0..10u64 {
+        r.step(prop_somedata())?
+        let ms = r.read_messages()
+        assert ms.len() == 0
+    }
+}
+
+// TestMsgAppFlowControlMoveForward ensures msgAppResp can move
+// forward the sending window correctly:
+// 1. valid msgAppResp.index moves the windows to pass all smaller or equal index.
+// 2. out-of-dated msgAppResp has no effect on the sliding window.
+test "TestMsgAppFlowControlMoveForward" {
+    let r = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    r.become_candidate()
+    r.become_leader()
+
+    let pr2 = progress_index(r, 2)
+    // force the progress to be in replicate state
+    r.trk.progress.vals[pr2].become_replicate()
+    // fill in the inflights window
+    for _ in 0..r.trk.max_inflight {
+        r.step(prop_somedata())?
+        let _ = r.read_messages()
+    }
+
+    // 1 is noop, 2 is the first proposal we just sent.
+    // so we start with 2.
+    for tt in 2..r.trk.max_inflight {
+        // move forward the window
+        r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgAppResp), index: .Some(tt) })?
+        let _ = r.read_messages()
+
+        // fill in the inflights window again
+        r.step(prop_somedata())?
+        let ms = r.read_messages()
+        assert ms.len() == 1
+        assert ms[0].kind() is .MsgApp
+
+        // ensure 1
+        assert r.trk.progress.vals[pr2].is_paused()
+
+        // ensure 2
+        for i in 0..tt {
+            r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgAppResp), index: .Some(i) })?
+            assert r.trk.progress.vals[pr2].is_paused()
+        }
+    }
+}
+
+// TestMsgAppFlowControlRecvHeartbeat ensures a heartbeat response
+// frees one slot if the window is full.
+test "TestMsgAppFlowControlRecvHeartbeat" {
+    let r = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    r.become_candidate()
+    r.become_leader()
+
+    let pr2 = progress_index(r, 2)
+    // force the progress to be in replicate state
+    r.trk.progress.vals[pr2].become_replicate()
+    // fill in the inflights window
+    for _ in 0..r.trk.max_inflight {
+        r.step(prop_somedata())?
+        let _ = r.read_messages()
+    }
+
+    for tt in 1..5u64 {
+        // recv tt msgHeartbeatResp and expect one free slot
+        for _ in 0..tt {
+            assert r.trk.progress.vals[pr2].is_paused()
+            // Unpauses the progress, sends an empty MsgApp, and pauses it again.
+            r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgHeartbeatResp) })?
+            let ms = r.read_messages()
+            assert ms.len() == 1
+            assert ms[0].kind() is .MsgApp
+            assert ms[0].entries.len() == 0
+        }
+
+        // No more appends are sent if there are no heartbeats.
+        for _ in 0..10u64 {
+            assert r.trk.progress.vals[pr2].is_paused()
+            r.step(prop_somedata())?
+            let ms = r.read_messages()
+            assert ms.len() == 0
+        }
+
+        // clear all pending messages.
+        r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgHeartbeatResp) })?
+        let _ = r.read_messages()
+    }
+}

@@ -1,0 +1,51 @@
+namespace pact.quorum
+
+// A port of etcd-io/raft v3.7.0 quorum/joint.go.
+
+/// Two majority configs that may overlap. A decision needs both majorities.
+/// Go indexes the halves `[0]` and `[1]`; here they are `incoming` and
+/// `outgoing`. Outside a joint configuration `outgoing` is empty.
+@derive(Eq)
+pub struct JointConfig {
+    pub incoming: MajorityConfig = MajorityConfig.new()
+    pub outgoing: MajorityConfig = MajorityConfig.new()
+}
+
+/// `(1 2 3)`, or `(1 2 3)&&(1 2)` while joint.
+pub fn JointConfig.to_str(c: JointConfig) -> str {
+    if c.outgoing.len() > 0 {
+        return "${c.incoming.to_str()}&&${c.outgoing.to_str()}"
+    }
+    c.incoming.to_str()
+}
+
+/// Every voter in either half.
+pub fn JointConfig.ids(c: JointConfig) -> MajorityConfig {
+    let m = c.incoming.clone()
+    for id in c.outgoing.ids() { m.insert(id) }
+    m
+}
+
+/// A multi-line picture of the commit indexes of all voters.
+pub fn JointConfig.describe(c: JointConfig, acked: u64 -> Option<u64>) -> str {
+    c.ids().describe(acked)
+}
+
+/// The largest index both majorities have acknowledged.
+pub fn JointConfig.committed_index(c: JointConfig, acked: u64 -> Option<u64>) -> u64 {
+    let idx0 = c.incoming.committed_index(acked)
+    let idx1 = c.outgoing.committed_index(acked)
+    if idx0 < idx1 { idx0 } else { idx1 }
+}
+
+/// Whether the votes cast so far decide the election in both halves.
+pub fn JointConfig.vote_result(c: JointConfig, votes: u64 -> Option<bool>) -> VoteResult {
+    let r1 = c.incoming.vote_result(votes)
+    let r2 = c.outgoing.vote_result(votes)
+    // Both halves agree.
+    if r1 == r2 { return r1 }
+    // One half lost, so the whole vote is lost.
+    if r1 == .VoteLost || r2 == .VoteLost { return .VoteLost }
+    // One half won and the other is still pending.
+    .VotePending
+}

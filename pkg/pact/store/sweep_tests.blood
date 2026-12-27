@@ -1,0 +1,674 @@
+/// The power-cut sweep: the store's first gate.
+namespace pact.store
+
+/// A workload that makes every kind of write the store makes.
+priv fn sweep_script(size: u64) -> Vec<Step> {
+    let v123: Vec<u64> = [1, 2, 3]
+    [
+        // Append with the first hard state.
+        Step.Save { hs: .Some(hard_state(1, 1, 0)), ents: entries(1, 3, 1, size), snap: .None, sync: true },
+        // Only the commit index: held back.
+        Step.Save { hs: .Some(hard_state(1, 1, 2)), ents: [], snap: .None, sync: false },
+        // Append; the held-back hard state is replaced by this one.
+        Step.Save { hs: .Some(hard_state(1, 1, 3)), ents: entries(4, 6, 1, size), snap: .None, sync: true },
+        // Hard state alone, with a new term and vote.
+        Step.Save { hs: .Some(hard_state(2, 2, 3)), ents: [], snap: .None, sync: true },
+        // Overwrite of a conflicting suffix: 4..6 of term 1 become 4..5 of
+        // term 2, and 6 goes.
+        Step.Save { hs: .None, ents: entries(4, 5, 2, size), snap: .None, sync: true },
+        Step.Save { hs: .Some(hard_state(2, 2, 5)), ents: entries(6, 8, 2, size), snap: .None, sync: true },
+        // A snapshot of the applied state, then compaction behind it.
+        Step.Snapshot { index: 5, voters: v123.clone(), data: .Some(blob(5, 700)) },
+        Step.Compact { index: 4 },
+        Step.Save { hs: .Some(hard_state(2, 2, 8)), ents: entries(9, 10, 2, size), snap: .None, sync: true },
+        // A second snapshot replaces the first file.
+        Step.Snapshot { index: 8, voters: v123.clone(), data: .Some(blob(8, 900)) },
+        Step.Compact { index: 8 },
+        // A snapshot from the leader replaces the log, with the hard state
+        // that commits it.
+        Step.Save { hs: .Some(hard_state(3, 0, 20)), ents: [], snap: .Some(snapshot_at(20, 3, v123, .Some(blob(20, 1200)))), sync: true },
+        Step.Save { hs: .Some(hard_state(3, 0, 20)), ents: entries(21, 23, 3, size), snap: .None, sync: true },
+        // Only the commit index again, then a compaction that carries it.
+        Step.Save { hs: .Some(hard_state(3, 0, 22)), ents: [], snap: .None, sync: false },
+        Step.Compact { index: 21 },
+        // A snapshot and entries after it in one Ready; no data file.
+        Step.Save { hs: .Some(hard_state(4, 2, 30)), ents: entries(31, 32, 4, size), snap: .Some(snapshot_at(30, 4, v123, .None)), sync: true },
+        Step.Save { hs: .Some(hard_state(4, 2, 32)), ents: entries(33, 36, 4, size), snap: .None, sync: true },
+        Step.Save { hs: .Some(hard_state(4, 2, 35)), ents: [], snap: .None, sync: false },
+    ]
+}
+
+/// How far the runs so far got: `acked` steps returned, of which the first
+/// `durable` were on disk when the last one returned.
+@derive(Copy)
+priv struct Progress {
+    acked: u64 = 0
+    durable: u64 = 0
+    /// The script ran to its end and the store was synced.
+    finished: bool = false
+}
+
+/// What one run of the store did, besides what it wrote.
+@derive(Copy)
+priv struct Seen {
+    /// The open found a state the recovery contract does not allow.
+    violated: bool = false
+    /// The open cut a holed WAL frame.
+    repaired: bool = false
+    /// `kv` rolled its log, flushed its memtable, compacted a level.
+    wal_rolls: u64 = 0
+    flushes: u64 = 0
+    compacted: bool = false
+    /// The step the last open found the store at.
+    found: u64 = 0
+}
+
+/// The states a store may show after a crash, given how far it got: all
+/// that was durable, or that and the write in flight. The write in flight
+/// is step `acked + 1`, which takes a held-back hard state with it, or the
+/// sync of a held-back hard state alone.
+priv fn recovered_step(script: [Step], p: Progress, got: Shown) -> Option<u64> {
+    for k in [p.durable, p.acked, p.acked + 1] {
+        if k <= script.len() {
+            let model = (try model_after(script, k)).ok()
+            if model is .Some(m) {
+                if show(m) == got { return .Some(k) }
+            }
+        }
+    }
+    .None
+}
+
+/// Snapshot data files on disk that the store does not use.
+priv fn orphan_files(st: Store) -> u64 needs { std.sys.Fs } {
+    let used = st.snapshot_file() ?? ""
+    let n: u64 = 0
+    let listed = (try std.sys.Fs.list("${DIR}/snap")).ok() ?? []
+    for entry in listed {
+        if "${DIR}/snap/${entry.name}" != used { n += 1 }
+    }
+    n
+}
+
+/// One life of the application: opens the store, checks what it finds
+/// against the recovery contract, runs the rest of the script, syncs and
+/// closes. Fails where the store fails, which under a cut is expected.
+priv fn run(options: Options, script: [Step], mut p: Progress, mut seen: Seen) needs { std.sys.Fs } fails { Error } {
+    run_rest(options, script, script.len(), mut p, mut seen)?
+}
+
+/// `run`, stopping after step `upto` if the store was found before it, and
+/// straight after the open if not.
+priv fn run_rest(options: Options, script: [Step], upto: u64, mut p: Progress, mut seen: Seen) needs { std.sys.Fs } fails { Error } {
+    let (st, log) = Store.open(DIR, options)?
+    defer Store.close_quiet(move st)
+    if st.repaired_bytes() > 0 { seen.repaired = true }
+    let got = show(log)
+    let .Some(from) = recovered_step(script, p, got) else {
+        seen.violated = true
+        return
+    }
+    if !invariants_hold(got) || orphan_files(st) != 0 {
+        seen.violated = true
+        return
+    }
+    seen.found = from
+    p.acked = from
+    p.durable = from
+    let stats = st.kv_stats()
+    if upto < script.len() {
+        // Only the open: close without the sync, as a crash would.
+        return
+    }
+    for i in from..script.len() {
+        store_step(mut st, mut log, script[i])?
+        p.acked = i + 1
+        if !st.has_deferred() { p.durable = i + 1 }
+        let now = st.kv_stats()
+        if now.wal_id != stats.wal_id { seen.wal_rolls += 1 }
+        if now.flushed_seq != stats.flushed_seq { seen.flushes += 1 }
+        if now.level_counts[1] + now.level_counts[2] + now.level_counts[3] > 0 { seen.compacted = true }
+        stats = now
+    }
+    st.sync()?
+    p.durable = p.acked
+    p.finished = true
+}
+
+/// What a check found.
+@derive(Copy, Eq, Show)
+priv enum Recovery {
+    /// After the crash the store opened as a state the contract allows, the
+    /// rest of the script ran, and the end state is that of an uncut run.
+    /// `repaired`: an open cut a holed WAL frame on the way.
+    Sound { repaired: bool }
+    /// The store would not open, or failed afterwards.
+    Refused
+    /// Opened, but as a state the contract does not allow.
+    Violated
+}
+
+/// After the last crash: the application starts again and must get to the
+/// end of the script, and a further open must show the end state.
+priv fn recover(options: Options, script: [Step], mut p: Progress, mut seen: Seen) -> Recovery needs { std.sys.Fs } {
+    let ran: Result<(), Error> = try run(options, script, mut p, mut seen)
+    if seen.violated { return .Violated }
+    if ran is .Err(_) || !p.finished { return .Refused }
+    let ended: Result<bool, Error> = try {
+        let (st, log) = Store.open(DIR, options)?
+        defer Store.close_quiet(move st)
+        let want = (try model_after(script, script.len())).ok()
+        match want {
+            .Some(m) => show(m) == show(log) && orphan_files(st) == 0,
+            .None => false,
+        }
+    }
+    match ended {
+        .Ok(true) => .Sound { repaired: seen.repaired },
+        .Ok(false) => .Violated,
+        .Err(_) => .Refused,
+    }
+}
+
+/// Where a cut is made: the `edge`th mutating file-system operation since
+/// the run started, before it happens or after, and the seed that picks
+/// what the power loss leaves of the unsynced writes.
+@derive(Copy, Eq, Show)
+priv struct Cut {
+    edge: u64
+    before: bool
+    seed: u64
+}
+
+priv struct Tally {
+    edges: u64 = 0
+    checks: u64 = 0
+    sound: u64 = 0
+    repaired: u64 = 0
+    refused: u64 = 0
+    violated: u64 = 0
+    /// Cuts that never fired: an edge the sweep did not reach.
+    missed: u64 = 0
+    /// Per step of the script, how many cuts fell while it was in flight,
+    /// and of those how many times it was found whole after the crash.
+    /// The last slot is the final sync and close.
+    in_flight: Vec<u64> = []
+    landed: Vec<u64> = []
+    /// What the uncut run did inside `kv`.
+    seen: Seen = Seen {}
+    first_bad: Option<Cut> = .None
+    /// The cuts whose recovery needed the WAL repair.
+    repairs: Vec<Cut> = []
+}
+
+priv fn tally(mut t: Tally, got: Recovery, at: Cut) {
+    t.checks += 1
+    match got {
+        .Sound { repaired } => {
+            t.sound += 1
+            if repaired {
+                t.repaired += 1
+                t.repairs.push(at)
+            }
+        },
+        .Refused => t.refused += 1,
+        .Violated => t.violated += 1,
+    }
+    if !(got is .Sound { .. }) && t.first_bad is .None { t.first_bad = .Some(at) }
+}
+
+priv fn cut_state() -> (u64, bool) needs { std.sim.Disk } fails { std.sys.IoError } {
+    match std.sim.Disk.run(std.sim.SimOp.CutState)? {
+        std.sim.SimOut.Cut { edges, hit } => (edges, hit),
+        _ => (0, false),
+    }
+}
+
+/// An empty disk with the sweep's fault settings.
+priv fn fresh_disk(subsector: bool) needs { std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+    if subsector { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true }) }
+}
+
+/// What to sweep.
+@derive(Copy)
+priv struct Plan {
+    options: Options = Options {}
+    /// Crash seeds per cut: `seeds` of them, from `first_seed` up.
+    seeds: u64 = 16
+    first_seed: u64 = 0
+    /// Also let a power loss tear a write inside one 512-byte sector.
+    subsector: bool = false
+}
+
+/// Cuts power before and after every mutating edge of a run of `script`
+/// from an empty disk, and after the completed run, `plan.seeds` crash
+/// seeds each, and checks the recovery contract every time.
+priv fn sweep(plan: Plan, script: [Step]) -> Tally needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let t = Tally {}
+    for _ in 0..=script.len() {
+        t.in_flight.push(0)
+        t.landed.push(0)
+    }
+
+    // The uncut run counts the edges.
+    fresh_disk(plan.subsector)?
+    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: false })?
+    let whole = Progress {}
+    let ran: Result<(), Error> = try run(plan.options, script, mut whole, mut t.seen)
+    if ran is .Err(_) || !whole.finished { return t }
+    let (edges, _) = cut_state()?
+    t.edges = edges
+    for seed in plan.first_seed..plan.first_seed + plan.seeds {
+        fresh_disk(plan.subsector)?
+        let p = Progress {}
+        let seen = Seen {}
+        let _ = try run(plan.options, script, mut p, mut seen)
+        std.sim.Disk.crash(seed)
+        tally(mut t, recover(plan.options, script, mut p, mut seen), Cut { edge: 0, before: false, seed })
+    }
+
+    for edge in 1..=t.edges {
+        for before in [true, false] {
+            for seed in plan.first_seed..plan.first_seed + plan.seeds {
+                fresh_disk(plan.subsector)?
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before })?
+                let p = Progress {}
+                let seen = Seen {}
+                let _ = try run(plan.options, script, mut p, mut seen)
+                let (_, hit) = cut_state()?
+                if !hit || seen.violated {
+                    if !hit { t.missed += 1 } else { tally(mut t, .Violated, Cut { edge, before, seed }) }
+                    continue
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                let (durable, acked) = (p.durable, p.acked)
+                let got = recover(plan.options, script, mut p, mut seen)
+                tally(mut t, got, Cut { edge, before, seed })
+                if got is .Sound { .. } {
+                    t.in_flight[acked] += 1
+                    if seen.found > acked || (seen.found == acked && durable < acked) { t.landed[acked] += 1 }
+                }
+            }
+        }
+    }
+    t
+}
+
+/// Cuts power a second time, during the recovery from `first`: before and
+/// after every mutating edge of the run that follows the first crash. That
+/// run is the open alone (`whole` false: the WAL repair, `kv`'s replay, the
+/// orphan sweep) or the open and the rest of the script.
+priv fn sweep_recovery(plan: Plan, script: [Step], first: Cut, whole: bool, mut t: Tally) needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let rest: [Step] = if whole { script } else { script[0..0] }
+    // The edges of the recovery run.
+    let edges: u64 = 0
+    {
+        fresh_disk(plan.subsector)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: first.edge, before: first.before })?
+        let p = Progress {}
+        let seen = Seen {}
+        let _ = try run(plan.options, script, mut p, mut seen)
+        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: first.seed })?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: false })?
+        let _ = try run_rest(plan.options, script, rest.len(), mut p, mut seen)
+        let (n, _) = cut_state()?
+        edges = n
+    }
+    t.edges += edges
+    for edge in 1..=edges {
+        for before in [true, false] {
+            for seed in plan.first_seed..plan.first_seed + plan.seeds {
+                fresh_disk(plan.subsector)?
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: first.edge, before: first.before })?
+                let p = Progress {}
+                let seen = Seen {}
+                let _ = try run(plan.options, script, mut p, mut seen)
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: first.seed })?
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before })?
+                let _ = try run_rest(plan.options, script, rest.len(), mut p, mut seen)
+                let (_, hit) = cut_state()?
+                if !hit {
+                    t.missed += 1
+                    continue
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                tally(mut t, recover(plan.options, script, mut p, mut seen), Cut { edge, before, seed })
+            }
+        }
+    }
+}
+
+priv fn tiny_kv() -> kv.Config {
+    kv.Config { memtable_bytes: 1024, l0_trigger: 2, l1_max_bytes: 4096, level_ratio: 2, target_file_bytes: 4096, blob_threshold: 0 }
+}
+
+/// Prints the sweep's numbers under `--show-output`.
+priv fn report(name: str, t: Tally) {
+    let _ = dbg("${name}: edges ${t.edges} checks ${t.checks} sound ${t.sound} repaired ${t.repaired} refused ${t.refused} violated ${t.violated} missed ${t.missed}; kv: wal rolls ${t.seen.wal_rolls} flushes ${t.seen.flushes} compacted ${t.seen.compacted}")
+}
+
+/// Every cut was made, and every one recovered.
+priv fn all_sound(t: Tally, plan: Plan) -> bool {
+    t.edges > 0 && t.missed == 0 && t.checks == plan.seeds * (2 * t.edges + 1) && t.sound == t.checks
+}
+
+/// Every step that writes was cut while in flight, and was found after the
+/// crash both whole and absent: the sweep saw both sides of every write.
+priv fn both_outcomes(t: Tally, script: [Step]) -> bool {
+    for i in 0..script.len() {
+        let held_back = script[i] is .Save { sync: false, .. }
+        if !held_back && (t.landed[i] == 0 || t.landed[i] == t.in_flight[i]) { return false }
+    }
+    true
+}
+
+/// Entry payloads of 600 bytes make every append span several sectors,
+/// which is what it takes for a power cut to leave a hole.
+priv const PAYLOAD: u64 = 600
+
+test "sweep: every power cut recovers" {
+    let plan = Plan {}
+    let script = sweep_script(PAYLOAD)
+    let t: Tally = provide { std.sim.SimDisk, std.sys.SimFs } { sweep(plan, script)? }
+    report("sweep, default kv", t)
+    assert t.first_bad == .None
+    assert all_sound(t, plan)
+    assert both_outcomes(t, script)
+    // The open risk was met: cuts that left a holed WAL frame, repaired.
+    assert t.repaired > 0
+}
+
+test "sweep: without the repair kv refuses a holed log" {
+    let script = sweep_script(PAYLOAD)
+    let with: Tally = provide { std.sim.SimDisk, std.sys.SimFs } { sweep(Plan {}, script)? }
+    let without: Tally = provide { std.sim.SimDisk, std.sys.SimFs } {
+        sweep(Plan { options: Options { repair_wal_tail: false } }, script)?
+    }
+    report("sweep, repair off", without)
+    assert without.violated == 0 && without.missed == 0
+    // Exactly the cuts the repair handles are the ones kv refuses.
+    assert without.refused > 0 && without.refused == with.repaired
+    assert without.sound + without.refused == without.checks
+    assert without.first_bad == .Some(Cut { edge: 31, before: false, seed: 7 })
+}
+
+// The open risk of spike 4 (`docs/design.md`), with the store's own workload, as it lies on disk.
+test "sweep: the power cut kv refuses, sector by sector" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = sweep_script(PAYLOAD)
+        // Power fails right after the WAL write of the first save, before
+        // its sync: operation 31 of the run, after the 30 of opening a new
+        // store. Crash seed 7 lands sectors 0, 1 and 3 of the frame.
+        fresh_disk(false)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 31, before: false })?
+        let p = Progress {}
+        let seen = Seen {}
+        let _ = try run(Options {}, script, mut p, mut seen)
+        assert p.acked == 0
+        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: 7 })?
+
+        let wal: Vec<u8> = []
+        let names: Vec<str> = []
+        match std.sim.Disk.run(std.sim.SimOp.Dump)? {
+            std.sim.SimOut.Files { files } => {
+                for (name, bytes) in files {
+                    names.push(name.clone())
+                    if name == "${DIR}/db/wal-00000002.log" { wal = bytes.clone() }
+                }
+            },
+            _ => (),
+        }
+        assert names == ["${DIR}/db/CURRENT", "${DIR}/db/LOCK", "${DIR}/db/MANIFEST-00000001", "${DIR}/db/MANIFEST-00000003", "${DIR}/db/wal-00000002.log"]
+        // A 32-byte segment header and one frame of 2001 bytes; the third
+        // sector never arrived.
+        assert wal.len() == 2033
+        assert !all_zero(wal[0..512]) && !all_zero(wal[512..1024]) && all_zero(wal[1024..1536]) && !all_zero(wal[1536..2033])
+        let manifest = kv.internal.manifest_load("${DIR}/db")? ?? fail std.sys.io(std.sys.IoKind.NotFound, "manifest")
+        assert manifest.wal_id == 2 && manifest.flushed_seq == 0 && manifest.next_seq == 1
+
+        // kv refuses it.
+        let bare = try kv.KvDb.open_with("${DIR}/db", kv.Config { blob_threshold: 0 })
+        match move bare {
+            .Ok(db) => {
+                kv.KvDb.close_quiet(move db)
+                assert false
+            },
+            .Err(e) => assert e == kv.Error.Corrupt,
+        }
+        // The store sees one holed frame, in flight, and cuts it.
+        assert classify_wal(wal, 2, 0) == WalTail.Holed { keep: 32, next_seq: 1 }
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        assert st.repaired_bytes() == 2001
+        assert show(log) == show(pact.MemoryStorage.new())
+    }
+}
+
+test "sweep: every power cut recovers while kv flushes and compacts (two seeds)" {
+    // Seed 7 is one that lands a later sector without an earlier one.
+    let plan = Plan { options: Options { kv: tiny_kv() }, seeds: 2, first_seed: 6 }
+    let script = sweep_script(PAYLOAD)
+    let t: Tally = provide { std.sim.SimDisk, std.sys.SimFs } { sweep(plan, script)? }
+    report("sweep, tiny memtable, 2 seeds", t)
+    assert t.first_bad == .None
+    assert all_sound(t, plan)
+    // The workload drove kv through its own machinery.
+    assert t.seen.wal_rolls > 0 && t.seen.flushes > 0 && t.seen.compacted
+}
+
+test "sweep: a power cut during recovery recovers" {
+    let plan = Plan {}
+    let script = sweep_script(PAYLOAD)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let first = sweep(plan, script)?
+        assert first.repairs.len() > 0
+        // Every recovery that repaired the WAL, cut at every edge of its
+        // open.
+        let t = Tally {}
+        for cut in first.repairs { sweep_recovery(plan, script, cut, false, mut t)? }
+        report("sweep, second cut during a repairing open", t)
+        assert t.first_bad == .None
+        assert t.edges > 0 && t.missed == 0 && t.sound == t.checks && t.checks == plan.seeds * 2 * t.edges
+    }
+}
+
+@tag("slow")
+@timeout(ms: 3600000)
+test "sweep: every power cut recovers while kv flushes and compacts (full)" {
+    let plan = Plan { options: Options { kv: tiny_kv() }, seeds: 64 }
+    let script = sweep_script(PAYLOAD)
+    let t: Tally = provide { std.sim.SimDisk, std.sys.SimFs } { sweep(plan, script)? }
+    report("sweep, tiny memtable, 64 seeds", t)
+    assert t.first_bad == .None
+    assert all_sound(t, plan)
+    assert both_outcomes(t, script)
+    assert t.seen.wal_rolls > 0 && t.seen.flushes > 0 && t.seen.compacted
+    assert t.repaired > 0
+}
+
+@tag("slow")
+@timeout(ms: 3600000)
+test "sweep: every power cut recovers, 64 seeds" {
+    let script = sweep_script(PAYLOAD)
+    let plan = Plan { seeds: 64 }
+    let t: Tally = provide { std.sim.SimDisk, std.sys.SimFs } { sweep(plan, script)? }
+    report("sweep, default kv, 64 seeds", t)
+    assert t.first_bad == .None
+    assert all_sound(t, plan)
+    assert both_outcomes(t, script)
+}
+
+/// With tears inside a sector, which neither `kv` nor the store claims to
+/// survive: the store may refuse to open, but never opens as a wrong state.
+priv fn fails_closed(t: Tally, plan: Plan) -> bool {
+    t.edges > 0 && t.missed == 0 && t.checks == plan.seeds * (2 * t.edges + 1) && t.violated == 0
+        && t.sound + t.refused == t.checks && t.refused * 200 < t.checks
+}
+
+// The simulator can also tear a write inside one 512-byte sector, which
+// disks do not do and `kv` does not claim to survive. `kv` recovers most
+// such tears itself; it refuses one that ends inside the 8-byte checksum
+// that closes a frame, and so does the store: a frame with a nearly whole
+// checksum is too close to a damaged synced frame to cut.
+@tag("slow")
+@timeout(ms: 3600000)
+test "sweep: tears inside a sector fail closed" {
+    let script = sweep_script(PAYLOAD)
+    let torn = Plan { seeds: 64, subsector: true }
+    let u: Tally = provide { std.sim.SimDisk, std.sys.SimFs } { sweep(torn, script)? }
+    report("sweep, default kv, 64 seeds, sub-sector tears", u)
+    assert fails_closed(u, torn)
+    let tiny = Plan { options: Options { kv: tiny_kv() }, seeds: 16, subsector: true }
+    let v: Tally = provide { std.sim.SimDisk, std.sys.SimFs } { sweep(tiny, script)? }
+    report("sweep, tiny memtable, 16 seeds, sub-sector tears", v)
+    assert fails_closed(v, tiny)
+}
+
+@tag("slow")
+@timeout(ms: 3600000)
+test "sweep: a power cut during recovery recovers (full)" {
+    let script = sweep_script(PAYLOAD)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // Default kv settings. Every repairing recovery, and every 7th cut
+        // of the first sweep whatever it left, cut again at every edge of
+        // the open and of the rest of the script.
+        let plan = Plan { seeds: 4, first_seed: 5 }
+        let first = sweep(plan, script)?
+        assert first.repairs.len() > 0
+        let t = Tally {}
+        for cut in first.repairs { sweep_recovery(plan, script, cut, true, mut t)? }
+        let edge: u64 = 1
+        while edge <= first.edges {
+            sweep_recovery(plan, script, Cut { edge, before: edge % 2 == 0, seed: 5 + edge % 4 }, true, mut t)?
+            edge += 7
+        }
+        report("sweep, second cut anywhere after the first", t)
+        assert t.first_bad == .None
+        assert t.edges > 0 && t.missed == 0 && t.sound == t.checks && t.checks == plan.seeds * 2 * t.edges
+
+        // kv flushing and compacting. Every repairing recovery and every
+        // 5th cut, cut again at every edge of the open that follows.
+        let tiny = Plan { options: Options { kv: tiny_kv() }, seeds: 2, first_seed: 6 }
+        let first = sweep(tiny, script)?
+        assert first.repairs.len() > 0
+        let u = Tally {}
+        for cut in first.repairs { sweep_recovery(tiny, script, cut, false, mut u)? }
+        let edge: u64 = 1
+        while edge <= first.edges {
+            sweep_recovery(tiny, script, Cut { edge, before: edge % 2 == 0, seed: 6 + edge % 2 }, false, mut u)?
+            edge += 5
+        }
+        report("sweep, second cut during the open, tiny memtable", u)
+        assert u.first_bad == .None
+        assert u.edges > 0 && u.missed == 0 && u.sound == u.checks && u.checks == tiny.seeds * 2 * u.edges
+    }
+}
+
+/// A workload a Raft node could produce, drawn from `seed`: appends,
+/// overwrites of an uncommitted suffix in a new term, commit-only and
+/// term-changing hard states, snapshots with and without data, compactions,
+/// and snapshot installs with and without entries after them.
+priv fn random_script(seed: u64, steps: u64) -> Vec<Step> {
+    let r = Rng { state: seed }
+    let out: Vec<Step> = []
+    let voters: Vec<u64> = [1, 2, 3]
+    let last: u64 = 0
+    let commit: u64 = 0
+    let term: u64 = 1
+    let vote: u64 = 1
+    let snap: u64 = 0
+    let offset: u64 = 0
+    while out.len() < steps {
+        let size: u64 = match below(mut r, 4) {
+            0 => 0,
+            1 => 30,
+            2 => 600,
+            _ => 1500,
+        }
+        let data: Option<Vec<u8>> = match below(mut r, 3) {
+            0 => .None,
+            1 => .Some([]),
+            _ => .Some(blob(next(mut r), 1 + size)),
+        }
+        let pick = below(mut r, 10)
+        if pick < 4 {
+            if below(mut r, 5) == 0 {
+                term += 1
+                vote = below(mut r, 4)
+            }
+            let n = 1 + below(mut r, 3)
+            let ents = entries(last + 1, last + n, term, size)
+            last += n
+            if below(mut r, 3) == 0 { commit += below(mut r, last - commit + 1) }
+            out.push(.Save { hs: .Some(hard_state(term, vote, commit)), ents, snap: .None, sync: true })
+        } else if pick == 4 {
+            if last > commit {
+                let i = commit + 1 + below(mut r, last - commit)
+                term += 1
+                let n = 1 + below(mut r, 3)
+                last = i + n - 1
+                out.push(.Save { hs: .Some(hard_state(term, vote, commit)), ents: entries(i, last, term, size), snap: .None, sync: true })
+            }
+        } else if pick == 5 {
+            if commit < last {
+                commit += 1 + below(mut r, last - commit)
+                out.push(.Save { hs: .Some(hard_state(term, vote, commit)), ents: [], snap: .None, sync: false })
+            }
+        } else if pick == 6 {
+            term += 1
+            vote = below(mut r, 4)
+            out.push(.Save { hs: .Some(hard_state(term, vote, commit)), ents: [], snap: .None, sync: true })
+        } else if pick == 7 {
+            let low = std.num.max(snap, offset)
+            if commit > low {
+                snap = low + 1 + below(mut r, commit - low)
+                out.push(.Snapshot { index: snap, voters: voters.clone(), data })
+                if below(mut r, 2) == 0 {
+                    offset += 1 + below(mut r, snap - offset)
+                    out.push(.Compact { index: offset })
+                }
+            }
+        } else if pick == 8 {
+            if commit > offset {
+                offset += 1 + below(mut r, commit - offset)
+                out.push(.Compact { index: offset })
+            }
+        } else {
+            let index = std.num.max(last, snap) + 1 + below(mut r, 5)
+            term += below(mut r, 2)
+            let n = below(mut r, 3)
+            let ents: Vec<pact.pb.Entry> = if n > 0 { entries(index + 1, index + n, term, size) } else { [] }
+            out.push(.Save { hs: .Some(hard_state(term, vote, index)), ents, snap: .Some(snapshot_at(index, term, voters, data)), sync: true })
+            last = index + n
+            commit = index
+            snap = index
+            offset = index
+        }
+    }
+    out
+}
+
+@tag("slow")
+@timeout(ms: 3600000)
+test "sweep: random workloads recover from every power cut" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let edges: u64 = 0
+        let checks: u64 = 0
+        let repaired: u64 = 0
+        for seed in 1u64..=24 {
+            let script = random_script(seed, 16)
+            // Every prefix of the script is a state a Raft node may be in.
+            for k in 0..=script.len() { assert invariants_hold(show(model_after(script, k)?)) }
+            let plan = Plan { options: Options { kv: if seed % 2 == 0 { tiny_kv() } else { kv.Config { blob_threshold: 0 } } }, seeds: 4, first_seed: 5 }
+            let t = sweep(plan, script)?
+            assert t.first_bad == .None
+            assert all_sound(t, plan)
+            edges += t.edges
+            checks += t.checks
+            repaired += t.repaired
+        }
+        let _ = dbg("sweep, 24 random workloads: edges ${edges} checks ${checks} repaired ${repaired}")
+        assert repaired > 0
+    }
+}

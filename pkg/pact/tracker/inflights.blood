@@ -1,0 +1,110 @@
+namespace pact.tracker
+
+// A port of etcd-io/raft v3.7.0 tracker/inflights.go.
+
+/// An in-flight append: the largest index it carries and its size.
+@derive(Copy, Eq)
+priv struct Inflight {
+    index: u64 = 0
+    bytes: u64 = 0
+}
+
+/// Limits the appends sent to a follower but not yet acknowledged. Callers
+/// check `full()` before sending, call `add()` for each append sent, and
+/// release quota with `free_le()` when an acknowledgement arrives.
+@derive(Eq)
+pub struct Inflights {
+    /// Where the oldest in-flight append sits in `buffer`.
+    priv start: u64 = 0
+    /// How many appends are in flight.
+    priv count: u64 = 0
+    /// How many bytes are in flight.
+    priv bytes: u64 = 0
+    /// The most appends allowed in flight.
+    priv size: u64 = 0
+    /// The most bytes allowed in flight; zero means no limit.
+    priv max_bytes: u64 = 0
+    /// A ring buffer of the in-flight appends. It grows on demand up to `size`.
+    priv buffer: Vec<Inflight> = []
+}
+
+/// Allows up to `size` appends in flight, and up to `max_bytes` bytes (zero for
+/// no byte limit). The byte limit is soft: one append may take the total from
+/// below the limit to above it.
+pub fn Inflights.new(size: u64, max_bytes: u64) -> Inflights {
+    Inflights { size, max_bytes }
+}
+
+/// Records an append whose last entry is `index` and whose entries total
+/// `bytes`. Indexes must be added in increasing order. Adding to a full
+/// `Inflights` is a bug in the caller.
+pub fn Inflights.add(mut in_: Inflights, index: u64, bytes: u64) {
+    if in_.full() {
+        fatal("cannot add into a Full inflights")
+        return
+    }
+    let next: u64 = in_.start + in_.count
+    let size = in_.size
+    if next >= size { next -= size }
+    if next >= in_.buffer.len() { grow_buffer(mut in_) }
+    in_.buffer[next] = Inflight { index, bytes }
+    in_.count += 1
+    in_.bytes += bytes
+}
+
+/// Doubles the buffer, up to `size`. The buffer starts empty so that groups
+/// with little traffic stay small.
+priv fn grow_buffer(mut in_: Inflights) {
+    let new_size: u64 = in_.buffer.len() * 2
+    if new_size == 0 {
+        new_size = 1
+    } else if new_size > in_.size {
+        new_size = in_.size
+    }
+    if in_.buffer.len() < new_size { in_.buffer.reserve(new_size - in_.buffer.len()) }
+    while in_.buffer.len() < new_size {
+        in_.buffer.push(Inflight {})
+    }
+}
+
+/// Frees every append whose largest index is at most `to`.
+pub fn Inflights.free_le(mut in_: Inflights, to: u64) {
+    if in_.count == 0 || to < in_.buffer[in_.start].index {
+        // Out of the left side of the window.
+        return
+    }
+
+    let idx: u64 = in_.start
+    let i: u64 = 0
+    let bytes: u64 = 0
+    while i < in_.count {
+        if to < in_.buffer[idx].index { break }
+        bytes += in_.buffer[idx].bytes
+        idx += 1
+        if idx >= in_.size { idx -= in_.size }
+        i += 1
+    }
+    // Free `i` appends and move the start of the window.
+    in_.count -= i
+    in_.bytes -= bytes
+    in_.start = idx
+    if in_.count == 0 {
+        // Empty: restart at zero so the buffer does not grow needlessly.
+        in_.start = 0
+    }
+}
+
+/// Whether no more appends may be sent right now.
+pub fn Inflights.full(in_: Inflights) -> bool {
+    in_.count == in_.size || (in_.max_bytes != 0 && in_.bytes >= in_.max_bytes)
+}
+
+/// How many appends are in flight.
+pub fn Inflights.count(in_: Inflights) -> u64 { in_.count }
+
+/// Frees everything.
+pub fn Inflights.reset(mut in_: Inflights) {
+    in_.start = 0
+    in_.count = 0
+    in_.bytes = 0
+}

@@ -1,0 +1,7 @@
+namespace pact
+
+test "package pact uses generated pact.v1 types from package pactpb" {
+    let wire: Vec<u8> = envelope(b"abc", 9)
+    let m = v1.RaftMessage.decode(wire, proto.Options.standard())?
+    assert m.cluster_id == 9 && m.payload.len() == 3
+}

@@ -1,0 +1,143 @@
+/// This transport against grpc-go, without Raft: the Blood half of
+/// `interop/transport.sh`. The Go half is `interop/go/cmd/transportpeer`,
+/// which runs the transport of `gopactd` as node 2.
+namespace pact.net
+
+priv const INTEROP_CLUSTER: u64 = 0x1A7E
+/// The heartbeats that say "this side has seen all it waited for".
+priv const INTEROP_BLOOD_DONE: u64 = 9_999_998
+priv const INTEROP_GO_DONE: u64 = 9_999_999
+
+/// `n` bytes that differ from byte to byte and from seed to seed; the Go
+/// program has the same.
+priv fn interop_pattern(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(((i * 131 + (i >> 8) * 7 + seed) & 0xff).to_u8()) }
+    out
+}
+
+/// Whether `events` holds everything the Go side sends, unchanged and in
+/// order. What is wrong goes to `log`.
+priv fn interop_received(events: Vec<Event>, mut log: Vec<str>) -> bool {
+    let beats: Vec<u64> = []
+    let fulls: u64 = 0
+    let snaps: u64 = 0
+    let want: Vec<u8> = interop_pattern(3 * 1_048_576, 2)
+    for ev in events {
+        if ev is .Received { msg } {
+            // (Above 3,000,000 are the last words, and the heartbeat the Go
+            // program sends on a stream of its own to see one accepted.)
+            if msg.kind() is .MsgHeartbeat && msg.commit() < 3_000_000 { beats.push(msg.commit()) }
+            if msg.kind() is .MsgApp {
+                if msg.size() == 4_194_304 && msg.entries.len() == 1 && msg.entries[0].data() == Vec.filled(msg.entries[0].data().len(), 6u8).view_of() && beats.len() == 200 {
+                    fulls += 1
+                } else {
+                    log.push("an append of ${msg.size()} bytes after ${beats.len()} heartbeats")
+                }
+            }
+            if is_snapshot(msg) {
+                if msg.snapshot is .Some(sn) && sn.data() == want.view_of() && sn.metadata is .Some(md) && md.index() == 902 && md.term() == 6 {
+                    snaps += 1
+                } else {
+                    log.push("the snapshot was changed on the way")
+                }
+            }
+        }
+    }
+    let expected: Vec<u64> = [2_100_000 + i for i in 0..200]
+    for i in 0..50 { expected.push(2_200_000 + i) }
+    if beats.len() == 250 && beats != expected { log.push("the heartbeats from Go are out of order") }
+    beats.len() == 250 && fulls == 1 && snaps == 1 && snapshot_reports(events, 2) == [true]
+}
+
+/// A transport with a wrong idea of the Go node (`cluster`, or the id
+/// `peer` for the node at `address`) tries to reach it. Its last error.
+priv fn interop_refused(cluster: u64, peer: u64, address: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    fails { ConfigError } {
+    let w = GrpcTransport.new(Config.new(cluster, 1))?
+    defer w.close()
+    let lw = listen("127.0.0.1:0")?
+    defer lw.close()
+    Transport.add_peer(w, peer, address)
+    scope {
+        let rw = fork { w.run(lw) }
+        Transport.send(w, [beat(1, peer, 1)])
+        let got: Vec<Event> = []
+        let _ = live_await(w, mut got, 20_000) { evs => unreachable_count(evs, peer) >= 1 }
+        w.stop()
+        std.tasks.Task.join_ok(move rw)
+        if unreachable_count(got, peer) == 0 { return "node $peer was not reported unreachable" }
+        w.last_error()
+    }
+}
+
+priv fn interop_run(own: str, go: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    fails { ConfigError } {
+    let a = GrpcTransport.new(Config.new(INTEROP_CLUSTER, 1))?
+    defer a.close()
+    let la = listen(own)?
+    defer la.close()
+    Transport.advertise(a, own)
+    Transport.add_peer(a, 2, go)
+    scope {
+        let log: Vec<str> = []
+        let ra = fork { a.run(la) }
+        // The same shape as the Go side sends: heartbeats, an append of
+        // exactly the largest size, heartbeats, a snapshot of 3 MiB.
+        Transport.send(a, beats(1, 2, 1_200_000, 200))
+        let big = append(1, 2, 5, 4_194_304 - 30)
+        let pad: u64 = 4_194_304 - big.size()
+        Transport.send(a, [append(1, 2, 5, 4_194_304 - 30 + pad)])
+        Transport.send(a, beats(1, 2, 1_300_000, 50))
+        Transport.send(a, [snapshot(1, 2, 901, interop_pattern(3 * 1_048_576, 1))])
+        let got: Vec<Event> = []
+        let seen: bool = live_await(a, mut got, 120_000) { evs => interop_received(evs, mut []) }
+        let _ = interop_received(got, mut log)
+        expect(mut log, seen, "not everything arrived from Go: ${commits(got).len()} messages, snapshot reports ${snapshot_reports(got, 2).len()}, last error '${a.last_error()}'")
+        expect(mut log, unreachable_count(got, 2) == 0, "the Go node was reported unreachable: ${a.last_error()}")
+        let sa: Stats = a.stats()
+        expect(mut log, sa.link_failures == 0 && sa.connects == 1, "${sa.link_failures} link failures, ${sa.connects} connects: ${a.last_error()}")
+        // What grpc-go's server says to a node of another cluster, and to
+        // one that takes it for node 3.
+        let other: str = match (try interop_refused(INTEROP_CLUSTER + 1, 2, go)) {
+            .Ok(text) => text,
+            .Err(e) => "no transport: ${e.message}",
+        }
+        expect(mut log, other.contains("FailedPrecondition") && other.contains("cluster id mismatch"), "another cluster's probe: '$other'")
+        let third: str = match (try interop_refused(INTEROP_CLUSTER, 3, go)) {
+            .Ok(text) => text,
+            .Err(e) => "no transport: ${e.message}",
+        }
+        expect(mut log, third.contains("FailedPrecondition") && third.contains("not the node this was sent to"), "a probe for node 3: '$third'")
+        // The last word, and Go's.
+        Transport.send(a, [beat(1, 2, INTEROP_BLOOD_DONE)])
+        let ended: bool = live_await(a, mut got, 120_000) { evs => commits(evs).contains(INTEROP_GO_DONE) }
+        expect(mut log, ended, "Go's last word did not come; last error '${a.last_error()}'")
+        a.stop()
+        std.tasks.Task.join_ok(move ra)
+        log
+    }
+}
+
+/// Does nothing unless `interop/transport.sh` runs it: the script starts
+/// the Go program and gives both addresses in the environment, and it fails
+/// if this test did not write the file that says it exchanged everything.
+@timeout(ms: 300000)
+test "interop: this transport and grpc-go exchange a probe, heartbeats, an append at the size limit and a snapshot; grpc-go refuses a wrong cluster and a wrong node" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The bytes both sides send as snapshot data: the Go program has
+        // the same formula.
+        assert interop_pattern(4, 1) == [1u8, 132, 7, 138] && interop_pattern(257, 1)[256] == 8
+        let own: str = std.sys.Env.var_non_empty("PACT_INTEROP_LISTEN") ?? ""
+        let go: str = std.sys.Env.var_non_empty("PACT_INTEROP_GO") ?? ""
+        let ran: bool = !own.is_empty() && !go.is_empty()
+        let wrong: Vec<str> = if ran { interop_run(own, go)? } else { [] }
+        assert told(wrong) == ""
+        // The script's proof that this ran and passed.
+        if ran && std.sys.Env.var_non_empty("PACT_INTEROP_DONE") is .Some(path) {
+            std.sys.Fs.write(path, std.bytes.of_str("interop: exchanged everything with the Go transport at $go\n"))?
+        }
+    }
+}

@@ -1,0 +1,607 @@
+/// What the tests of the runtime share: a state machine that keeps every
+/// command it was given, so that one applied twice shows, and a cluster of
+/// runtimes on the in-process transport, the test clock and the simulated
+/// file system, turned by hand in an order drawn from a seed.
+namespace pact.runtime
+
+priv const CLUSTER: u64 = 0x7061_6374
+
+/// Keeps the id of every command in the order applied. It does not
+/// de-duplicate: a command applied twice is there twice.
+struct Ledger {
+    ids: Vec<u64> = []
+    applied: u64 = 0
+}
+
+/// A command: its id, then `pad` bytes of filler.
+priv fn padded(id: u64, pad: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(8 + pad)
+    b.push_u64_be(id)
+    for i in 0..pad { b.push(((id + i) % 256).to_u8()) }
+    b
+}
+
+priv fn command(id: u64) -> Vec<u8> { padded(id, 0) }
+
+priv fn number(x: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_be(x)
+    b
+}
+
+priv fn number_of(bytes: [u8]) -> u64 {
+    if bytes.len() < 8 { return std.u64.MAX }
+    std.bytes.load_u64_be(bytes, 0)
+}
+
+impl pact.node.StateMachine for Ledger {
+    /// Answers how many commands the ledger holds with this one.
+    fn apply(mut sm: Self, index: u64, term: u64, data: [u8]) -> Vec<u8> {
+        let _ = term
+        sm.applied = index
+        sm.ids.push(number_of(data))
+        number(sm.ids.len())
+    }
+
+    fn skip(mut sm: Self, index: u64, term: u64) {
+        let _ = term
+        sm.applied = index
+    }
+
+    fn snapshot(sm: Self) -> Vec<u8> {
+        let b: Vec<u8> = Vec.with_capacity(8 + sm.ids.len() * 8)
+        b.push_u64_be(sm.applied)
+        for id in sm.ids { b.push_u64_be(id) }
+        b
+    }
+
+    fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool {
+        let _ = term
+        if data.len() < 8 || data.len() % 8 != 0 { return false }
+        sm.applied = index
+        sm.ids = []
+        let at: u64 = 8
+        while at < data.len() {
+            sm.ids.push(std.bytes.load_u64_be(data, at))
+            at += 8
+        }
+        true
+    }
+}
+
+impl Query for Ledger {
+    /// How often the command with the id in `request` was applied; with an
+    /// empty request, how many commands there are; with one byte, a digest.
+    fn query(sm: Self, request: [u8]) -> Vec<u8> {
+        if request.len() == 1 {
+            // The whole ledger: its length and a hash of the ids in order.
+            let h: u64 = 0xcbf2_9ce4_8422_2325
+            for x in sm.ids { h = (h ^ x).wrapping_mul(0x0000_0100_0000_01b3) }
+            let out: Vec<u8> = number(sm.ids.len())
+            out.push_u64_be(h)
+            return out
+        }
+        if request.len() < 8 { return number(sm.ids.len()) }
+        let id: u64 = std.bytes.load_u64_be(request, 0)
+        let n: u64 = 0
+        for x in sm.ids {
+            if x == id { n += 1 }
+        }
+        number(n)
+    }
+}
+
+fn Ledger.count(sm: Ledger, id: u64) -> u64 {
+    let n: u64 = 0
+    for x in sm.ids {
+        if x == id { n += 1 }
+    }
+    n
+}
+
+/// Where node `id` listens, for the book. The in-process transport does not
+/// look at it; `port` tells two addresses of one node apart.
+priv fn address_at(id: u64, port: u64) -> str { "node-${id}.test:${port}" }
+
+priv fn address(id: u64) -> str { address_at(id, 7000) }
+
+priv fn members(ids: [u64]) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for id in ids { out.push(Member { id, address: address(id) }) }
+    out
+}
+
+/// A node's end of the in-process network, which can be broken on purpose:
+/// the tests that show a check can fail use it.
+struct Wire {
+    id: u64
+    net: view pact.net.MemNetwork
+    /// Throws away everything it is given to send.
+    mute: bool
+    /// Ignores every change to the peer table.
+    frozen: bool
+}
+
+fn wire(net: view pact.net.MemNetwork, id: u64, mute: bool, frozen: bool) -> Wire { Wire { id, net, mute, frozen } }
+
+impl pact.net.Transport for Wire {
+    fn send(t: Self, move msgs: Vec<pact.pb.Message>) {
+        if t.mute { return }
+        let inner = t.net.join(t.id)
+        pact.net.Transport.send(inner, move msgs)
+    }
+
+    fn add_peer(t: Self, id: u64, address: str) {
+        if t.frozen { return }
+        let inner = t.net.join(t.id)
+        pact.net.Transport.add_peer(inner, id, address)
+    }
+
+    fn remove_peer(t: Self, id: u64) {
+        if t.frozen { return }
+        let inner = t.net.join(t.id)
+        pact.net.Transport.remove_peer(inner, id)
+    }
+
+    fn update_peer(t: Self, id: u64, address: str) {
+        if t.frozen { return }
+        let inner = t.net.join(t.id)
+        pact.net.Transport.update_peer(inner, id, address)
+    }
+
+    fn advertise(t: Self, address: str) {
+        let inner = t.net.join(t.id)
+        pact.net.Transport.advertise(inner, address)
+    }
+
+    fn poll(t: Self, mut out: Vec<pact.net.Event>) -> u64 {
+        let inner = t.net.join(t.id)
+        pact.net.Transport.poll(inner, mut out)
+    }
+}
+
+/// A transport that goes nowhere and writes down what it is told.
+struct Recorder {
+    log: std.sync.Mutex<Vec<str>>
+}
+
+fn Recorder.new() -> Recorder { Recorder { log: std.sync.Mutex.new([]) } }
+
+fn Recorder.note(r: Recorder, line: str) {
+    r.log.with { mut l => l.push(line.clone()) }
+}
+
+/// What was written down so far, without the sends.
+fn Recorder.table(r: Recorder) -> Vec<str> {
+    r.log.with { mut l =>
+        let out: Vec<str> = []
+        for line in l {
+            if !line.starts_with("send") { out.push(line.clone()) }
+        }
+        out
+    }
+}
+
+/// How many messages were handed over for `to`.
+fn Recorder.sent_to(r: Recorder, to: u64) -> u64 {
+    r.log.with { mut l =>
+        let n: u64 = 0
+        for line in l {
+            if line == "send ${to}" { n += 1 }
+        }
+        n
+    }
+}
+
+fn Recorder.close(move r: Recorder) {
+    let Recorder { log } = move r
+    let _ = std.sync.Mutex.into_inner(move log)
+}
+
+impl pact.net.Transport for Recorder {
+    fn send(t: Self, move msgs: Vec<pact.pb.Message>) {
+        for m in msgs { t.note("send ${m.to()}") }
+    }
+    fn add_peer(t: Self, id: u64, address: str) { t.note("add ${id} ${address}") }
+    fn remove_peer(t: Self, id: u64) { t.note("remove ${id}") }
+    fn update_peer(t: Self, id: u64, address: str) { t.note("update ${id} ${address}") }
+    fn advertise(t: Self, address: str) { let _ = address.len() }
+    fn poll(t: Self, mut out: Vec<pact.net.Event>) -> u64 {
+        let _ = out.len()
+        0
+    }
+}
+
+/// One running node.
+linear struct Host {
+    id: u64
+    rt: Runtime<Ledger>
+    port: Port
+}
+
+/// A cluster on the in-process transport.
+linear struct Mem {
+    net: pact.net.MemNetwork
+    hosts: Vec<Host>
+    rng: pact.net.Jitter
+    seed: u64
+    snapshot_every: u64
+    keep_entries: u64
+    /// Capacity of each node's request queue.
+    queue: u64
+    max_batch: u64
+    /// `Config.max_uncommitted_bytes` of the nodes started from now on.
+    max_uncommitted: u64
+    steps: u64
+    /// Nodes whose transport is broken on purpose: see [[Wire]].
+    mute: Vec<u64>
+    frozen: Vec<u64>
+}
+
+fn Mem.new(seed: u64) -> Mem {
+    Mem {
+        net: pact.net.MemNetwork.new(1_000_000), hosts: Vec.new_linear(), rng: pact.net.Jitter.new(seed ^ 0x5eed_cafe),
+        seed, snapshot_every: 10000, keep_entries: 5000, queue: 1024, max_batch: 1024, max_uncommitted: 67_108_864, steps: 0, mute: [], frozen: [],
+    }
+}
+
+fn Mem.config(m: Mem, id: u64) -> Config {
+    Config {
+        cluster_id: CLUSTER, id, tick_ms: 10, seed: m.seed * 1000 + id,
+        snapshot_every: m.snapshot_every, keep_entries: m.keep_entries, max_batch: m.max_batch,
+        max_uncommitted_bytes: m.max_uncommitted,
+    }
+}
+
+/// Starts node `id` on its directory.
+fn Mem.start(mut m: Mem, id: u64, start: Start) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let rt = Runtime.open("/data/n${id}", m.config(id), start, Ledger {})?
+    let _ = m.net.join(id)
+    m.net.set_up(id, true)
+    m.hosts.push_linear(Host { id, rt, port: Port.new(m.queue) })
+}
+
+/// A new cluster of nodes `1..=n`.
+fn Mem.boot(mut m: Mem, n: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let ids: Vec<u64> = []
+    for id in 1..(n + 1) { ids.push(id) }
+    for id in ids { m.start(id, Start.New { members: members(ids) })? }
+}
+
+/// Ends node `id`: its runtime is closed and its transport forgets
+/// everything, as a process that exits does.
+fn Mem.stop(mut m: Mem, id: u64) -> Exit needs { std.sys.Fs } {
+    let old: Vec<Host> = std.mem.replace(mut m.hosts, Vec.new_linear())
+    let exit = Exit.Stopped
+    for h in move old {
+        if h.id != id {
+            m.hosts.push_linear(move h)
+        } else {
+            let Host { id: gone, rt, port } = move h
+            let t = m.net.join(gone)
+            for p in rt.peers() { pact.net.Transport.remove_peer(t, p.id) }
+            exit = rt.close(port)
+            port.close()
+            m.net.set_up(gone, false)
+        }
+    }
+    exit
+}
+
+/// Answers what is unanswered at node `id` and shuts its port, without
+/// closing anything yet.
+fn Mem.release(mut m: Mem, id: u64) needs { std.test.Asserts } {
+    let i: u64 = m.at(id)
+    m.hosts[i].rt.release(m.hosts[i].port)
+}
+
+/// Submits a proposal for each of `cmds` at once, to `targets` in turn, and
+/// runs until all are answered.
+fn Mem.burst(mut m: Mem, targets: [u64], cmds: [u64], timeout_ms: u64) -> Vec<Answer> needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    let tickets: Vec<Ticket> = Vec.new_linear()
+    for i in 0..cmds.len() {
+        tickets.push_linear(m.submit(targets[i % targets.len()], .Propose { data: command(cmds[i]) }, timeout_ms))
+    }
+    m.settle_all(move tickets)
+}
+
+fn Mem.close(move m: Mem) needs { std.sys.Fs } {
+    let Mem { net, hosts, .. } = move m
+    for h in move hosts {
+        let Host { id: _, rt, port } = move h
+        let _ = rt.close(port)
+        port.close()
+    }
+    net.close()
+}
+
+fn Host.turn(mut h: Host, net: pact.net.MemNetwork, mute: bool, frozen: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let t = wire(net, h.id, mute, frozen)
+    h.rt.turn(t, h.port)
+}
+
+/// Lets between one and four milliseconds pass and gives every node a turn,
+/// in an order drawn from the seed.
+fn Mem.step(mut m: Mem) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos((1 + m.rng.next() % 4) * 1_000_000))
+    m.steps += 1
+    let n: u64 = m.hosts.len()
+    if n == 0 { return }
+    let first: u64 = m.rng.next() % n
+    let backwards: bool = m.rng.next() % 2 == 0
+    for k in 0..n {
+        let i: u64 = if backwards { (first + n - k) % n } else { (first + k) % n }
+        let id: u64 = m.hosts[i].id
+        let _ = m.hosts[i].turn(m.net, m.mute.contains(id), m.frozen.contains(id))
+    }
+}
+
+fn Mem.run(mut m: Mem, steps: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } {
+    for _ in 0..steps { m.step() }
+}
+
+fn Mem.has(m: Mem, id: u64) -> bool {
+    for i in 0..m.hosts.len() {
+        if m.hosts[i].id == id { return true }
+    }
+    false
+}
+
+fn Mem.ids(m: Mem) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..m.hosts.len() { ids.push(m.hosts[i].id) }
+    ids
+}
+
+/// Where running node `id` is in `hosts`.
+fn Mem.at(m: Mem, id: u64) -> u64 needs { std.test.Asserts } {
+    for i in 0..m.hosts.len() {
+        if m.hosts[i].id == id { return i }
+    }
+    std.test.fail_msg("node ${id} is not running")
+    0
+}
+
+fn Mem.status(m: Mem, id: u64) -> Status needs { std.test.Asserts } { m.hosts[m.at(id)].rt.status() }
+
+fn Mem.ids_of(m: Mem, id: u64) -> Vec<u64> needs { std.test.Asserts } { m.hosts[m.at(id)].rt.app().ids.clone() }
+
+/// The running node that leads with the highest term; zero if none leads.
+fn Mem.leader(m: Mem) -> u64 {
+    let best: u64 = 0
+    let term: u64 = 0
+    for i in 0..m.hosts.len() {
+        let n = m.hosts[i].rt.node()
+        if n.is_leader() && n.term() >= term {
+            best = m.hosts[i].id
+            term = n.term()
+        }
+    }
+    best
+}
+
+/// Runs until one of `ids` leads and all of them follow it in its term.
+fn Mem.elect_among(mut m: Mem, ids: [u64]) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    for _ in 0..40000 {
+        m.step()
+        let lead: u64 = 0
+        let term: u64 = 0
+        for id in ids {
+            let n = m.hosts[m.at(id)].rt.node()
+            if n.is_leader() && n.term() >= term {
+                lead = id
+                term = n.term()
+            }
+        }
+        if lead == 0 { continue }
+        let agreed: bool = true
+        for id in ids {
+            let n = m.hosts[m.at(id)].rt.node()
+            if n.leader() != lead || n.term() != term { agreed = false }
+        }
+        if agreed { return lead }
+    }
+    std.test.fail_msg("no leader among ${ids.to_vec()}")
+    0
+}
+
+/// Runs until every running node follows one leader.
+fn Mem.elect(mut m: Mem) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    let ids: Vec<u64> = m.ids()
+    m.elect_among(ids)
+}
+
+fn Mem.submit(m: Mem, id: u64, move request: Request, timeout_ms: u64) -> Ticket needs { std.sys.Clock, std.test.Asserts } {
+    m.hosts[m.at(id)].port.submit(move request, timeout_ms)
+}
+
+/// Runs until the ticket has its answer.
+fn Mem.settle(mut m: Mem, move t: Ticket) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    for _ in 0..100000 {
+        let got: Option<Answer> = t.poll()
+        if got is .Some(_) {
+            t.close()
+            return got ?? Answer.TimedOut
+        }
+        m.step()
+    }
+    t.close()
+    std.test.fail_msg("a request was never answered")
+    Answer.TimedOut
+}
+
+/// Runs until every ticket has its answer; the answers in the tickets'
+/// order.
+fn Mem.settle_all(mut m: Mem, move tickets: Vec<Ticket>) -> Vec<Answer> needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    let out: Vec<Answer> = []
+    for t in move tickets {
+        let a: Answer = m.settle(move t)
+        out.push(a)
+    }
+    out
+}
+
+fn Mem.call(mut m: Mem, id: u64, move request: Request, timeout_ms: u64) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    let t = m.submit(id, move request, timeout_ms)
+    m.settle(move t)
+}
+
+fn Mem.propose(mut m: Mem, id: u64, cmd: u64) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    m.call(id, .Propose { data: command(cmd) }, 5000)
+}
+
+fn Mem.change(mut m: Mem, id: u64, move change: Change) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    m.call(id, .Change(change), 5000)
+}
+
+priv fn is_applied(a: Answer) -> bool { a is .Applied { .. } }
+
+/// Runs until the running nodes in `ids` have applied the same index, which
+/// is the last index of the leader among them, and answers that index.
+fn Mem.converge_among(mut m: Mem, ids: [u64]) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    for _ in 0..100000 {
+        m.step()
+        let lead: u64 = 0
+        for id in ids {
+            if m.hosts[m.at(id)].rt.node().is_leader() { lead = id }
+        }
+        if lead == 0 { continue }
+        let want: u64 = m.status(lead).node.last
+        let same: bool = true
+        for id in ids {
+            if m.hosts[m.at(id)].rt.node().applied() != want { same = false }
+        }
+        if same { return want }
+    }
+    std.test.fail_msg("nodes ${ids.to_vec()} did not converge")
+    0
+}
+
+fn Mem.converge(mut m: Mem) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    let ids: Vec<u64> = m.ids()
+    m.converge_among(ids)
+}
+
+/// What the clients of a test were told, by command id.
+struct Tally {
+    /// Answered `Applied`: must be in every ledger exactly once.
+    acked: Vec<u64> = []
+    /// Answered with something that says it did not happen: in no ledger.
+    refused: Vec<u64> = []
+    /// `Unknown` or `TimedOut`: at most once.
+    open: Vec<u64> = []
+}
+
+fn Tally.note(mut t: Tally, cmd: u64, a: Answer) needs { std.test.Asserts } {
+    match a {
+        .Applied { .. } => t.acked.push(cmd),
+        .Unknown | .TimedOut => t.open.push(cmd),
+        .NotLeader { .. } | .Lost | .ShuttingDown | .Refused(_) => t.refused.push(cmd),
+        _ => std.test.fail_msg("a proposal was answered ${a.name()}"),
+    }
+}
+
+/// The ledgers of `ids` are the same, and agree with what the clients were
+/// told.
+fn Mem.check(m: Mem, ids: [u64], tally: Tally) needs { std.test.Asserts } {
+    assert ids.len() > 0
+    let first: Vec<u64> = m.ids_of(ids[0])
+    for id in ids {
+        let l = m.hosts[m.at(id)].rt.app()
+        if !(l.ids == first) { std.test.fail_msg("node ${id} holds ${l.ids.len()} commands, node ${ids[0]} ${first.len()}") }
+        assert m.hosts[m.at(id)].rt.node().applied() == m.hosts[m.at(ids[0])].rt.node().applied()
+        assert m.status(id).members == m.status(ids[0]).members
+    }
+    let l = m.hosts[m.at(ids[0])].rt.app()
+    for c in tally.acked { if !(l.count(c) == 1) { std.test.fail_msg("acknowledged command ${c} is there ${l.count(c)} times") } }
+    for c in tally.refused { if !(l.count(c) == 0) { std.test.fail_msg("refused command ${c} was applied") } }
+    for c in tally.open { if !(l.count(c) <= 1) { std.test.fail_msg("command ${c} is there ${l.count(c)} times") } }
+    // Nothing is there that no client sent.
+    assert first.len() <= tally.acked.len() + tally.open.len()
+}
+
+priv fn peer_ids(peers: [Member]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in peers { out.push(p.id) }
+    out.sort()
+    out
+}
+
+fn describe(e: Error) -> str {
+    match e {
+        .Config { what } => "config: ${what}",
+        .WrongIdentity { cluster_id, id } => "the directory belongs to node ${id} of cluster ${cluster_id}",
+        .NoData => "no data",
+        .Identity { what } => "identity: ${what}",
+        .Node(_) => "the node did not open",
+    }
+}
+
+/// The whole life of a node on the network transport, as a task: says how
+/// it ended.
+fn node_task(dir: str, config: Config, start: Start, listener: pact.net.Listener, port: Port) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    match (try serve(dir, config, start, Ledger {}, listener, port)) {
+        .Ok(.Stopped) => "stopped",
+        .Ok(.Failed(_)) => "failed",
+        .Err(e) => describe(e),
+    }
+}
+
+/// Notes `what` in `log` unless `ok`. A script runs beside the nodes'
+/// tasks, where `assert` is not available: it collects what went wrong and
+/// the test asserts that nothing did.
+fn expect(mut log: Vec<str>, ok: bool, what: str) {
+    if !ok { log.push(what.clone()) }
+}
+
+/// Everything in `log` on one line: empty when nothing went wrong.
+fn told(log: Vec<str>) -> str {
+    let out: str = ""
+    for line in log {
+        if !out.is_empty() { out.push("; ") }
+        out.push(line)
+    }
+    out
+}
+
+/// Up to four nodes' ports, for a script that runs beside them.
+fn call4(p1: Port, p2: Port, p3: Port, p4: Port, id: u64, move request: Request, timeout_ms: u64) -> Answer needs { std.sys.Clock } {
+    if id == 1 {
+        p1.call(move request, timeout_ms)
+    } else if id == 2 {
+        p2.call(move request, timeout_ms)
+    } else if id == 3 {
+        p3.call(move request, timeout_ms)
+    } else {
+        p4.call(move request, timeout_ms)
+    }
+}
+
+fn status4(p1: Port, p2: Port, p3: Port, p4: Port, id: u64) -> Option<Status> needs { std.sys.Clock } {
+    match move call4(p1, p2, p3, p4, id, .Status, 2000) {
+        .Status(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// How often node `id` holds command `cmd`, by a linearizable read; with
+/// `cmd` zero, how many commands it holds. `u64.MAX` if the read was not
+/// answered.
+fn count4(p1: Port, p2: Port, p3: Port, p4: Port, id: u64, cmd: u64) -> u64 needs { std.sys.Clock } {
+    let query: Vec<u8> = if cmd == 0 { [] } else { command(cmd) }
+    match move call4(p1, p2, p3, p4, id, .Read { query }, 10_000) {
+        .Read { result, .. } => number_of(result),
+        _ => std.u64.MAX,
+    }
+}
+
+/// Node `id`'s whole ledger in sixteen bytes, by a linearizable read: how
+/// many commands, and a hash of their ids in order. Empty if the read was
+/// not answered.
+fn digest4(p1: Port, p2: Port, p3: Port, p4: Port, id: u64) -> Vec<u8> needs { std.sys.Clock } {
+    match move call4(p1, p2, p3, p4, id, .Read { query: [1] }, 10_000) {
+        .Read { result, .. } => result,
+        _ => [],
+    }
+}

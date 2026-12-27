@@ -1,0 +1,188 @@
+log-level INFO
+----
+ok
+
+add-nodes 3 voters=(1,4,5) learners=(2,3) index=4 async-storage-writes=true checkquorum=true inflight=1 disable-conf-change-validation=true read-only=lease-based
+----
+INFO 1 switched to configuration voters=(1 4 5) learners=(2 3)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [1,4,5], term: 0, commit: 4, applied: 4, lastindex: 4, lastterm: 1]
+INFO 2 switched to configuration voters=(1 4 5) learners=(2 3)
+INFO 2 became follower at term 0
+INFO newRaft 2 [peers: [1,4,5], term: 0, commit: 4, applied: 4, lastindex: 4, lastterm: 1]
+INFO 3 switched to configuration voters=(1 4 5) learners=(2 3)
+INFO 3 became follower at term 0
+INFO newRaft 3 [peers: [1,4,5], term: 0, commit: 4, applied: 4, lastindex: 4, lastterm: 1]
+
+campaign 1
+----
+INFO 1 is starting a new election at term 0
+INFO 1 became candidate at term 1
+INFO 1 [logterm: 1, index: 4] sent MsgVote request to 4 at term 1
+INFO 1 [logterm: 1, index: 4] sent MsgVote request to 5 at term 1
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:1 Vote:1 Commit:4
+  Messages:
+  1->4 MsgVote Term:1 Log:1/4
+  1->5 MsgVote Term:1 Log:1/4
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:4 Vote:1 Responses:[
+    1->1 MsgVoteResp Term:1 Log:0/0
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:4 Vote:1
+  Responses:
+  1->1 MsgVoteResp Term:1 Log:0/0
+> 1 receiving messages
+  1->1 MsgVoteResp Term:1 Log:0/0
+  INFO 1 received MsgVoteResp from 1 at term 1
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+
+stabilize 1 2
+----
+ok
+
+compact 2 1
+----
+requested index is unavailable due to compaction
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+INFO 1 is starting a new election at term 1
+INFO 1 became candidate at term 2
+INFO 1 [logterm: 1, index: 4] sent MsgVote request to 4 at term 2
+INFO 1 [logterm: 1, index: 4] sent MsgVote request to 5 at term 2
+
+stabilize 1 2
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  HardState Term:2 Vote:1 Commit:4
+  Messages:
+  1->4 MsgVote Term:2 Log:1/4
+  1->5 MsgVote Term:2 Log:1/4
+  1->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:4 Vote:1 Responses:[
+    1->1 MsgVoteResp Term:2 Log:0/0
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:4 Vote:1
+  Responses:
+  1->1 MsgVoteResp Term:2 Log:0/0
+> 1 receiving messages
+  1->1 MsgVoteResp Term:2 Log:0/0
+  INFO 1 received MsgVoteResp from 1 at term 2
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+
+stabilize
+----
+ok
+
+log-level error
+----
+ok
+
+campaign 1
+----
+ok
+
+transfer-leadership from=3 to=1
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  HardState Term:3 Vote:1 Commit:4
+  Messages:
+  1->4 MsgVote Term:3 Log:1/4
+  1->5 MsgVote Term:3 Log:1/4
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:4 Vote:1 Responses:[
+    1->1 MsgVoteResp Term:3 Log:0/0
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:4 Vote:1
+  Responses:
+  1->1 MsgVoteResp Term:3 Log:0/0
+> 1 receiving messages
+  1->1 MsgVoteResp Term:3 Log:0/0
+
+campaign 1
+----
+ok
+
+process-ready 1
+----
+Ready MustSync=true:
+HardState Term:4 Vote:1 Commit:4
+Messages:
+1->4 MsgVote Term:4 Log:1/4
+1->5 MsgVote Term:4 Log:1/4
+1->AppendThread MsgStorageAppend Term:4 Log:0/0 Commit:4 Vote:1 Responses:[
+  1->1 MsgVoteResp Term:4 Log:0/0
+]
+
+campaign 1
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  HardState Term:5 Vote:1 Commit:4
+  Messages:
+  1->4 MsgVote Term:5 Log:1/4
+  1->5 MsgVote Term:5 Log:1/4
+  1->AppendThread MsgStorageAppend Term:5 Log:0/0 Commit:4 Vote:1 Responses:[
+    1->1 MsgVoteResp Term:5 Log:0/0
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:4 Log:0/0 Commit:4 Vote:1
+  Responses:
+  1->1 MsgVoteResp Term:4 Log:0/0
+  Processing:
+  1->AppendThread MsgStorageAppend Term:5 Log:0/0 Commit:4 Vote:1
+  Responses:
+  1->1 MsgVoteResp Term:5 Log:0/0
+> 1 receiving messages
+  1->1 MsgVoteResp Term:4 Log:0/0
+  1->1 MsgVoteResp Term:5 Log:0/0
+
+stabilize
+----
+ok
+
+stabilize
+----
+ok
+
+stabilize 2
+----
+ok
+
+stabilize
+----
+ok
+
+raft-state
+----
+1: StateCandidate (Voter) Term:5 Lead:0
+2: StateFollower (Non-Voter) Term:0 Lead:0
+3: StateFollower (Non-Voter) Term:0 Lead:0
+
+raft-log 1
+----
+log is empty: first index=5, last index=4

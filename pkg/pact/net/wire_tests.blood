@@ -1,0 +1,321 @@
+/// The wire format: what goes into an envelope, and that Go protobuf with the
+/// real etcd-io/raft types reads what Blood writes and the other way round.
+///
+/// Two corpus files hold transport messages. `transport_go.txt` is written by
+/// `interop/go/cmd/transportvectors` and read here; `transport_blood.txt` is
+/// written here and read by `interop/go/transport`. The form of a line is
+/// described in `interop/go/transport/vectors.go`.
+namespace pact.net
+
+priv const RAFTPB_VECTORS: str = "testdata/vectors/raftpb.txt"
+priv const GO_VECTORS: str = "testdata/vectors/transport_go.txt"
+priv const BLOOD_VECTORS: str = "testdata/vectors/transport_blood.txt"
+
+/// The cluster id in the corpus written here.
+priv const BLOOD_CLUSTER: u64 = 0xB100D
+
+/// Why a corpus line was refused.
+priv struct Bad {
+    message: str
+}
+
+/// One corpus line, parsed.
+priv struct Line {
+    kind: str
+    words: Map<str, u64>
+    wire: Vec<u8>
+}
+
+priv fn Line.word(l: Line, key: str) -> u64 {
+    l.words.lookup(key) ?? 0
+}
+
+priv fn parse_line(text: str) -> Line fails { Bad } {
+    let parts = text.split(" ")
+    let line = Line { kind: parts[0].clone(), words: Map.new(), wire: [] }
+    for i in 1..parts.len() {
+        let part: str = parts[i].clone()
+        if part == "-" || part.is_empty() { continue }
+        let cut = part.split("=")
+        if cut.len() == 2 {
+            let n: u64 = try { std.num.parse_u64(cut[1])? } catch { _ => fail Bad { message: "bad number in '$part'" } }
+            line.words.insert(cut[0].clone(), n)
+        } else {
+            line.wire = try { std.enc.hex_decode_vec(part)? } catch { _ => fail Bad { message: "bad hex" } }
+        }
+    }
+    line
+}
+
+priv fn options() -> proto.Options { proto.Options.standard() }
+
+/// Byte `i` of the snapshot data both corpora use.
+priv fn pattern(n: u64) -> Vec<u8> {
+    [((i * 7 + 3) % 251).to_u8() for i in 0..n]
+}
+
+/// The `from_address` of a probe request line with `port=N`: empty for zero
+/// (the word is left out), else `127.0.0.1:N`.
+priv fn probe_address(port: u64) -> str {
+    if port == 0 { "" } else { "127.0.0.1:$port" }
+}
+
+/// A snapshot being read from the corpus.
+priv struct Pending {
+    head: Line
+    parts: Assembler
+    left: u64
+}
+
+/// Reads a corpus and checks every line: the bytes decode, an envelope opens
+/// with `pact.pb` and encodes back to the same bytes, the content matches the
+/// words, and each snapshot reassembles to the stated size, checksum and
+/// data. Answers how many lines it checked.
+priv fn check_corpus(text: str) -> u64 fails { Bad } {
+    let n: u64 = 0
+    let pending: Option<Pending> = .None
+    for raw in text.lines() {
+        if raw.is_empty() || raw.starts_with("#") { continue }
+        let line: Line = parse_line(raw)?
+        let cluster: u64 = line.word("cluster")
+        if pending is .Some(p) && line.kind != "chunk" { fail Bad { message: "${p.left} chunks of a snapshot are missing" } }
+        match line.kind {
+            "envelope" => {
+                let env: pact.v1.Envelope = try { pact.v1.Envelope.decode(line.wire.view_of(), options())? } catch {
+                    proto.Error { .. } => fail Bad { message: "line ${n + 1}: envelope does not decode" },
+                }
+                if env.encode() != line.wire { fail Bad { message: "line ${n + 1}: Blood encodes the envelope differently" } }
+                if env.cluster_id != cluster || env.r#from != line.word("from") || env.to != line.word("to") {
+                    fail Bad { message: "line ${n + 1}: envelope is cluster=${env.cluster_id} from=${env.r#from} to=${env.to}" }
+                }
+                let msg: pact.pb.Message = try { unseal(env, cluster, line.word("to"), 4_194_304)? } catch {
+                    why => fail Bad { message: "line ${n + 1}: unseal refused: $why" },
+                }
+                if msg.encode() != env.message { fail Bad { message: "line ${n + 1}: pact.pb encodes the payload differently" } }
+                if seal(cluster, msg).encode() != line.wire { fail Bad { message: "line ${n + 1}: sealing the message again gives other bytes" } }
+                let kind: u64 = msg.kind().to_i32().to_u64()
+                if kind != line.word("type") || msg.term() != line.word("term") || msg.commit() != line.word("commit") || msg.entries.len() != line.word("entries") {
+                    fail Bad { message: "line ${n + 1}: payload is type=$kind term=${msg.term()} commit=${msg.commit()} entries=${msg.entries.len()}" }
+                }
+            },
+            "snapshot" => {
+                if line.word("chunks") == 0 { fail Bad { message: "line ${n + 1}: a snapshot has at least one chunk" } }
+                let parts = Assembler.new(cluster, line.word("to"), 4_194_304, 1_048_576)
+                let left: u64 = line.word("chunks")
+                pending = .Some(Pending { head: line, parts, left })
+            },
+            "chunk" => {
+                let .Some(p) = std.mem.replace(mut pending, .None) else { fail Bad { message: "line ${n + 1}: chunk without a snapshot" } }
+                let cur: Pending = p
+                let chunk: pact.v1.SnapshotChunk = try { pact.v1.SnapshotChunk.decode(line.wire.view_of(), options())? } catch {
+                    proto.Error { .. } => fail Bad { message: "line ${n + 1}: chunk does not decode" },
+                }
+                if chunk.encode() != line.wire { fail Bad { message: "line ${n + 1}: Blood encodes the chunk differently" } }
+                if chunk.offset != line.word("offset") || chunk.data.len() != line.word("len") || chunk.last != (line.word("last") == 1) {
+                    fail Bad { message: "line ${n + 1}: chunk is offset=${chunk.offset} len=${chunk.data.len()} last=${chunk.last}" }
+                }
+                if cur.parts.received() == 0 && chunk.offset == 0 && chunk.total_size != cur.head.word("total") {
+                    fail Bad { message: "line ${n + 1}: first chunk announces ${chunk.total_size} bytes" }
+                }
+                try { cur.parts.push(chunk)? } catch {
+                    why => fail Bad { message: "line ${n + 1}: the assembler refused the chunk: $why" },
+                }
+                cur.left -= 1
+                if chunk.last != (cur.left == 0) { fail Bad { message: "line ${n + 1}: last=${chunk.last} with ${cur.left} chunks to go" } }
+                if cur.left > 0 {
+                    pending = .Some(cur)
+                } else {
+                    if chunk.crc32c.to_u64() != cur.head.word("crc32c") { fail Bad { message: "line ${n + 1}: checksum ${chunk.crc32c}" } }
+                    let Pending { head, parts, left: _ } = cur
+                    let whole: pact.pb.Message = try { parts.finish()? } catch {
+                        why => fail Bad { message: "line ${n + 1}: the snapshot is not whole: $why" },
+                    }
+                    let snap: pact.pb.Snapshot = whole.snapshot ?? pact.pb.Snapshot {}
+                    if whole.from() != head.word("from") || snap.index() != head.word("index") || snap.data().len() != head.word("total") {
+                        fail Bad { message: "line ${n + 1}: snapshot is from=${whole.from()} index=${snap.index()} of ${snap.data().len()} bytes" }
+                    }
+                    if std.hash.crc32c(snap.data()).to_u64() != head.word("crc32c") || snap.data() != pattern(snap.data().len()).view_of() {
+                        fail Bad { message: "line ${n + 1}: snapshot data is not the expected pattern" }
+                    }
+                }
+            },
+            "stream_ack" => {
+                let ack: pact.v1.StreamAck = try { pact.v1.StreamAck.decode(line.wire.view_of(), options())? } catch {
+                    proto.Error { .. } => fail Bad { message: "line ${n + 1}: ack does not decode" },
+                }
+                if ack.encode() != line.wire || ack.accepted != line.word("accepted") || ack.rejected != line.word("rejected") || ack.dropped != line.word("dropped") {
+                    fail Bad { message: "line ${n + 1}: ack is ${ack.accepted}/${ack.rejected}/${ack.dropped}" }
+                }
+            },
+            "snapshot_ack" => {
+                let ack: pact.v1.SnapshotAck = try { pact.v1.SnapshotAck.decode(line.wire.view_of(), options())? } catch {
+                    proto.Error { .. } => fail Bad { message: "line ${n + 1}: ack does not decode" },
+                }
+                if ack.encode() != line.wire || ack.received != line.word("received") {
+                    fail Bad { message: "line ${n + 1}: ack is ${ack.received}" }
+                }
+            },
+            "probe_request" => {
+                let req: pact.v1.ProbeRequest = try { pact.v1.ProbeRequest.decode(line.wire.view_of(), options())? } catch {
+                    proto.Error { .. } => fail Bad { message: "line ${n + 1}: probe does not decode" },
+                }
+                if req.encode() != line.wire || req.cluster_id != cluster || req.r#from != line.word("from") || req.to != line.word("to") || req.from_address != probe_address(line.word("port")) {
+                    fail Bad { message: "line ${n + 1}: probe is cluster=${req.cluster_id} from=${req.r#from} to=${req.to} from_address=${req.from_address}" }
+                }
+            },
+            "probe_response" => {
+                let resp: pact.v1.ProbeResponse = try { pact.v1.ProbeResponse.decode(line.wire.view_of(), options())? } catch {
+                    proto.Error { .. } => fail Bad { message: "line ${n + 1}: probe answer does not decode" },
+                }
+                if resp.encode() != line.wire || resp.cluster_id != cluster || resp.id != line.word("id") {
+                    fail Bad { message: "line ${n + 1}: probe answer is cluster=${resp.cluster_id} id=${resp.id}" }
+                }
+            },
+            _ => fail Bad { message: "line ${n + 1}: unknown kind '${line.kind}'" },
+        }
+        n += 1
+    }
+    if pending is .Some(p) { fail Bad { message: "the last snapshot is ${p.left} chunks short" } }
+    n
+}
+
+priv fn hex_or_dash(wire: Vec<u8>) -> str {
+    if wire.is_empty() { "-" } else { std.enc.hex_str(wire) }
+}
+
+/// The messages the corpus written here carries in envelopes.
+priv fn corpus_messages() -> Vec<pact.pb.Message> {
+    [
+        pact.pb.Message { kind: .Some(.MsgHeartbeat), from: .Some(3), to: .Some(4), term: .Some(9), commit: .Some(77) },
+        pact.pb.Message { kind: .Some(.MsgHeartbeatResp), from: .Some(4), to: .Some(3), term: .Some(9), context: .Some([1, 2, 3]) },
+        pact.pb.Message {
+            kind: .Some(.MsgApp), from: .Some(3), to: .Some(4), term: .Some(9), log_term: .Some(8), index: .Some(100), commit: .Some(99),
+            entries: [
+                pact.pb.Entry { term: .Some(9), index: .Some(101), kind: .Some(.EntryNormal), data: .Some([0x70, 0x61, 0x63, 0x74]) },
+                pact.pb.Entry { term: .Some(9), index: .Some(102), kind: .Some(.EntryConfChange), data: .Some([0x08, 0x01]) },
+                pact.pb.Entry { term: .Some(9), index: .Some(103), kind: .Some(.EntryNormal) },
+            ],
+        },
+        pact.pb.Message { kind: .Some(.MsgAppResp), from: .Some(4), to: .Some(3), term: .Some(9), index: .Some(100), reject: .Some(true), reject_hint: .Some(55), log_term: .Some(7) },
+        pact.pb.Message { kind: .Some(.MsgPreVote), from: .Some(5), to: .Some(3), term: .Some(10), log_term: .Some(9), index: .Some(103) },
+        pact.pb.Message { kind: .Some(.MsgVoteResp), from: .Some(3), to: .Some(5), term: .Some(10), reject: .Some(false) },
+        pact.pb.Message { kind: .Some(.MsgProp), from: .Some(4), to: .Some(3), entries: [pact.pb.Entry { data: .Some([0x66, 0x77, 0x64]) }] },
+        pact.pb.Message { kind: .Some(.MsgTransferLeader), from: .Some(18_446_744_073_709_551_615), to: .Some(1), term: .Some(18_446_744_073_709_551_614) },
+        pact.pb.Message { kind: .Some(.MsgReadIndexResp), from: .Some(3), to: .Some(4), index: .Some(99), entries: [pact.pb.Entry { data: .Some([0x72]) }] },
+    ]
+}
+
+/// The corpus written by Blood: the same form as Go's, other content.
+priv fn blood_corpus() -> str {
+    let out: str = "# pact.net transport vectors, encoded by the Blood transport (pact.net and pact.pb).\n"
+    out.push("# Written by the test \"wire: the Blood vector file is current\" with PACT_WRITE_VECTORS=1. Do not edit.\n")
+    for msg in corpus_messages() {
+        let env = seal(BLOOD_CLUSTER, msg)
+        out.push("envelope cluster=$BLOOD_CLUSTER from=${msg.from()} to=${msg.to()} type=${msg.kind().to_i32()} term=${msg.term()} commit=${msg.commit()} entries=${msg.entries.len()} ${hex_or_dash(env.encode())}\n")
+    }
+    for size in [0u64, 5, 7_000] {
+        let data: Vec<u8> = pattern(size)
+        let msg = snapshot(3, 4, 500 + size, data.clone())
+        let _ = take_snapshot_data(mut msg)
+        let chunks = snapshot_chunks(BLOOD_CLUSTER, 3, 4, msg.encode().view_of(), data.view_of(), 2_048)
+        out.push("snapshot cluster=$BLOOD_CLUSTER from=3 to=4 index=${500 + size} total=$size crc32c=${std.hash.crc32c(data.view_of())} chunks=${chunks.len()}\n")
+        for c in chunks {
+            out.push("chunk offset=${c.offset} len=${c.data.len()} last=${if c.last { 1u64 } else { 0u64 }} ${hex_or_dash(c.encode())}\n")
+        }
+    }
+    out.push("stream_ack accepted=0 rejected=0 dropped=0 ${hex_or_dash(pact.v1.StreamAck {}.encode())}\n")
+    out.push("stream_ack accepted=9 rejected=300 dropped=70000 ${hex_or_dash(pact.v1.StreamAck { accepted: 9, rejected: 300, dropped: 70_000 }.encode())}\n")
+    out.push("snapshot_ack received=7000 ${hex_or_dash(pact.v1.SnapshotAck { received: 7_000 }.encode())}\n")
+    out.push("probe_request cluster=$BLOOD_CLUSTER from=3 to=4 ${hex_or_dash(pact.v1.ProbeRequest { cluster_id: BLOOD_CLUSTER, r#from: 3, to: 4 }.encode())}\n")
+    out.push("probe_request cluster=1 from=18446744073709551615 to=0 ${hex_or_dash(pact.v1.ProbeRequest { cluster_id: 1, r#from: 18_446_744_073_709_551_615 }.encode())}\n")
+    out.push("probe_request cluster=$BLOOD_CLUSTER from=5 to=3 port=12380 ${hex_or_dash(pact.v1.ProbeRequest { cluster_id: BLOOD_CLUSTER, r#from: 5, to: 3, from_address: probe_address(12_380) }.encode())}\n")
+    out.push("probe_response cluster=$BLOOD_CLUSTER id=4 ${hex_or_dash(pact.v1.ProbeResponse { cluster_id: BLOOD_CLUSTER, id: 4 }.encode())}\n")
+    out
+}
+
+test "wire: an envelope's payload is exactly the bytes etcd's raftpb writes" {
+    provide { std.sys.Host } {
+        // Every Message in the raftpb corpus was encoded by etcd-io/raft v3.7.0.
+        let text = std.sys.Fs.read_text(RAFTPB_VECTORS)?
+        let seen: u64 = 0
+        for line in text.lines() {
+            if !line.starts_with("Message ") { continue }
+            let parts = line.split(" ")
+            let wire: Vec<u8> = if parts[1] == "-" { [] } else { std.enc.hex_decode_vec(parts[1])? }
+            let msg = pact.pb.Message.decode(wire.view_of(), proto.Options.standard())?
+            let env = seal(7, msg)
+            assert env.message == wire
+            assert env.r#from == msg.from() && env.to == msg.to() && env.cluster_id == 7
+            // Through the envelope's own encoding and back.
+            let back = pact.v1.Envelope.decode(env.encode().view_of(), proto.Options.standard())?
+            assert back.message == wire
+            let opened = (try unseal(back, 7, msg.to(), 4_194_304)).ok()
+            assert opened is .Some(m) && m.encode() == wire
+            seen += 1
+        }
+        assert seen > 200
+    }
+}
+
+test "wire: Go's transport vectors decode, say what they claim and encode back byte for byte" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(GO_VECTORS)?
+        let checked = try check_corpus(text)
+        assert checked is .Ok(n) && n == 25
+    }
+}
+
+test "wire: the Blood vector file is current" {
+    provide { std.sys.Host } {
+        let fresh: str = blood_corpus()
+        // PACT_WRITE_VECTORS=1 blood test pkg/pact/net -k "vector file" rewrites the file.
+        if std.sys.Env.var_non_empty("PACT_WRITE_VECTORS") is .Some(_) {
+            std.sys.Fs.write(BLOOD_VECTORS, std.bytes.of_str(fresh))?
+        }
+        let stored = std.sys.Fs.read_text(BLOOD_VECTORS)?
+        assert stored == fresh
+        // What Blood writes passes Blood's own reader.
+        let checked = try check_corpus(fresh)
+        assert checked is .Ok(n) && n == 25
+    }
+}
+
+priv fn refused(text: str) -> str {
+    match (try check_corpus(text)) {
+        .Ok(n) => "accepted $n lines",
+        .Err(bad) => bad.message,
+    }
+}
+
+test "wire: the vector reader refuses a changed byte, a changed word and a missing chunk" {
+    let good: str = blood_corpus()
+    assert refused(good) == "accepted 25 lines"
+    // The first envelope is a heartbeat with commit=77 (0x4d): "404d" ends its payload.
+    assert good.contains("commit=77 entries=0 088da02c1003180422")
+    assert refused(good.replace("404d\n", "404e\n")).contains("payload is type=8 term=9 commit=78")
+    assert refused(good.replace("commit=77", "commit=76")).contains("payload is type=8 term=9 commit=77")
+    assert refused(good.replace("envelope cluster=$BLOOD_CLUSTER from=3 to=4 type=8", "envelope cluster=$BLOOD_CLUSTER from=5 to=4 type=8")).contains("envelope is cluster=$BLOOD_CLUSTER from=3")
+    assert refused(good.replace("dropped=70000", "dropped=70001")).contains("ack is 9/300/70000")
+    assert refused(good.replace("probe_response cluster=$BLOOD_CLUSTER id=4", "probe_response cluster=$BLOOD_CLUSTER id=5")).contains("probe answer is")
+    assert refused(good.replace("port=12380", "port=12381")).contains("from_address=127.0.0.1:12380")
+    // A snapshot with one chunk taken out, and one with a flipped data byte.
+    let lines = good.split("\n")
+    let without: str = ""
+    let flipped: str = ""
+    let dropped: u64 = 0
+    for line in lines {
+        if line.is_empty() { continue }
+        let cut: bool = line.starts_with("chunk offset=2048 ")
+        if cut { dropped += 1 } else { without.push("$line\n") }
+        if cut {
+            let n = line.len()
+            let last: str = if line.byte(n - 1) == '0' { "1" } else { "0" }
+            flipped.push("${line[0..(n - 1)]}$last\n")
+        } else {
+            flipped.push("$line\n")
+        }
+    }
+    assert dropped == 1
+    assert refused(without).contains("the assembler refused the chunk")
+    assert refused(flipped).contains("the snapshot is not whole") || refused(flipped).contains("the assembler refused the chunk")
+}

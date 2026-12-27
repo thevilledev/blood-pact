@@ -1,0 +1,89 @@
+namespace pact.net
+
+test "mem: messages arrive in order, both ways" {
+    let net = MemNetwork.new(16)
+    let a = net.join(1)
+    let b = net.join(2)
+    a.add_peer(2, "")
+    b.add_peer(1, "")
+    a.send([beat(1, 2, 10), beat(1, 2, 11), beat(1, 2, 12)])
+    b.send([beat(2, 1, 20)])
+    let at_b: Vec<Event> = []
+    let at_a: Vec<Event> = []
+    assert b.poll(mut at_b) == 3
+    assert a.poll(mut at_a) == 1
+    assert commits(at_b) == [10, 11, 12]
+    assert commits(at_a) == [20]
+    assert b.poll(mut at_b) == 0
+    assert a.stats().sent == 3
+    assert b.stats().received == 3
+    net.close()
+}
+
+test "mem: a cut link reports unreachable once and delivers again after the heal" {
+    let net = MemNetwork.new(16)
+    let a = net.join(1)
+    let b = net.join(2)
+    a.add_peer(2, "")
+    net.cut(1, 2)
+    a.send([beat(1, 2, 1), beat(1, 2, 2), beat(1, 2, 3)])
+    let at_a: Vec<Event> = []
+    let at_b: Vec<Event> = []
+    let _ = a.poll(mut at_a)
+    assert unreachable_count(at_a, 2) == 1
+    assert b.poll(mut at_b) == 0
+    assert a.stats().dropped_unreachable == 3
+    net.heal(1, 2)
+    a.send([beat(1, 2, 4)])
+    assert b.poll(mut at_b) == 1
+    assert commits(at_b) == [4]
+    // A second outage is reported again.
+    net.set_up(2, false)
+    a.send([beat(1, 2, 5)])
+    at_a.clear()
+    let _ = a.poll(mut at_a)
+    assert unreachable_count(at_a, 2) == 1
+    net.close()
+}
+
+test "mem: every snapshot gets exactly one status" {
+    let net = MemNetwork.new(16)
+    let a = net.join(1)
+    let b = net.join(2)
+    a.add_peer(2, "")
+    a.send([snapshot(1, 2, 100, snapshot_bytes(1000, 1))])
+    net.cut(1, 2)
+    a.send([snapshot(1, 2, 101, snapshot_bytes(1000, 2))])
+    net.heal_all()
+    a.send([snapshot(1, 3, 102, snapshot_bytes(10, 3))])
+    let at_a: Vec<Event> = []
+    let _ = a.poll(mut at_a)
+    assert snapshot_reports(at_a, 2) == [true, false]
+    assert snapshot_reports(at_a, 3) == [false]
+    let at_b: Vec<Event> = []
+    assert b.poll(mut at_b) == 1
+    assert at_b[0] is .Received { msg } && msg.snapshot is .Some(s) && s.data() == snapshot_bytes(1000, 1).view_of()
+    net.close()
+}
+
+test "mem: a full inbox drops the newest and counts it; unknown and removed peers are dropped" {
+    let net = MemNetwork.new(2)
+    let a = net.join(1)
+    let b = net.join(2)
+    a.add_peer(2, "")
+    a.send([beat(1, 2, 1), beat(1, 2, 2), beat(1, 2, 3), beat(1, 2, 4)])
+    let at_b: Vec<Event> = []
+    assert b.poll(mut at_b) == 2
+    assert commits(at_b) == [1, 2]
+    assert b.stats().recv_dropped_full == 2
+    a.send([beat(1, 9, 1)])
+    assert a.stats().dropped_no_peer == 1
+    a.remove_peer(2)
+    a.send([beat(1, 2, 5)])
+    assert a.stats().dropped_no_peer == 2
+    a.update_peer(2, "")
+    a.send([beat(1, 2, 6)])
+    at_b.clear()
+    assert b.poll(mut at_b) == 1
+    net.close()
+}

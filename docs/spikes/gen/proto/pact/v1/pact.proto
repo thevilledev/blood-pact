@@ -1,0 +1,8 @@
+syntax = "proto3";
+package pact.v1;
+message RaftMessage { bytes payload = 1; uint64 cluster_id = 2; }
+message Ack {}
+message PutRequest { bytes key = 1; bytes value = 2; uint64 client_id = 3; uint64 seq = 4; }
+message PutResponse { uint64 revision = 1; }
+service Transport { rpc Send(stream RaftMessage) returns (Ack); }
+service KV { rpc Put(PutRequest) returns (PutResponse); }

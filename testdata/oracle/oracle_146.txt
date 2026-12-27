@@ -1,0 +1,224 @@
+add-nodes 1
+----
+INFO 1 switched to configuration voters=()
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [], term: 0, commit: 0, applied: 0, lastindex: 0, lastterm: 0]
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-election 1
+----
+ok
+
+compact 1 0
+----
+requested index is unavailable due to compaction
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+propose 1 prop_1
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+status 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:0 Lead:0
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+process-ready 1
+----
+<empty Ready>
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+propose 1 prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxy
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+stabilize
+----
+ok
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+deliver-msgs type=MsgSnapStatus drop=(1)
+----
+no messages
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+propose 1 prop_3
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+compact 1 0
+----
+requested index is unavailable due to compaction
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-election 1
+----
+ok
+
+stabilize
+----
+ok
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:0 Lead:0
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+compact 1 0
+----
+requested index is unavailable due to compaction
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+compact 1 0
+----
+requested index is unavailable due to compaction
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+campaign 1
+----
+WARN 1 is unpromotable and can not campaign
+
+log-level info
+----
+ok
+
+stabilize
+----
+ok
+
+stabilize
+----
+ok
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:0 Lead:0

@@ -1,0 +1,127 @@
+namespace toy
+
+// Question 2: liveness. Predicates and fairness laws are the model's own enums.
+
+@derive(Eq, Hash, Copy)
+pub enum ElPred { SomeLeader }
+
+@derive(Eq, Hash, Copy)
+pub enum ElLaw { DeliverReq, DeliverGrant, Promote }
+
+impl verify.Temporal<ElState, ElAct, ElPred, ElLaw> for ElModel {
+    fn holds(_m: Self, p: ElPred, s: ElState) -> bool {
+        match p {
+            ElPred.SomeLeader => s.role[0] == EL_LEADER || s.role[1] == EL_LEADER || s.role[2] == EL_LEADER,
+        }
+    }
+    /// Which fairness law (if any) an action answers to.
+    fn law(_m: Self, a: ElAct) -> Option<ElLaw> {
+        match a {
+            ElAct.DeliverReq { .. } => .Some(ElLaw.DeliverReq),
+            ElAct.DeliverGrant { .. } => .Some(ElLaw.DeliverGrant),
+            ElAct.BecomeLeader { .. } => .Some(ElLaw.Promote),
+            _ => .None,
+        }
+    }
+    /// One distinct bit (0..63) per law.
+    fn law_bit(_m: Self, law: ElLaw) -> u8 {
+        match law {
+            ElLaw.DeliverReq => 0,
+            ElLaw.DeliverGrant => 1,
+            ElLaw.Promote => 2,
+        }
+    }
+    /// Defaults used by `sp.liveness(space, ..)`; `liveness_of` passes them explicitly instead.
+    fn properties(_m: Self, mut props: Vec<verify.Property<ElPred>>, mut fair: Vec<verify.Fairness<ElLaw>>) {
+        props.push(verify.Property.Eventually { pred: ElPred.SomeLeader })
+        fair.push(verify.Fairness.Strong { law: ElLaw.DeliverReq })
+        fair.push(verify.Fairness.Strong { law: ElLaw.DeliverGrant })
+        fair.push(verify.Fairness.Weak { law: ElLaw.Promote })
+    }
+}
+
+priv fn show_trace(m: ElModel, steps: Vec<ElAct>) -> str {
+    let line: str = ""
+    for a in steps {
+        if line.len() > 0 { line.push(" ; ") }
+        line.push(verify.Named.action_name(m, a))
+    }
+    line
+}
+
+/// Prints a liveness verdict; answers whether it is `Proved`.
+priv fn show_live(label: str, m: ElModel, proof: verify.Proof<ElAct>) -> bool {
+    match proof {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, sccs, fair, .. } } => {
+            let line: str = "LIVE ${label}: proved states=${states} sccs=${sccs} fair=${fair}"
+            dbg(line)
+            true
+        },
+        verify.Proof.Violated { id, detail, witness, .. } => {
+            let head: str = "LIVE ${label}: VIOLATED id=[${id.text()}] detail=[${detail}]"
+            dbg(head)
+            if witness is verify.Witness.Lasso { stem, cycle, .. } {
+                let st: str = "  stem (${stem.len()}): ${show_trace(m, stem)}"
+                let cy: str = "  cycle (${cycle.len()}): ${show_trace(m, cycle)}"
+                dbg(st)
+                dbg(cy)
+            }
+            false
+        },
+        verify.Proof.Unknown { detail, .. } => {
+            let line: str = "LIVE ${label}: unknown ${detail}"
+            dbg(line)
+            false
+        },
+        _ => false,
+    }
+}
+
+test "q2 reliable network single candidate: a leader is eventually elected, no fairness needed" {
+    let m: ElModel = ElModel { max_term: 2, timeout_mask: 1 }
+    let sp = verify.spec<ElModel, ElState, ElAct>(m)
+    let space = sp.explore(.{ name: "live" })
+    let props: Vec<verify.Property<ElPred>> = [verify.Property.Eventually { pred: ElPred.SomeLeader }]
+    let none: Vec<verify.Fairness<ElLaw>> = []
+    assert show_live("reliable/1cand/unfair", m, sp.try_liveness_of(space, props, none, .{ name: "live" }))
+}
+
+test "q2 three candidates: split votes deadlock with no leader (lasso with empty cycle)" {
+    let m: ElModel = ElModel { max_term: 2 }
+    let sp = verify.spec<ElModel, ElState, ElAct>(m)
+    let space = sp.explore(.{ name: "live" })
+    let proof: verify.Proof<ElAct> = sp.try_liveness(space, .{ name: "live" })
+    assert !show_live("reliable/3cand/fair", m, proof)
+    assert proof is verify.Proof.Violated { witness: verify.Witness.Lasso { .. }, .. }
+}
+
+test "q2 lossy network: unfair and weak fairness fail with a lasso, strong fairness proves" {
+    let m: ElModel = ElModel { max_term: 2, timeout_mask: 1, lossy: true, resend: true }
+    let sp = verify.spec<ElModel, ElState, ElAct>(m)
+    let space = sp.explore(.{ name: "live" })
+    let props: Vec<verify.Property<ElPred>> = [verify.Property.Eventually { pred: ElPred.SomeLeader }]
+
+    let none: Vec<verify.Fairness<ElLaw>> = []
+    assert !show_live("lossy/unfair", m, sp.try_liveness_of(space, props, none, .{ name: "live" }))
+
+    let weak: Vec<verify.Fairness<ElLaw>> = [
+        verify.Fairness.Weak { law: ElLaw.DeliverReq },
+        verify.Fairness.Weak { law: ElLaw.DeliverGrant },
+        verify.Fairness.Weak { law: ElLaw.Promote },
+    ]
+    assert !show_live("lossy/WF(all)", m, sp.try_liveness_of(space, props, weak, .{ name: "live" }))
+
+    let no_promote: Vec<verify.Fairness<ElLaw>> = [
+        verify.Fairness.Strong { law: ElLaw.DeliverReq },
+        verify.Fairness.Strong { law: ElLaw.DeliverGrant },
+    ]
+    // Strong fairness on both deliveries is already enough: every remaining cycle keeps a delivery
+    // enabled somewhere and never takes it.
+    assert show_live("lossy/SF(deliver) only", m, sp.try_liveness_of(space, props, no_promote, .{ name: "live" }))
+
+    // The laws from `Temporal.properties`: SF(deliver_req), SF(deliver_grant), WF(promote).
+    let proof: verify.Proof<ElAct> = sp.try_liveness(space, .{ name: "live" })
+    assert show_live("lossy/SF(deliver)+WF(promote)", m, proof)
+    // The asserting shell: fails the test unless `Proved`.
+    sp.liveness(space, .{ name: "live" })
+}

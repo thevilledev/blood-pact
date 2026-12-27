@@ -1,0 +1,39 @@
+/// `blood run spike.main`: real-socket smoke run. Serves the echo service on an ephemeral
+/// 127.0.0.1 port, makes one unary call against it, prints the reply.
+namespace spike
+
+priv struct SmokeFailed { why: str }
+
+priv fn smoke() -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    fails { SmokeFailed } {
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    } catch { err => fail SmokeFailed { why: "listen: ${err.kind}" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0
+    let reply: Result<Vec<u8>, grpc.Status> = scope {
+        let client = fork { unary_once(port, b"hello from a real socket")? }
+        let _clean: bool = serve_one(listener, 10_000_000_000) { => () }
+        std.tasks.Task.join(move client)
+    }
+    match reply {
+        .Ok(bytes) => "port $port echoed: ${std.bytes.to_str(bytes.view_of()) ?? "<bytes>"}",
+        .Err(st) => fail SmokeFailed { why: status_text(st) },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks } {
+        match (try smoke()) {
+            .Ok(line) => {
+                std.sys.Stdio.write_out("$line\n") ?? ()
+                0
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("spike: ${e.why}")
+                1
+            },
+        }
+    }
+}

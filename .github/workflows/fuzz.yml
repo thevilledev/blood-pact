@@ -1,0 +1,125 @@
+name: fuzz
+
+# Once a week, to keep the cost down: every run takes blocks of seeds no
+# earlier run has used. It can also be started by hand.
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.24"
+  # The installer is fetched by commit, not by tag, so it cannot change under us.
+  BLOOD_COMMIT: 41b020de0f8213cccfbd1d538d937ca0eb4b9c1a
+  BLOOD_TOOLCHAIN_AUTO: "1"
+
+jobs:
+  # A larger differential run on seeds no earlier run has used: each run
+  # takes the next block of 100,000.
+  diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      - name: 100,000 fresh random scripts match etcd-io/raft
+        run: |
+          # From 30,000,000: the two runs of the nightly workflow this one
+          # replaces used blocks from 10,000,000.
+          first=$(( 30000000 + GITHUB_RUN_NUMBER * 100000 ))
+          echo "first seed: $first"
+          ./interop/diff.sh 100000 "$first"
+
+  # The seeded simulations on seeds no earlier run has used: each run takes
+  # the next block. A failure prints the seed and the command that replays it.
+  seeds:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Whole clusters of the core, the store and the driver under crashes
+          # with power cuts, partitions and membership changes (docs/node.md).
+          - name: cluster simulation
+            count: 20000
+            target: pkg/pact/testkit/cluster/
+            filter: "cluster:"
+          # Whole nodes on the in-process transport: the runtime's scenarios
+          # (docs/runtime.md).
+          - name: runtime scenarios
+            count: 2000
+            target: pkg/pact/runtime/
+            filter: "mem:"
+          # The key-value server under the nemesis: every history
+          # linearizable, every write exactly-once (docs/kv.md).
+          - name: key-value server
+            count: 20000
+            target: pkg/pact/kv/
+            filter: "sweep: one run"
+    name: seeds (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      - name: ${{ matrix.count }} fresh seeds
+        env:
+          COUNT: ${{ matrix.count }}
+          TARGET: ${{ matrix.target }}
+          FILTER: ${{ matrix.filter }}
+        run: |
+          first=$(( 30000000 + GITHUB_RUN_NUMBER * COUNT ))
+          echo "seeds: $first to $(( first + COUNT - 1 ))"
+          blood test --release "$TARGET" -k "$FILTER" --seeds "$first:$COUNT"

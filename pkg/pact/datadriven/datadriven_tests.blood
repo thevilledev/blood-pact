@@ -1,0 +1,54 @@
+namespace pact.datadriven
+
+test "parse_line splits command and arguments" {
+    let d = parse_line("f:1", "committed cfg=(1, 2,3) idx=(_,_,_) joint flag empty= x=7")?
+    assert d.cmd == "committed"
+    assert d.cmd_args.len() == 6
+    assert d.cmd_args[0].key == "cfg"
+    assert d.cmd_args[0].vals == ["1", "2", "3"]
+    assert d.cmd_args[1].vals == ["_", "_", "_"]
+    assert d.cmd_args[2].key == "joint"
+    assert d.cmd_args[2].vals.len() == 0
+    assert d.cmd_args[4].vals == [""]
+    assert d.scan_u64("x")? == 7
+    assert d.has_arg("flag")
+    assert !d.has_arg("nope")
+}
+
+test "parse_line keeps nested parentheses in one value" {
+    let d = parse_line("f:1", "cmd a=(x(1,2),y) b=z")?
+    assert d.cmd_args[0].vals == ["x(1,2)", "y"]
+    assert d.cmd_args[1].vals == ["z"]
+}
+
+test "parse_line rejects an unclosed list" {
+    let r = try parse_line("f:1", "cmd a=(1,2")
+    assert r.is_err()
+}
+
+test "parse reads cases, comments, continuations and both output forms" {
+    let text: str = "# a comment\ncmd one=1\ninput a\ninput b\n----\nout 1\nout 2\n\n# next\nsecond \\\n  x=2\n----\n----\nline\n\nafter blank\n----\n----\n\nthird\n----\n"
+    let cases = parse("f", text)?
+    assert cases.len() == 3
+    assert cases[0].pos == "f:2"
+    assert cases[0].cmd == "cmd"
+    assert cases[0].input == "input a\ninput b"
+    assert cases[0].expected == "out 1\nout 2\n"
+    assert cases[1].cmd == "second"
+    assert cases[1].scan_u64("x")? == 2
+    assert cases[1].expected == "line\n\nafter blank\n"
+    assert cases[2].cmd == "third"
+    assert cases[2].expected == ""
+}
+
+test "report adds a final newline before comparing" {
+    let cases = parse("f", "a\n----\nx\n\nb\n----\ny\n")?
+    let r = Report.new("f")
+    r.check(cases[0], "x")
+    assert r.ok()
+    r.check(cases[1], "z\n")
+    assert !r.ok()
+    assert r.cases == 2
+    assert r.failed == 1
+    assert r.detail.contains("f:5: b")
+}

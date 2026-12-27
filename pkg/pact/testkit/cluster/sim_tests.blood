@@ -1,0 +1,192 @@
+/// The cluster simulation's sweeps.
+///
+/// Replaying a failure. A failing run prints its seed, the step it broke
+/// at, the events before it and two commands; either runs exactly that run
+/// again:
+///
+///     blood test --replay 'bt1_68_pact.testkit.cluster.cluster: one run per seed holds every invariant_SEED' --engine native
+///     blood test pkg/pact/testkit/cluster/ -k 'cluster: one run per seed holds every invariant' --seed SEED
+///
+/// The first is the test runner's replay token for the seeded test below.
+/// The sweeps that loop over seeds themselves print the same commands for
+/// the seeds that failed.
+///
+/// `blood test pkg/pact/testkit/ --seeds 0:256` runs the seeded test on
+/// 256 seeds and the default sweep, which also requires every "sometimes"
+/// site to have been reached. `blood test --release --tag slow
+/// pkg/pact/testkit/cluster/` runs the large sweep.
+namespace pact.testkit.cluster
+
+/// The seeds of the default sweep.
+priv const DEFAULT_SEEDS: u64 = 256
+
+/// The seeds of the large sweep: they follow the default ones.
+priv const LARGE_SEEDS: u64 = 16384
+
+priv fn joined(names: Vec<str>) -> str {
+    let out = ""
+    for n in names {
+        if out.len() > 0 { out.push("; ") }
+        out.push(n)
+    }
+    out
+}
+
+priv fn sweep_report(s: Sweep, rt: verify.ReachTracker) -> str {
+    let out = s.summary()
+    out.push("\nsites reached (times, name):\n")
+    for name in sites() {
+        let hits = match rt.site(name) {
+            .Some(site) => site.true_hits,
+            .None => 0,
+        }
+        out.push("  $hits  $name\n")
+    }
+    out.push("hazards stepped around (times, name):\n")
+    for name in hazards() {
+        let hits = match rt.site(name) {
+            .Some(site) => site.true_hits,
+            .None => 0,
+        }
+        out.push("  $hits  $name\n")
+    }
+    out
+}
+
+/// A sweep that says where it is. A trap (the core asserting one of its
+/// invariants, where etcd panics) ends a test at once and cannot name its
+/// seed: the last line printed says which sixteen seeds to run one by one.
+priv fn announced(from: u64, count: u64, config: Config, mut rt: verify.ReachTracker) -> Sweep needs { std.sys.Stdio } {
+    let s = Sweep {}
+    let at = from
+    while at < from + count {
+        let to = if at + 16 < from + count { at + 16 } else { from + count }
+        std.sys.Stdio.eprintln("sweep at seed $at; after a trap: blood test pkg/pact/testkit/cluster/ -k '$SEED_TEST' --seeds $at:${to - at}")
+        s.extend(at, to, config, mut rt)
+        at = to
+    }
+    std.sys.Stdio.eprintln(sweep_report(s, rt))
+    s
+}
+
+/// One run. This is the test a replay token names.
+@timeout(ms: 1200000)
+test "cluster: one run per seed holds every invariant" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    let o = run_seed(seed, Config {}, mut rt)
+    if !o.ok() { std.test.fail_msg(o.report()) }
+    assert o.ok()
+}
+
+/// The gate: every seed of the default sweep passes, and every site was
+/// reached by some seed. A site that no run reaches is a part of the
+/// system no run tested.
+///
+/// It takes a seed only so that `--seeds 0:256` does not skip it (the
+/// runner leaves tests without a seed out of a seed sweep), and does all
+/// its work at seed 0: the 256 runs share one tracker, which a test per
+/// seed cannot.
+@timeout(ms: 1200000)
+test "cluster: the default sweep holds every invariant and reaches every site" (seed: u64) {
+    if seed != 0 { return }
+    let rt = verify.ReachTracker.new()
+    expect_sites(mut rt)
+    let s = provide { std.sys.Host } { announced(0, DEFAULT_SEEDS, Config {}, mut rt) }
+    if s.failed.len() > 0 { std.test.fail_msg(s.failures()) }
+    let missing = unreached(rt)
+    if missing.len() > 0 { std.test.fail_msg("sites never reached in ${s.runs} seeds: ${joined(missing)}") }
+    for f in rt.check_all() {
+        // The hazards are not required; nothing else may be left over.
+        if f is .Contract { name, .. } {
+            if !hazards().contains(name) { std.test.fail_msg("site contract broken: $name") }
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 3600000)
+test "cluster: the large sweep holds every invariant and reaches every site" {
+    let rt = verify.ReachTracker.new()
+    expect_sites(mut rt)
+    let s = provide { std.sys.Host } { announced(DEFAULT_SEEDS, LARGE_SEEDS, Config {}, mut rt) }
+    if s.failed.len() > 0 { std.test.fail_msg(s.failures()) }
+    let missing = unreached(rt)
+    if missing.len() > 0 { std.test.fail_msg("sites never reached in ${s.runs} seeds: ${joined(missing)}") }
+}
+
+test "cluster: a seed names a run exactly" {
+    // The same seed twice: the same events, step for step.
+    for seed in [3u64, 17, 40] {
+        let rt = verify.ReachTracker.new()
+        let a = run_seed(seed, Config { trace: true }, mut rt)
+        let b = run_seed(seed, Config { trace: true }, mut rt)
+        assert a.ok() && b.ok()
+        assert a.step == b.step && a.history.len() == b.history.len()
+        assert a.history == b.history
+        assert a.history.len() > 500
+        // And another seed is another run.
+        let c = run_seed(seed + 1000, Config { trace: true }, mut rt)
+        assert c.history != a.history
+    }
+}
+
+test "cluster: without faults every write is acknowledged and one leader serves" {
+    let rt = verify.ReachTracker.new()
+    let total = Counts {}
+    for seed in 0u64..8 {
+        let o = run_seed(seed, Config { calm: true, steps: 1500 }, mut rt)
+        if !o.ok() { std.test.fail_msg(o.report()) }
+        assert o.counts.crashes == 0
+        assert o.counts.partitions == 0
+        assert o.counts.dropped == 0
+        assert o.counts.leaders == 1
+        assert o.counts.writes > 20
+        total.add(o.counts)
+    }
+    // Most writes get their answer (one forwarded to the leader gets none
+    // until its client asks again), and most reads are served.
+    assert total.acked * 10 >= total.writes * 7
+    assert total.reads_served * 10 >= total.reads * 7
+}
+
+/// The negative test of the whole pipeline: a world that breaks its word
+/// (a disk comes back empty) must fail the sweep, the report must name the
+/// seed and the step, and the same seed must fail the same way again.
+test "cluster: a disk that forgets fails the sweep, and the failure replays" {
+    let rt = verify.ReachTracker.new()
+    let bad = Config { sabotage: .Amnesia }
+    let s = sweep(0, 16, bad, mut rt)
+    assert s.failed.len() >= 4
+    let .Some(first) = s.first else { return }
+    let .Some(v) = first.violation else { return }
+    assert v.property == "durability" || v.property == "one vote per term" || v.property == "state machine safety" || v.property == "election safety" || v.property == "log matching"
+    let report = first.report()
+    assert report.contains("seed ${first.seed} broke ${v.property} at step ${first.step}")
+    assert report.contains("blood test --replay 'bt1_68_pact.testkit.cluster.cluster: one run per seed holds every invariant_${first.seed}' --engine native")
+    assert report.contains("sabotage: node")
+    assert first.history.len() > 10
+    // Replay.
+    let again = run_seed(first.seed, bad, mut rt)
+    assert again.step == first.step
+    assert again.history == first.history
+    let .Some(v2) = again.violation else { return }
+    assert v2.property == v.property && v2.detail == v.detail
+    // The same seeds pass in an honest world.
+    let good = sweep(0, 16, Config {}, mut rt)
+    assert good.failed.len() == 0
+}
+
+/// The site gate, shown to fail: two seeds do not reach everything, and
+/// the tracker says what is missing.
+test "cluster: a sweep that misses a site says which" {
+    let rt = verify.ReachTracker.new()
+    expect_sites(mut rt)
+    let s = sweep(0, 2, Config {}, mut rt)
+    assert s.failed.len() == 0
+    let missing = unreached(rt)
+    assert missing.len() > 0 && missing.len() < sites().len()
+    assert missing.contains(SITE_REPAIR)
+    assert rt.check_all().len() == missing.len()
+    // What was reached is not reported.
+    assert !missing.contains(SITE_DUPLICATED) && !missing.contains(SITE_READ)
+}

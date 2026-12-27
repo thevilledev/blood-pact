@@ -1,0 +1,114 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 raft_snap_test.go.
+//
+// Go reads `sm.trk.Progress[2]` through a pointer. Here `pr2` is the position
+// of node 2 in the progress map, and `sm.trk.progress.vals[pr2]` is the
+// progress. Go discards the error of `sm.Step`; none is expected, so the port
+// writes `?`.
+
+/// Go's `testingSnap`.
+priv fn testing_snap() -> pb.Snapshot {
+    pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1, 2] })
+        })
+    }
+}
+
+test "TestSendingSnapshotSetPendingSnapshot" {
+    let storage = new_test_memory_storage([with_peers([1])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    let _ = sm.restore(testing_snap())
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    // force set the next of node 2, so that
+    // node 2 needs a snapshot
+    let pr2 = progress_index(sm, 2)
+    sm.trk.progress.vals[pr2].next = sm.raft_log.first_index()
+
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgAppResp), index: .Some(sm.trk.progress.vals[pr2].next - 1), reject: .Some(true) })?
+    assert sm.trk.progress.vals[pr2].pending_snapshot == 11
+}
+
+test "TestPendingSnapshotPauseReplication" {
+    let storage = new_test_memory_storage([with_peers([1, 2])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    let _ = sm.restore(testing_snap())
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    let pr2 = progress_index(sm, 2)
+    sm.trk.progress.vals[pr2].become_snapshot(11)
+
+    sm.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }] })?
+    let msgs = sm.read_messages()
+    assert msgs.len() == 0
+}
+
+test "TestSnapshotFailure" {
+    let storage = new_test_memory_storage([with_peers([1, 2])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    let _ = sm.restore(testing_snap())
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    let pr2 = progress_index(sm, 2)
+    sm.trk.progress.vals[pr2].next = 1
+    sm.trk.progress.vals[pr2].become_snapshot(11)
+
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgSnapStatus), reject: .Some(true) })?
+    assert sm.trk.progress.vals[pr2].pending_snapshot == 0
+    assert sm.trk.progress.vals[pr2].next == 1
+    assert sm.trk.progress.vals[pr2].msg_app_flow_paused
+}
+
+test "TestSnapshotSucceed" {
+    let storage = new_test_memory_storage([with_peers([1, 2])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    let _ = sm.restore(testing_snap())
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    let pr2 = progress_index(sm, 2)
+    sm.trk.progress.vals[pr2].next = 1
+    sm.trk.progress.vals[pr2].become_snapshot(11)
+
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgSnapStatus), reject: .Some(false) })?
+    assert sm.trk.progress.vals[pr2].pending_snapshot == 0
+    assert sm.trk.progress.vals[pr2].next == 12
+    assert sm.trk.progress.vals[pr2].msg_app_flow_paused
+}
+
+test "TestSnapshotAbort" {
+    let storage = new_test_memory_storage([with_peers([1, 2])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    let _ = sm.restore(testing_snap())
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    let pr2 = progress_index(sm, 2)
+    sm.trk.progress.vals[pr2].next = 1
+    sm.trk.progress.vals[pr2].become_snapshot(11)
+
+    // A successful msgAppResp that has a higher/equal index than the
+    // pending snapshot should abort the pending snapshot.
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgAppResp), index: .Some(11) })?
+    assert sm.trk.progress.vals[pr2].pending_snapshot == 0
+    // The follower entered StateReplicate and the leader send an append
+    // and optimistically updated the progress (so we see 13 instead of 12).
+    // There is something to append because the leader appended an empty entry
+    // to the log at index 12 when it assumed leadership.
+    assert sm.trk.progress.vals[pr2].next == 13
+    assert sm.trk.progress.vals[pr2].inflights.count() == 1
+}

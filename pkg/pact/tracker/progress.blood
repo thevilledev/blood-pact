@@ -1,0 +1,163 @@
+namespace pact.tracker
+
+// A port of etcd-io/raft v3.7.0 tracker/progress.go.
+
+/// What the leader knows about one follower, and what it may send it next.
+///
+/// Go's `Match` is `matched` here because `match` is a keyword.
+@derive(Eq)
+pub struct Progress {
+    /// The highest index known to be durably on the follower. Entries at or
+    /// below it are identical to the leader's.
+    pub matched: u64 = 0
+    /// The index of the next entry to send. Invariant: `matched < next`.
+    pub next: u64 = 0
+    /// The highest commit index sent to the follower. Invariant in
+    /// `StateReplicate`: `sent_commit <= next - 1`.
+    pub sent_commit: u64 = 0
+    pub state: StateType = .StateProbe
+    /// In `StateSnapshot`, the index of the snapshot being sent.
+    pub pending_snapshot: u64 = 0
+    /// Whether the follower has been heard from within an election timeout.
+    pub recent_active: bool = false
+    /// Whether sending appends is paused: in `StateProbe` after one probe was
+    /// sent, in `StateReplicate` while the in-flight window is full.
+    pub msg_app_flow_paused: bool = false
+    pub inflights: Inflights = Inflights.new(0, 0)
+    pub is_learner: bool = false
+}
+
+/// Moves to `state` and clears everything that belonged to the old one.
+pub fn Progress.reset_state(mut pr: Progress, state: StateType) {
+    pr.msg_app_flow_paused = false
+    pr.pending_snapshot = 0
+    pr.state = state
+    pr.inflights.reset()
+}
+
+/// Starts probing. `next` goes back to just after `matched`, or after the
+/// pending snapshot if that is further.
+pub fn Progress.become_probe(mut pr: Progress) {
+    if pr.state == .StateSnapshot {
+        let pending = pr.pending_snapshot
+        pr.reset_state(.StateProbe)
+        pr.next = std.num.max(pr.matched + 1, pending + 1)
+    } else {
+        pr.reset_state(.StateProbe)
+        pr.next = pr.matched + 1
+    }
+    pr.sent_commit = std.num.min(pr.sent_commit, pr.next - 1)
+}
+
+/// Starts replicating from just after `matched`.
+pub fn Progress.become_replicate(mut pr: Progress) {
+    pr.reset_state(.StateReplicate)
+    pr.next = pr.matched + 1
+}
+
+/// Starts waiting for the snapshot at index `snapshoti` to be applied.
+pub fn Progress.become_snapshot(mut pr: Progress, snapshoti: u64) {
+    pr.reset_state(.StateSnapshot)
+    pr.pending_snapshot = snapshoti
+    pr.next = snapshoti + 1
+    pr.sent_commit = snapshoti
+}
+
+/// Records that an append with `entries` entries totalling `bytes` was sent.
+/// Must not be called in `StateSnapshot`.
+pub fn Progress.sent_entries(mut pr: Progress, entries: u64, bytes: u64) {
+    match pr.state {
+        .StateReplicate => {
+            if entries > 0 {
+                pr.next += entries
+                pr.inflights.add(pr.next - 1, bytes)
+            }
+            // Pause once the window is full, even for an empty append.
+            pr.msg_app_flow_paused = pr.inflights.full()
+        },
+        .StateProbe => {
+            // An empty append does not pause a probe: there is nothing for the
+            // follower to reject or confirm that a later one could not.
+            if entries > 0 { pr.msg_app_flow_paused = true }
+        },
+        .StateSnapshot => fatal("sending append in unhandled state StateSnapshot"),
+    }
+}
+
+/// Whether sending `index` as the commit index would tell the follower
+/// something new.
+pub fn Progress.can_bump_commit(pr: Progress, index: u64) -> bool {
+    // Go's unsigned arithmetic wraps when `next` is zero; keep that.
+    index > pr.sent_commit && pr.sent_commit < pr.next.wrapping_sub(1)
+}
+
+/// Records that `commit` was sent as the commit index.
+pub fn Progress.sent_commit(mut pr: Progress, commit: u64) {
+    pr.sent_commit = commit
+}
+
+/// Handles an acknowledgement up to index `n`. Answers false when it tells us
+/// nothing new.
+pub fn Progress.maybe_update(mut pr: Progress, n: u64) -> bool {
+    if n <= pr.matched { return false }
+    pr.matched = n
+    pr.next = std.num.max(pr.next, n + 1)
+    pr.msg_app_flow_paused = false
+    true
+}
+
+/// Handles a rejected append. `rejected` is the index the follower refused and
+/// `match_hint` is the follower's guess at where the logs agree. Answers false
+/// when the rejection is stale.
+pub fn Progress.maybe_decr_to(mut pr: Progress, rejected: u64, match_hint: u64) -> bool {
+    if pr.state == .StateReplicate {
+        // The rejection is stale if it is at or below what already matched.
+        if rejected <= pr.matched { return false }
+        // Fall straight back to just after the match.
+        pr.next = pr.matched + 1
+        pr.sent_commit = std.num.min(pr.sent_commit, pr.next - 1)
+        return true
+    }
+
+    // In probe state the rejection must answer the probe that was sent.
+    // Go's unsigned arithmetic wraps when `next` is zero; keep that.
+    if pr.next.wrapping_sub(1) != rejected { return false }
+
+    pr.next = std.num.max(std.num.min(rejected, match_hint + 1), pr.matched + 1)
+    pr.sent_commit = std.num.min(pr.sent_commit, pr.next - 1)
+    pr.msg_app_flow_paused = false
+    true
+}
+
+/// Whether appends to this follower are throttled.
+pub fn Progress.is_paused(pr: Progress) -> bool {
+    match pr.state {
+        .StateProbe => pr.msg_app_flow_paused,
+        .StateReplicate => pr.msg_app_flow_paused,
+        .StateSnapshot => true,
+    }
+}
+
+/// One line, as etcd prints it.
+pub fn Progress.to_str(pr: Progress) -> str {
+    let out: str = "${pr.state.name()} match=${pr.matched} next=${pr.next}"
+    if pr.is_learner { out.push(" learner") }
+    if pr.is_paused() { out.push(" paused") }
+    if pr.pending_snapshot > 0 { out.push(" pendingSnap=${pr.pending_snapshot}") }
+    if !pr.recent_active { out.push(" inactive") }
+    let n = pr.inflights.count()
+    if n > 0 {
+        out.push(" inflight=$n")
+        if pr.inflights.full() { out.push("[full]") }
+    }
+    out
+}
+
+/// One line per node, in id order, as etcd prints it.
+pub fn progress_map_str(m: IdMap<Progress>) -> str {
+    let out: str = ""
+    for i in 0..m.ids.len() {
+        out.push("${m.ids[i]}: ${m.vals[i].to_str()}\n")
+    }
+    out
+}

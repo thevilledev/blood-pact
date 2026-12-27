@@ -1,0 +1,256 @@
+/// The in-process transport: a table of inboxes behind one lock. It delivers
+/// at once and in order, and gives the same feedback as the network transport
+/// (`Unreachable` once per outage, one `SnapshotStatus` per `MsgSnap`), so a
+/// node driver can be tested without sockets.
+namespace pact.net
+
+priv struct MemNode {
+    id: u64
+    up: bool = true
+    peers: Vec<u64> = []
+    inbox: Vec<Event> = []
+    /// `Received` events waiting in `inbox`.
+    waiting: u64 = 0
+    /// Peers whose outage has been reported and not yet ended.
+    down: Vec<u64> = []
+    /// The address this node tells its peers (`Transport.advertise`);
+    /// empty: none.
+    advertise: str = ""
+    /// Nodes outside the peer table that have been reported as
+    /// `Introduced` since this node came up.
+    met: Vec<u64> = []
+    stats: Stats = Stats {}
+}
+
+priv struct MemState {
+    nodes: Vec<MemNode> = []
+    /// Directed links that lose everything: `(from, to)`.
+    cut: Vec<(u64, u64)> = []
+    capacity: u64
+}
+
+/// The shared table. Make one, [[MemNetwork.join]] each node to it, and
+/// [[MemNetwork.close]] it at the end.
+pub struct MemNetwork {
+    priv state: std.sync.Mutex<MemState>
+}
+
+/// One node's end of a [[MemNetwork]]. Implements [[Transport]].
+pub struct MemTransport {
+    priv id: u64
+    priv net: view MemNetwork
+}
+
+/// A network whose nodes hold at most `inbox_capacity` undelivered messages.
+pub fn MemNetwork.new(inbox_capacity: u64) -> MemNetwork {
+    MemNetwork { state: std.sync.Mutex.new(MemState { capacity: inbox_capacity }) }
+}
+
+pub fn MemNetwork.close(move n: MemNetwork) {
+    let MemNetwork { state } = move n
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn MemState.index(s: MemState, id: u64) -> Option<u64> {
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn MemState.is_cut(s: MemState, from: u64, to: u64) -> bool {
+    for pair in s.cut {
+        if pair.0 == from && pair.1 == to { return true }
+    }
+    false
+}
+
+priv fn forget(mut ids: Vec<u64>, id: u64) {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id {
+            let _ = try ids.swap_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Registers node `id` and answers its transport. Joining twice is harmless.
+pub fn MemNetwork.join(n: view MemNetwork, id: u64) -> MemTransport {
+    n.state.with { mut s =>
+        if s.index(id) is .None { s.nodes.push(MemNode { id }) }
+    }
+    MemTransport { id, net: n }
+}
+
+/// Loses everything between `a` and `b`, both ways, until healed.
+pub fn MemNetwork.cut(n: MemNetwork, a: u64, b: u64) {
+    n.state.with { mut s =>
+        if !s.is_cut(a, b) { s.cut.push((a, b)) }
+        if !s.is_cut(b, a) { s.cut.push((b, a)) }
+    }
+}
+
+/// Ends a [[MemNetwork.cut]] between `a` and `b`.
+pub fn MemNetwork.heal(n: MemNetwork, a: u64, b: u64) {
+    n.state.with { mut s =>
+        let kept: Vec<(u64, u64)> = []
+        for pair in s.cut {
+            let hit: bool = (pair.0 == a && pair.1 == b) || (pair.0 == b && pair.1 == a)
+            if !hit { kept.push(pair) }
+        }
+        s.cut = kept
+    }
+}
+
+/// Ends every cut.
+pub fn MemNetwork.heal_all(n: MemNetwork) {
+    n.state.with { mut s => s.cut = [] }
+}
+
+/// Stops (`up` false) or restarts node `id`. A stopped node receives nothing
+/// and what was waiting for it is lost.
+pub fn MemNetwork.set_up(n: MemNetwork, id: u64, up: bool) {
+    n.state.with { mut s =>
+        if s.index(id) is .Some(i) {
+            s.nodes[i].up = up
+            if !up {
+                s.nodes[i].inbox = []
+                s.nodes[i].met = []
+                s.nodes[i].waiting = 0
+            }
+        }
+    }
+}
+
+/// The counters of node `id`; all zero for a node that never joined.
+pub fn MemNetwork.stats(n: MemNetwork, id: u64) -> Stats {
+    n.state.with { mut s =>
+        match s.index(id) {
+            .Some(i) => s.nodes[i].stats,
+            .None => Stats {},
+        }
+    }
+}
+
+/// The id this transport sends as.
+pub fn MemTransport.id(t: MemTransport) -> u64 { t.id }
+
+/// The counters of this node.
+pub fn MemTransport.stats(t: MemTransport) -> Stats { t.net.stats(t.id) }
+
+priv fn mem_send_one(mut s: MemState, from: u64, move msg: pact.pb.Message) {
+    let .Some(src) = s.index(from) else { return }
+    let to: u64 = msg.to()
+    let snap: bool = is_snapshot(msg)
+    if to == 0 || !s.nodes[src].peers.contains(to) {
+        s.nodes[src].stats.dropped_no_peer += 1
+        if snap {
+            s.nodes[src].stats.snapshots_failed += 1
+            s.nodes[src].inbox.push(.SnapshotStatus { id: to, ok: false })
+        }
+        return
+    }
+    let dst: Option<u64> = s.index(to)
+    let reachable: bool = match dst {
+        .Some(d) => s.nodes[d].up && !s.is_cut(from, to),
+        .None => false,
+    }
+    if !reachable {
+        s.nodes[src].stats.dropped_unreachable += 1
+        if !s.nodes[src].down.contains(to) {
+            s.nodes[src].down.push(to)
+            s.nodes[src].stats.unreachable += 1
+            s.nodes[src].inbox.push(.Unreachable { id: to })
+        }
+        if snap {
+            s.nodes[src].stats.snapshots_failed += 1
+            s.nodes[src].inbox.push(.SnapshotStatus { id: to, ok: false })
+        }
+        return
+    }
+    let .Some(d) = dst else { return }
+    forget(mut s.nodes[src].down, to)
+    if s.nodes[d].waiting >= s.capacity {
+        s.nodes[d].stats.recv_dropped_full += 1
+        if snap {
+            s.nodes[d].stats.snapshots_rejected += 1
+            s.nodes[src].stats.snapshots_failed += 1
+            s.nodes[src].inbox.push(.SnapshotStatus { id: to, ok: false })
+        }
+        return
+    }
+    // A sender this node has no entry for says who it is first, as a
+    // connection of the network transport begins with a probe.
+    if !s.nodes[d].peers.contains(from) && !s.nodes[d].met.contains(from) && s.nodes[src].advertise.len() > 0 {
+        s.nodes[d].met.push(from)
+        s.nodes[d].stats.introduced += 1
+        s.nodes[d].inbox.push(.Introduced { id: from, address: s.nodes[src].advertise.clone() })
+    }
+    s.nodes[d].inbox.push(.Received { msg })
+    s.nodes[d].waiting += 1
+    s.nodes[d].stats.received += 1
+    s.nodes[src].stats.sent += 1
+    if snap {
+        s.nodes[d].stats.snapshots_received += 1
+        s.nodes[src].stats.snapshots_sent += 1
+        s.nodes[src].inbox.push(.SnapshotStatus { id: to, ok: true })
+    }
+}
+
+impl Transport for MemTransport {
+    fn send(t: Self, move msgs: Vec<pact.pb.Message>) {
+        let from: u64 = t.id
+        t.net.state.with { mut s =>
+            for msg in move msgs { mem_send_one(mut s, from, move msg) }
+        }
+    }
+
+    fn add_peer(t: Self, id: u64, address: str) {
+        let me: u64 = t.id
+        t.net.state.with { mut s =>
+            if s.index(me) is .Some(i) {
+                if !s.nodes[i].peers.contains(id) { s.nodes[i].peers.push(id) }
+            }
+        }
+    }
+
+    fn remove_peer(t: Self, id: u64) {
+        let me: u64 = t.id
+        t.net.state.with { mut s =>
+            if s.index(me) is .Some(i) {
+                forget(mut s.nodes[i].peers, id)
+                forget(mut s.nodes[i].down, id)
+                forget(mut s.nodes[i].met, id)
+            }
+        }
+    }
+
+    fn update_peer(t: Self, id: u64, address: str) {
+        Transport.add_peer(t, id, address)
+    }
+
+    fn advertise(t: Self, address: str) {
+        let me: u64 = t.id
+        t.net.state.with { mut s =>
+            if s.index(me) is .Some(i) { s.nodes[i].advertise = address.clone() }
+        }
+    }
+
+    fn poll(t: Self, mut out: Vec<Event>) -> u64 {
+        let me: u64 = t.id
+        let got: Vec<Event> = t.net.state.with { mut s =>
+            match s.index(me) {
+                .Some(i) => {
+                    s.nodes[i].waiting = 0
+                    std.mem.replace(mut s.nodes[i].inbox, [])
+                },
+                .None => [],
+            }
+        }
+        let n: u64 = got.len()
+        for ev in move got { out.push(ev) }
+        n
+    }
+}

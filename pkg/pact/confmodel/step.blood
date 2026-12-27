@@ -1,0 +1,698 @@
+namespace pact.confmodel
+
+// The state, the actions and the invariants. Everything here is a pure
+// function of its arguments.
+
+/// The whole cluster plus the history the invariants need. Fixed size, so a
+/// state copies and hashes cheaply. Node `i` (0-based) has id `i + 1`.
+@derive(Eq, Copy)
+pub struct State {
+    /// Per node: entry `idx` (1-based) in byte `idx - 1`; a zero byte is no
+    /// entry. An entry is `term << 6 | kind`.
+    pub log: [u64; 5]
+    /// History: the entry first committed at each index, packed like a log.
+    pub chist: u64
+    /// History: the entry first applied at each index, packed like a log.
+    pub ahist: u64
+    /// History: four bits per index, the term of the leader that first
+    /// committed it.
+    pub cterm: u32
+    pub term: [u8; 5]
+    /// The id the node voted for in its term, or 0.
+    pub vote: [u8; 5]
+    pub commit: [u8; 5]
+    pub applied: [u8; 5]
+    /// etcd's `pendingConfIndex`; kept at 0 while the node is not leader.
+    pub pend: [u8; 5]
+    /// The node's configuration: an id in the model's tables.
+    pub config: [u8; 5]
+    /// History: `elected[t - 1]` is the id of the first node elected in
+    /// term `t`, or 0.
+    pub elected: [u8; 3]
+    /// The nodes that are leader, as a mask.
+    pub leaders: u8
+    /// The nodes whose last append was torn (`Action.Torn`): they hold
+    /// entries their leader has no acknowledgement for.
+    pub torn: u8
+    /// What clients proposed so far: conf changes in the low four bits,
+    /// normal entries in the high four.
+    pub proposed: u8
+}
+
+/// Conf changes proposed by clients so far.
+pub fn State.changes(s: State) -> u8 { s.proposed & 15 }
+
+/// Normal entries proposed by clients so far.
+pub fn State.normals(s: State) -> u8 { s.proposed >> 4 }
+
+/// Hashes the state a word at a time. The derived hash takes one step per
+/// field element, which is most of the cost of exploring in a dev build.
+impl std.Hash for State {
+    @overflow(wrap)
+    fn hash(s: Self) -> u64 {
+        let k: u64 = 0x9e3779b97f4a7c15
+        let h: u64 = 0xcbf29ce484222325
+        for i in 0..MAX_NODES {
+            let small: u64 = s.term[i].to_u64() | (s.vote[i].to_u64() << 8) | (s.commit[i].to_u64() << 16) | (s.applied[i].to_u64() << 24) | (s.pend[i].to_u64() << 32) | (s.config[i].to_u64() << 40)
+            h = (h ^ s.log[i]) * k
+            h = (h ^ (h >> 29) ^ small) * k
+        }
+        h = (h ^ (h >> 32) ^ s.chist) * k
+        h = (h ^ (h >> 29) ^ s.ahist) * k
+        let rest: u64 = s.cterm.to_u64() | (s.elected[0].to_u64() << 32) | (s.elected[1].to_u64() << 36) | (s.elected[2].to_u64() << 40) | (s.leaders.to_u64() << 44) | (s.proposed.to_u64() << 51) | (s.torn.to_u64() << 59)
+        h = (h ^ (h >> 32) ^ rest) * k
+        h ^ (h >> 31)
+    }
+}
+
+@derive(Eq, Hash, Copy)
+pub enum Action {
+    /// `BecomeLeader`: node `n` wins `term` with the votes of `voters`
+    /// (a mask that includes `n`), and appends its empty entry.
+    Elect { n: u8, term: u8, voters: u8 }
+    /// Leader `n` appends a normal entry (`kind` 0) or conf change `kind`.
+    Propose { n: u8, kind: u8 }
+    /// One accepted append from leader `from` to `to` with entries up to
+    /// index `upto`, carrying the leader's commit index. With nothing new
+    /// for `to` it is a heartbeat: only the commit index moves.
+    Replicate { from: u8, to: u8, upto: u8 }
+    /// `Replicate` cut short by a crash of `to` (`Params.torn_appends`): the
+    /// entries are on disk, the commit index that came with them is not, and
+    /// no acknowledgement was sent. etcd's storage contract writes entries
+    /// and `HardState` "in order", not atomically.
+    Torn { from: u8, to: u8, upto: u8 }
+    /// `AdvanceCommit`: leader `n` commits what a quorum of its own
+    /// configuration holds.
+    Commit { n: u8 }
+    /// Node `n` applies its next committed entry.
+    Apply { n: u8 }
+}
+
+// --- packed logs -------------------------------------------------------------
+
+pub fn entry(term: u8, kind: u8) -> u64 { (term.to_u64() << 6) | kind.to_u64() }
+pub fn entry_term(e: u64) -> u8 { (e >> 6).to_u8() }
+pub fn entry_kind(e: u64) -> u8 { (e & 63).to_u8() }
+
+/// The entry at `idx` (1-based), or 0.
+pub fn entry_at(log: u64, idx: u64) -> u64 {
+    if idx == 0 || idx > MAX_LOG { return 0 }
+    (log >> ((idx - 1) * 8)) & 255
+}
+
+pub fn log_len(log: u64) -> u64 {
+    if log == 0 { return 0 }
+    (64 - log.leading_zeros() + 7) / 8
+}
+
+/// The first `k` entries.
+pub fn log_prefix(log: u64, k: u64) -> u64 {
+    if k >= MAX_LOG { return log }
+    log & ((1u64 << (k * 8)) - 1)
+}
+
+/// How many leading entries two logs share.
+pub fn common_prefix(a: u64, b: u64) -> u64 {
+    let x = a ^ b
+    if x == 0 { return log_len(a) }
+    x.trailing_zeros() / 8
+}
+
+priv fn bit(i: u64) -> u8 { 1u8 << i.to_u8() }
+
+priv fn cterm_at(cterm: u32, idx: u64) -> u8 {
+    ((cterm >> ((idx - 1) * 4).to_u32()) & 15).to_u8()
+}
+
+// --- the machine ---------------------------------------------------------------
+
+/// The empty cluster: every node at term 0 with an empty log and the initial
+/// configuration.
+pub fn Model.fresh(_m: Model) -> State {
+    State {
+        log: [0u64; 5]
+        chist: 0
+        ahist: 0
+        cterm: 0
+        term: [0u8; 5]
+        vote: [0u8; 5]
+        commit: [0u8; 5]
+        applied: [0u8; 5]
+        pend: [0u8; 5]
+        config: [0u8; 5]
+        elected: [0u8; 3]
+        leaders: 0
+        torn: 0
+        proposed: 0
+    }
+}
+
+/// The initial state: `fresh`, or with `Params.led` the state after node 1
+/// won term 1 with the vote of every initial voter.
+pub fn Model.start(m: Model) -> State {
+    let s = m.fresh()
+    if !m.p.led { return s }
+    // Not through `step`: the first election is not subject to the schedule
+    // restrictions.
+    match m.elect_with(s, 0, 1, m.p.voters, false) {
+        .Some(t) => t,
+        .None => {
+            assert false
+            s
+        },
+    }
+}
+
+/// Whether node `i` has a conf change among its committed, unapplied
+/// entries (etcd `raft.go`, `hasUnappliedConfChanges`).
+pub fn has_unapplied_conf_changes(s: State, i: u64) -> bool {
+    for idx in (s.applied[i].to_u64() + 1)..=s.commit[i].to_u64() {
+        if entry_kind(entry_at(s.log[i], idx)) != 0 { return true }
+    }
+    false
+}
+
+/// The configuration a node has if every conf change in `log` took effect
+/// when it was appended (the `ApplyOnAppend` and `ConfigOnAppend` mutants).
+priv fn Model.config_of_log(m: Model, log: u64) -> u8 {
+    let c: u8 = 0
+    for idx in 1..=log_len(log) {
+        let k = entry_kind(entry_at(log, idx))
+        if k != 0 { c = m.next_config(c, k) }
+    }
+    c
+}
+
+/// Node `i` stops being leader, if it was.
+priv fn step_down(mut s: State, i: u64) {
+    s.leaders = s.leaders & ~bit(i)
+    s.pend[i] = 0
+}
+
+/// Node `i` moves to `term` as a follower, forgetting its vote if the term
+/// is new to it.
+priv fn observe_term(mut s: State, i: u64, term: u8) {
+    if s.term[i] < term {
+        s.term[i] = term
+        s.vote[i] = 0
+        s.torn = s.torn & ~bit(i)
+        step_down(mut s, i)
+    }
+}
+
+/// The state `a` leads to from `s`, or `.None` when `a` is not legal there.
+pub fn Model.step(m: Model, s: State, a: Action) -> Option<State> {
+    match a {
+        Action.Elect { n, term, voters } => m.elect(s, n.to_u64(), term, voters),
+        Action.Propose { n, kind } => m.propose(s, n.to_u64(), kind),
+        Action.Replicate { from, to, upto } => m.replicate(s, from.to_u64(), to.to_u64(), upto.to_u64(), false),
+        Action.Torn { from, to, upto } => m.replicate(s, from.to_u64(), to.to_u64(), upto.to_u64(), true),
+        Action.Commit { n } => m.commit(s, n.to_u64()),
+        Action.Apply { n } => m.apply(s, n.to_u64()),
+    }
+}
+
+/// `BecomeLeader(n, voters)`. etcd `raft.go`: `hup` (promotable, no
+/// committed conf change left unapplied), `campaign`, `poll` (the candidate
+/// counts the votes with its own configuration), the vote rule of `Step` (a
+/// voter has not voted in the term and its log is not more up to date; it
+/// does not look at its own configuration), `becomeLeader`
+/// (`pendingConfIndex` is the last index, then the empty entry).
+///
+/// `hup` ignores a leader. A leader may campaign here all the same: that is
+/// a leader that lost its quorum (`CheckQuorum`) or restarted, came back as
+/// a follower in the same term, and then campaigned.
+priv fn Model.elect(m: Model, s: State, i: u64, term: u8, voters: u8) -> Option<State> {
+    if i >= m.p.nodes.to_u64() || (m.p.campaigners & bit(i)) == 0 { return .None }
+    m.elect_with(s, i, term, voters, m.p.minimal_votes)
+}
+
+/// `elect` without the schedule restrictions of `Params`, except `minimal`.
+priv fn Model.elect_with(m: Model, s: State, i: u64, term: u8, voters: u8, minimal: bool) -> Option<State> {
+    let nodes = m.p.nodes.to_u64()
+    let me = bit(i)
+    if term <= s.term[i] || term > m.p.max_term { return .None }
+    if (voters & me) == 0 || voters.to_u64() >= (1u64 << nodes) { return .None }
+    let c = s.config[i]
+    if c == BAD_CONFIG { return .None }
+    if (m.info[c.to_u64()].promotable & me) == 0 { return .None }
+    if m.p.mutant != .CampaignUnapplied && has_unapplied_conf_changes(s, i) { return .None }
+    let len = log_len(s.log[i])
+    if len >= m.p.max_log.to_u64() { return .None }
+    let last_term = entry_term(entry_at(s.log[i], len))
+    for v in 0..nodes {
+        if v == i || (voters & bit(v)) == 0 { continue }
+        if s.term[v] > term || (s.term[v] == term && s.vote[v] != 0) { return .None }
+        let vlen = log_len(s.log[v])
+        let vterm = entry_term(entry_at(s.log[v], vlen))
+        if vterm > last_term || (vterm == last_term && vlen > len) { return .None }
+    }
+    if !m.quorum(c, voters) { return .None }
+    if minimal {
+        for v in 0..nodes {
+            if v != i && (voters & bit(v)) != 0 && m.quorum(c, voters & ~bit(v)) { return .None }
+        }
+    }
+
+    let n: State = s
+    for v in 0..nodes {
+        if (voters & bit(v)) == 0 { continue }
+        observe_term(mut n, v, term)
+        n.vote[v] = (i + 1).to_u8()
+    }
+    n.leaders = n.leaders | me
+    n.pend[i] = len.to_u8()
+    n.log[i] = n.log[i] | (entry(term, 0) << (len * 8))
+    let t = (term - 1).to_u64()
+    if n.elected[t] == 0 { n.elected[t] = (i + 1).to_u8() }
+    .Some(n)
+}
+
+/// `Propose(leader, entry)`. etcd `raft.go`, `stepLeader`, `MsgProp`: a
+/// leader that is no longer tracked drops proposals; a conf change is refused
+/// while an earlier one may be unapplied (`pendingConfIndex > applied`), when
+/// it would enter a joint configuration from a joint one, and when it would
+/// leave one that is not joint. etcd replaces a refused change by an empty
+/// normal entry; here the proposal is simply not offered.
+priv fn Model.propose(m: Model, s: State, i: u64, kind: u8) -> Option<State> {
+    if i >= m.p.nodes.to_u64() || (s.leaders & bit(i)) == 0 { return .None }
+    let c = s.config[i]
+    if c == BAD_CONFIG { return .None }
+    let info = m.info[c.to_u64()]
+    if (info.tracked & bit(i)) == 0 { return .None }
+    let len = log_len(s.log[i])
+    if len >= m.p.max_log.to_u64() { return .None }
+    let n: State = s
+    if kind == 0 {
+        if s.normals() >= m.p.max_normal { return .None }
+        n.proposed += 16
+    } else {
+        if kind.to_u64() > m.client_kinds || s.changes() >= m.p.max_changes { return .None }
+        let unchecked = m.p.mutant == .NoPendingCheck || m.p.mutant == .ApplyOnAppend
+        if !unchecked && s.pend[i] > s.applied[i] { return .None }
+        let wants_leave = m.wants_leave[kind.to_u64() - 1]
+        if info.joint != wants_leave { return .None }
+        if m.p.validate && m.next_config(c, kind) == BAD_CONFIG { return .None }
+        n.proposed += 1
+        n.pend[i] = (len + 1).to_u8()
+        if m.p.mutant.on_append() { n.config[i] = m.next_config(c, kind) }
+    }
+    n.log[i] = n.log[i] | (entry(s.term[i], kind) << (len * 8))
+    .Some(n)
+}
+
+/// `Replicate(leader, follower)`: one append the follower accepts, with the
+/// entries up to `upto`. etcd `raft.go`: the leader sends only to nodes it
+/// tracks, and the message carries its commit index (`maybeSendAppend`); the
+/// follower adopts the term, keeps what matches, truncates at the first
+/// conflicting term and commits up to `min(leader commit, last new index)`
+/// (`handleAppendEntries`, `raftLog.maybeAppend`, `findConflict`). The
+/// previous index is the last one at which the two logs hold the same term,
+/// which is where the leader's probing ends up.
+///
+/// With `torn` the follower crashes between writing the entries and writing
+/// the `HardState`: it keeps the entries, does not learn the commit index,
+/// and the leader has no acknowledgement until a later append gets through.
+/// Only offered to a follower already in the leader's term, so that the term
+/// is not part of what the crash loses.
+priv fn Model.replicate(m: Model, s: State, from: u64, to: u64, upto: u64, torn: bool) -> Option<State> {
+    let nodes = m.p.nodes.to_u64()
+    if from >= nodes || to >= nodes || from == to { return .None }
+    if torn && (!m.p.torn_appends || s.term[to] != s.term[from]) { return .None }
+    if (s.leaders & bit(from)) == 0 || s.term[to] > s.term[from] { return .None }
+    let c = s.config[from]
+    if c == BAD_CONFIG || (m.info[c.to_u64()].tracked & bit(to)) == 0 { return .None }
+    let lf = s.log[from]
+    if upto == 0 || upto > log_len(lf) { return .None }
+    let sent = log_prefix(lf, upto)
+    let lt = s.log[to]
+    let top = std.num.min(upto, log_len(lt))
+    let prev: u64 = 0
+    for back in 0..top {
+        let idx = top - back
+        if entry_term(entry_at(lt, idx)) == entry_term(entry_at(sent, idx)) {
+            prev = idx
+            break
+        }
+    }
+    let n: State = s
+    let appended = prev < upto
+    if torn && !appended { return .None }
+    if appended {
+        // A conflict below the follower's commit index: etcd ignores an
+        // append whose previous index is behind the commit index and panics
+        // on a conflict there. Unreachable while the invariants hold.
+        if prev < s.commit[to].to_u64() { return .None }
+        n.log[to] = log_prefix(lt, prev) | (sent & ~log_prefix(sent, prev))
+    }
+    observe_term(mut n, to, s.term[from])
+    if torn {
+        n.torn = n.torn | bit(to)
+    } else if common_prefix(n.log[to], lf) <= upto {
+        // The acknowledgement covers everything the follower shares with
+        // the leader, the entries of a torn append included.
+        n.torn = n.torn & ~bit(to)
+    }
+    if !torn && !(appended && m.p.mutant == .AppendWithoutCommit) {
+        let learned = std.num.min(s.commit[from].to_u64(), upto)
+        if learned > s.commit[to].to_u64() { n.commit[to] = learned.to_u8() }
+    }
+    if m.p.mutant.on_append() && appended { n.config[to] = m.config_of_log(n.log[to]) }
+    if n == s { return .None }
+    .Some(n)
+}
+
+/// The largest index a quorum of leader `i`'s configuration holds: the
+/// leader's own log, and the log of every node in the leader's term as far
+/// as it agrees with the leader's, unless its last append was torn. etcd
+/// keeps this as `Progress.Match`.
+pub fn Model.quorum_index(m: Model, s: State, i: u64) -> u64 {
+    let c = s.config[i]
+    if c == BAD_CONFIG { return 0 }
+    let li = s.log[i]
+    let k = log_len(li)
+    while k > 0 {
+        let acks: u8 = bit(i)
+        for j in 0..m.p.nodes.to_u64() {
+            if j != i && s.term[j] == s.term[i] && (s.torn & bit(j)) == 0 && common_prefix(s.log[j], li) >= k { acks = acks | bit(j) }
+        }
+        if m.quorum(c, acks) { return k }
+        k -= 1
+    }
+    0
+}
+
+/// `AdvanceCommit(leader)`. etcd `raft.go`, `maybeCommit`: the quorum index
+/// of the leader's own configuration (`ProgressTracker.Committed`), and only
+/// when the entry there is of the leader's term (`raftLog.maybeCommit`).
+priv fn Model.commit(m: Model, s: State, i: u64) -> Option<State> {
+    if i >= m.p.nodes.to_u64() || (s.leaders & bit(i)) == 0 { return .None }
+    let q = m.quorum_index(s, i)
+    let old = s.commit[i].to_u64()
+    if q <= old { return .None }
+    if entry_term(entry_at(s.log[i], q)) != s.term[i] { return .None }
+    let n: State = s
+    for idx in (old + 1)..=q {
+        if entry_at(n.chist, idx) == 0 {
+            let sh = (idx - 1) * 8
+            n.chist = n.chist | (entry_at(s.log[i], idx) << sh)
+            n.cterm = n.cterm | (s.term[i].to_u32() << ((idx - 1) * 4).to_u32())
+        }
+    }
+    n.commit[i] = q.to_u8()
+    .Some(n)
+}
+
+/// `Apply(n)`: the node applies its next committed entry. A conf change
+/// takes effect here (`Raft.apply_conf_change`, `switch_to_config`: a leader
+/// that is no longer a voter steps down if asked to), and then `applied_to`
+/// makes a leader in an auto-leave configuration propose the leave once
+/// `applied >= pendingConfIndex`.
+priv fn Model.apply(m: Model, s: State, i: u64) -> Option<State> {
+    if i >= m.p.nodes.to_u64() || s.applied[i] >= s.commit[i] { return .None }
+    let idx = s.applied[i].to_u64() + 1
+    let e = entry_at(s.log[i], idx)
+    if e == 0 { return .None }
+    let n: State = s
+    if entry_at(n.ahist, idx) == 0 { n.ahist = n.ahist | (e << ((idx - 1) * 8)) }
+    let kind = entry_kind(e)
+    if kind != 0 && !m.p.mutant.on_append() {
+        let nc = m.next_config(s.config[i], kind)
+        n.config[i] = nc
+        if nc != BAD_CONFIG && (m.info[nc.to_u64()].promotable & bit(i)) == 0 && m.p.step_down_on_removal {
+            step_down(mut n, i)
+        }
+    }
+    n.applied[i] = idx.to_u8()
+    let c = n.config[i]
+    if (n.leaders & bit(i)) != 0 && c != BAD_CONFIG {
+        let info = m.info[c.to_u64()]
+        let len = log_len(n.log[i])
+        if info.auto_leave && idx >= n.pend[i].to_u64() && (info.tracked & bit(i)) != 0 && len < m.p.max_log.to_u64() {
+            n.log[i] = n.log[i] | (entry(n.term[i], m.leave_kind) << (len * 8))
+            n.pend[i] = (len + 1).to_u8()
+            if m.p.mutant.on_append() { n.config[i] = m.next_config(c, m.leave_kind) }
+        }
+    }
+    .Some(n)
+}
+
+/// Every action that may be legal in `s`. `step` has the last word: it
+/// answers `.None` for the ones that are not. The filters here only skip
+/// actions `step` would refuse; `candidates` is the unfiltered list, and a
+/// test checks that the two lead to the same successors.
+pub fn Model.actions(m: Model, s: State, mut out: Vec<Action>) {
+    let nodes = m.p.nodes.to_u64()
+    let max_log = m.p.max_log.to_u64()
+    for i in 0..nodes {
+        let n = i.to_u8()
+        let me = bit(i)
+        if s.applied[i] < s.commit[i] { out.push(Action.Apply { n }) }
+        let c = s.config[i]
+        if c == BAD_CONFIG { continue }
+        let info = m.info[c.to_u64()]
+        let li = s.log[i]
+        let len = log_len(li)
+        if (s.leaders & me) != 0 {
+            if m.quorum_index(s, i) > s.commit[i].to_u64() { out.push(Action.Commit { n }) }
+            if len < max_log && (info.tracked & me) != 0 {
+                if s.normals() < m.p.max_normal { out.push(Action.Propose { n, kind: 0 }) }
+                if s.changes() < m.p.max_changes {
+                    for kind in 1..=m.client_kinds {
+                        if info.joint == m.wants_leave[kind - 1] { out.push(Action.Propose { n, kind: kind.to_u8() }) }
+                    }
+                }
+            }
+            for j in 0..nodes {
+                if j == i || s.term[j] > s.term[i] || (info.tracked & bit(j)) == 0 { continue }
+                // Nothing to tell a node in the same term that has the same
+                // log and knows the same commit index.
+                let torn = (s.torn & bit(j)) != 0
+                if s.term[j] == s.term[i] && s.log[j] == li && s.commit[j] >= s.commit[i] && !torn { continue }
+                for upto in 1..=len { out.push(Action.Replicate { from: n, to: j.to_u8(), upto: upto.to_u8() }) }
+                if m.p.torn_appends && s.term[j] == s.term[i] {
+                    for upto in 1..=len { out.push(Action.Torn { from: n, to: j.to_u8(), upto: upto.to_u8() }) }
+                }
+            }
+        }
+        if (m.p.campaigners & me) != 0 && (info.promotable & me) != 0 && len < max_log {
+            let last_term = entry_term(entry_at(li, len))
+            for term in (s.term[i] + 1)..=m.p.max_term {
+                // The nodes that would grant the vote.
+                let grant: u8 = 0
+                for v in 0..nodes {
+                    if v == i || s.term[v] > term || (s.term[v] == term && s.vote[v] != 0) { continue }
+                    let vlen = log_len(s.log[v])
+                    let vterm = entry_term(entry_at(s.log[v], vlen))
+                    if vterm > last_term || (vterm == last_term && vlen > len) { continue }
+                    grant = grant | bit(v)
+                }
+                // Every subset of them, with the candidate's own vote.
+                let sub: u8 = grant
+                while true {
+                    if m.quorum(c, sub | me) { out.push(Action.Elect { n, term, voters: sub | me }) }
+                    if sub == 0 { break }
+                    sub = (sub - 1) & grant
+                }
+            }
+        }
+    }
+}
+
+/// Every action in range, legal or not: what `actions` is checked against.
+pub fn Model.candidates(m: Model, s: State, mut out: Vec<Action>) {
+    let nodes = m.p.nodes.to_u64()
+    let sets: u64 = 1u64 << nodes
+    for i in 0..nodes {
+        let n = i.to_u8()
+        out.push(Action.Apply { n })
+        out.push(Action.Commit { n })
+        for kind in 0..=m.changes.len() { out.push(Action.Propose { n, kind: kind.to_u8() }) }
+        for j in 0..nodes {
+            for upto in 0..=MAX_LOG {
+                out.push(Action.Replicate { from: n, to: j.to_u8(), upto: upto.to_u8() })
+                out.push(Action.Torn { from: n, to: j.to_u8(), upto: upto.to_u8() })
+            }
+        }
+        for term in 0..=MAX_TERM {
+            for set in 0..sets { out.push(Action.Elect { n, term, voters: set.to_u8() }) }
+        }
+    }
+}
+
+// --- invariants ----------------------------------------------------------------
+
+/// At most one leader per term, across all configurations.
+pub const ELECTION_SAFETY: u32 = 1
+/// An entry committed in some term is in the log of every leader of a later
+/// term.
+pub const LEADER_COMPLETENESS: u32 = 2
+/// No two nodes apply different entries at the same index.
+pub const STATE_MACHINE_SAFETY: u32 = 4
+/// Two logs with the same term at an index are equal up to that index.
+pub const LOG_MATCHING: u32 = 8
+/// Every node's configuration satisfies what the `Changer` promises.
+pub const CONFIG_SANITY: u32 = 16
+/// No node applies a conf change its `Changer` refuses (etcd panics there).
+pub const CHANGE_ACCEPTED: u32 = 32
+/// What a node holds below its commit index is what was first committed
+/// there: no two entries are committed at one index and no committed entry
+/// is overwritten.
+pub const COMMIT_SAFETY: u32 = 64
+/// Auxiliary: a log holds at most one conf change above its commit index.
+pub const ONE_PENDING_CHANGE: u32 = 128
+
+pub const INVARIANTS: [u32; 8] = [
+    ELECTION_SAFETY, LEADER_COMPLETENESS, STATE_MACHINE_SAFETY, LOG_MATCHING,
+    CONFIG_SANITY, CHANGE_ACCEPTED, COMMIT_SAFETY, ONE_PENDING_CHANGE,
+]
+
+/// The failure name of one invariant bit.
+pub fn invariant_name(bit: u32) -> str {
+    if bit == ELECTION_SAFETY { return "election-safety" }
+    if bit == LEADER_COMPLETENESS { return "leader-completeness" }
+    if bit == STATE_MACHINE_SAFETY { return "state-machine-safety" }
+    if bit == LOG_MATCHING { return "log-matching" }
+    if bit == CONFIG_SANITY { return "config-sanity" }
+    if bit == CHANGE_ACCEPTED { return "conf-change-refused" }
+    if bit == COMMIT_SAFETY { return "commit-safety" }
+    if bit == ONE_PENDING_CHANGE { return "one-pending-change" }
+    "unknown"
+}
+
+/// The invariants `s` breaks, as a mask of the constants above.
+pub fn Model.broken(m: Model, s: State) -> u32 {
+    let nodes = m.p.nodes.to_u64()
+    let bad: u32 = 0
+    let committed = log_len(s.chist)
+    for i in 0..nodes {
+        let li = s.log[i]
+        if (s.leaders & bit(i)) != 0 {
+            let t = s.term[i]
+            if t == 0 || s.elected[(t - 1).to_u64()] != (i + 1).to_u8() { bad = bad | ELECTION_SAFETY }
+            for idx in 1..=committed {
+                let ct = cterm_at(s.cterm, idx)
+                if ct != 0 && ct < t && entry_at(li, idx) != entry_at(s.chist, idx) { bad = bad | LEADER_COMPLETENESS }
+            }
+        }
+        let commit = s.commit[i].to_u64()
+        if log_prefix(li, commit) != log_prefix(s.chist, commit) { bad = bad | COMMIT_SAFETY }
+        let applied = s.applied[i].to_u64()
+        if log_prefix(li, applied) != log_prefix(s.ahist, applied) { bad = bad | STATE_MACHINE_SAFETY }
+        let c = s.config[i]
+        if c == BAD_CONFIG {
+            bad = bad | CHANGE_ACCEPTED
+        } else if !m.info[c.to_u64()].sane {
+            bad = bad | CONFIG_SANITY
+        }
+        let len = log_len(li)
+        if m.p.lemmas {
+            let pending: u64 = 0
+            for idx in (commit + 1)..=len {
+                if entry_kind(entry_at(li, idx)) != 0 { pending += 1 }
+            }
+            if pending > 1 { bad = bad | ONE_PENDING_CHANGE }
+        }
+        for j in (i + 1)..nodes {
+            let lj = s.log[j]
+            let top = std.num.min(len, log_len(lj))
+            for back in 0..top {
+                let idx = top - back
+                if entry_term(entry_at(li, idx)) == entry_term(entry_at(lj, idx)) {
+                    if log_prefix(li, idx) != log_prefix(lj, idx) { bad = bad | LOG_MATCHING }
+                    break
+                }
+            }
+        }
+    }
+    bad
+}
+
+// --- traces --------------------------------------------------------------------
+
+priv fn set_str(mask: u8) -> str {
+    let out: str = "{"
+    let first = true
+    for id in 1..=MAX_NODES {
+        if (mask & id_bit(id)) != 0 {
+            if !first { out.push(",") }
+            out.push("$id")
+            first = false
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// `elect(2 t2 votes{2,3})`: one action with its payload, ids 1-based.
+pub fn Model.action_str(m: Model, a: Action) -> str {
+    match a {
+        Action.Elect { n, term, voters } => "elect(${n + 1} t$term votes${set_str(voters)})",
+        Action.Propose { n, kind } => {
+            if kind == 0 || kind.to_u64() > m.changes.len() {
+                "propose(${n + 1} normal)"
+            } else {
+                "propose(${n + 1} ${m.changes[kind.to_u64() - 1].to_str()})"
+            }
+        },
+        Action.Replicate { from, to, upto } => "replicate(${from + 1}->${to + 1} upto $upto)",
+        Action.Torn { from, to, upto } => "torn-append(${from + 1}->${to + 1} upto $upto)",
+        Action.Commit { n } => "commit(${n + 1})",
+        Action.Apply { n } => "apply(${n + 1})",
+    }
+}
+
+/// `1.2*` for an entry of term 1 that is conf change 2, `2.0` for a normal
+/// entry of term 2.
+priv fn log_str(log: u64) -> str {
+    let out: str = "["
+    for idx in 1..=log_len(log) {
+        let e = entry_at(log, idx)
+        if idx > 1 { out.push(" ") }
+        out.push("${entry_term(e)}.${entry_kind(e)}")
+    }
+    out.push("]")
+    out
+}
+
+/// One line per node: role, term, vote, log, commit and applied index, and
+/// the configuration as etcd prints it.
+pub fn Model.state_str(m: Model, s: State) -> str {
+    let out: str = ""
+    for i in 0..m.p.nodes.to_u64() {
+        let role = if (s.leaders & bit(i)) != 0 { "L" } else { "f" }
+        out.push("    ${i + 1}: $role t${s.term[i]} vote=${s.vote[i]} log=${log_str(s.log[i])} commit=${s.commit[i]} applied=${s.applied[i]} ${m.config_str(s.config[i])}\n")
+    }
+    out
+}
+
+/// The run `steps` from the initial state, one action per line, followed by
+/// the state it ends in and the invariants that state breaks.
+pub fn Model.trace_str(m: Model, steps: [Action]) -> str {
+    let s = m.start()
+    let out: str = ""
+    if m.p.led { out.push("  0. (start) elect(1 t1 votes${set_str(m.p.voters)})\n") }
+    let at: u64 = 1
+    for a in steps {
+        out.push("  $at. ${m.action_str(a)}")
+        match m.step(s, a) {
+            .Some(t) => {
+                // Say what a step did to a configuration.
+                for i in 0..m.p.nodes.to_u64() {
+                    if t.config[i] != s.config[i] { out.push("    -> ${i + 1}: ${m.config_str(t.config[i])}") }
+                }
+                s = t
+            },
+            .None => out.push("    <illegal>"),
+        }
+        out.push("\n")
+        at += 1
+    }
+    out.push("  ends in:\n")
+    out.push(m.state_str(s))
+    let bad = m.broken(s)
+    for b in INVARIANTS {
+        if (bad & b) != 0 { out.push("  breaks ${invariant_name(b)}\n") }
+    }
+    out
+}

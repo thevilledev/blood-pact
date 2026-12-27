@@ -1,0 +1,15 @@
+/// `pactload`: a workload for a running `pactd` cluster that records what
+/// its clients saw, and the check of such a record for linearizability.
+/// Used by `scripts/kill_test.sh`.
+Package {
+    name: "pact.pactload"
+    version: "0.1.0"
+    src: "."
+    entry: "pact.pactload.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pact.net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pact.kv", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pact.kv.check", caps: [] }
+    ]
+}

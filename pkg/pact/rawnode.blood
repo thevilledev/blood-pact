@@ -1,0 +1,398 @@
+/// Port of etcd-io/raft v3.7.0 rawnode.go, bootstrap.go and the `Ready` type
+/// from node.go.
+namespace pact
+
+/// What the application must do next. Unless `async_storage_writes` is on:
+/// persist `hard_state`, `entries` and `snapshot` (durably when `must_sync`),
+/// then send `messages`, apply `committed_entries`, and call `advance`.
+///
+/// Write `entries` and `hard_state` in one atomic batch. etcd's README also
+/// allows "entries first, then HardState", but a crash between the two
+/// leaves a node holding a conf change without the commit index that came
+/// with it, and with membership changes in flight that node can then win an
+/// election under a configuration the cluster has left: two leaders in one
+/// term. See docs/verification-confchange.md, "Torn appends".
+pub struct Ready {
+    /// Present when the leader or the role changed. Not persisted.
+    pub soft_state: Option<SoftState> = .None
+    /// Present when term, vote or commit changed. Must be persisted before
+    /// `messages` are sent.
+    pub hard_state: Option<pb.HardState> = .None
+    /// Reads that may be served once the application has applied up to
+    /// their index.
+    pub read_states: Vec<ReadState> = []
+    /// Entries to persist before `messages` are sent.
+    pub entries: Vec<pb.Entry> = []
+    /// Snapshot to persist.
+    pub snapshot: Option<pb.Snapshot> = .None
+    /// Entries to apply to the state machine. They are already in stable
+    /// storage unless `async_storage_writes` is off and they are also in
+    /// `entries`.
+    pub committed_entries: Vec<pb.Entry> = []
+    /// Messages to send after `entries` are persisted. With
+    /// `async_storage_writes`, messages to send at once, including the ones
+    /// addressed to the local append and apply threads.
+    pub messages: Vec<pb.Message> = []
+    /// Whether the hard state and entries must be written durably before
+    /// continuing, or an asynchronous write is enough.
+    pub must_sync: bool = false
+}
+
+/// Outcome of sending a snapshot to a follower.
+@derive(Copy, Eq)
+pub enum SnapshotStatus {
+    Finish
+    Failure
+}
+
+/// A member of the initial configuration given to `bootstrap`.
+pub struct Peer {
+    pub id: u64
+    pub context: Option<Vec<u8>> = .None
+}
+
+@derive(Eq, Show)
+pub struct BootstrapError {
+    pub what: str
+}
+
+/// A Raft node without threads or I/O: the application calls `tick`, `step`
+/// and the `propose` family, then takes a `Ready`, acts on it and calls
+/// `advance`.
+pub struct RawNode<S: Storage> {
+    pub raft: Raft<S>
+    priv async_storage_writes: bool
+    priv prev_soft_st: SoftState
+    priv prev_hard_st: pb.HardState
+    /// Messages to step into the state machine at the next `advance`: the
+    /// local acknowledgements of the storage work of the last `Ready`.
+    priv steps_on_advance: Vec<pb.Message> = []
+}
+
+/// A node over `storage`, which must hold the state from before a restart.
+/// A new cluster is started with `bootstrap`, or by giving `storage` an
+/// initial membership.
+pub fn RawNode.new<S: Storage>(config: Config, move storage: S) -> RawNode<S> fails { ConfigError } {
+    let r = Raft.new(config, move storage)?
+    let ss = r.soft_state()
+    let hs = r.hard_state()
+    RawNode {
+        raft: move r
+        async_storage_writes: config.async_storage_writes
+        prev_soft_st: ss
+        prev_hard_st: move hs
+    }
+}
+
+/// Advances the logical clock by one tick.
+pub fn RawNode.tick<S: Storage>(mut rn: RawNode<S>) { rn.raft.tick() }
+
+/// Advances the election clock of a quiesced node without doing anything
+/// else. For applications that stop ticking idle groups and need followers
+/// to catch up on missed ticks cheaply.
+pub fn RawNode.tick_quiesced<S: Storage>(mut rn: RawNode<S>) { rn.raft.election_elapsed += 1 }
+
+/// Makes this node start an election.
+pub fn RawNode.campaign<S: Storage>(mut rn: RawNode<S>) fails { StepError } {
+    rn.raft.step(pb.Message { kind: .Some(.MsgHup) })?
+}
+
+/// Proposes `data` for the log.
+pub fn RawNode.propose<S: Storage>(mut rn: RawNode<S>, data: Option<Vec<u8>>) fails { StepError } {
+    rn.raft.step(pb.Message {
+        kind: .Some(.MsgProp)
+        from: .Some(rn.raft.id)
+        entries: [pb.Entry { data: data.clone() }]
+    })?
+}
+
+/// Proposes a configuration change.
+pub fn RawNode.propose_conf_change<S: Storage>(mut rn: RawNode<S>, cc: pb.ConfChangeI) fails { StepError } {
+    let m = conf_change_to_msg(.Some(cc.clone()))
+    rn.raft.step(move m)?
+}
+
+/// Applies a committed configuration change. Call it when the entry is
+/// applied, and never for an entry that is not committed.
+pub fn RawNode.apply_conf_change<S: Storage>(mut rn: RawNode<S>, cc: pb.ConfChangeI) -> pb.ConfState {
+    rn.raft.apply_conf_change(cc.as_v2())
+}
+
+/// Advances the state machine with a message from a peer.
+pub fn RawNode.step<S: Storage>(mut rn: RawNode<S>, move m: pb.Message) fails { StepError } {
+    // Local messages may come only from the local storage threads.
+    if is_local_msg(m.kind()) && !is_local_msg_target(m.from()) { fail StepError.StepLocalMsg }
+    if is_response_msg(m.kind()) && !is_local_msg_target(m.from()) && !rn.raft.trk.progress.contains(m.from()) {
+        fail StepError.StepPeerNotFound
+    }
+    rn.raft.step(move m)?
+}
+
+/// Returns the outstanding work and marks it as handed out. Call
+/// `has_ready` first. Unless `async_storage_writes` is on, `advance` must
+/// follow before the next `ready`.
+pub fn RawNode.ready<S: Storage>(mut rn: RawNode<S>) -> Ready {
+    let rd = rn.ready_without_accept()
+    rn.accept_ready(rd)
+    rd
+}
+
+/// The outstanding work, without marking it as handed out.
+pub fn RawNode.ready_without_accept<S: Storage>(rn: RawNode<S>) -> Ready {
+    let r = rn.raft
+    let rd = Ready {
+        entries: r.raft_log.next_unstable_ents()
+        committed_entries: r.raft_log.next_committed_ents(rn.apply_unstable_entries())
+        messages: r.msgs.clone()
+    }
+    let soft_st = r.soft_state()
+    if soft_st != rn.prev_soft_st { rd.soft_state = .Some(soft_st) }
+    let hard_st = r.hard_state()
+    if !is_hard_state_equal(hard_st, rn.prev_hard_st) { rd.hard_state = .Some(hard_st.clone()) }
+    if r.raft_log.has_next_unstable_snapshot() { rd.snapshot = r.raft_log.next_unstable_snapshot() }
+    if r.read_states.len() != 0 { rd.read_states = r.read_states.clone() }
+    rd.must_sync = must_sync(hard_st, rn.prev_hard_st, rd.entries.len())
+
+    if rn.async_storage_writes {
+        // The local threads get their work as messages, and the messages
+        // that must wait for the append travel inside it as responses.
+        if need_storage_append_msg(r, rd) {
+            let m = new_storage_append_msg(r, rd)
+            rd.messages.push(move m)
+        }
+        if need_storage_apply_msg(rd) {
+            let m = new_storage_apply_msg(r, rd)
+            rd.messages.push(move m)
+        }
+    } else {
+        // The application persists before it sends, so the messages that
+        // wait for the append can be handed out now. The ones addressed to
+        // this node are stepped at `advance` instead.
+        for m in r.msgs_after_append {
+            if m.to() != r.id { rd.messages.push(m.clone()) }
+        }
+    }
+    rd
+}
+
+/// Whether the hard state and entries of a `Ready` must be written
+/// durably: yes when there are entries, or the term or vote changed.
+pub fn must_sync(st: pb.HardState, prevst: pb.HardState, entsnum: u64) -> bool {
+    entsnum != 0 || st.vote() != prevst.vote() || st.term() != prevst.term()
+}
+
+priv fn ready_hard_state_empty(rd: Ready) -> bool {
+    match rd.hard_state {
+        .Some(hs) => is_empty_hard_state(hs),
+        .None => true,
+    }
+}
+
+priv fn ready_snapshot_empty(rd: Ready) -> bool {
+    match rd.snapshot {
+        .Some(s) => s.is_empty(),
+        .None => true,
+    }
+}
+
+priv fn need_storage_append_msg<S: Storage>(r: Raft<S>, rd: Ready) -> bool {
+    // A message is needed for anything that must be persisted, and also to
+    // carry the messages that wait for the append.
+    rd.entries.len() > 0 || !ready_hard_state_empty(rd) || !ready_snapshot_empty(rd) || r.msgs_after_append.len() > 0
+}
+
+priv fn need_storage_append_resp_msg<S: Storage>(r: Raft<S>, rd: Ready) -> bool {
+    // An acknowledgement is needed while any entry is unstable, or a
+    // snapshot was handed out.
+    r.raft_log.has_next_or_in_progress_unstable_ents() || !ready_snapshot_empty(rd)
+}
+
+priv fn new_storage_append_msg<S: Storage>(r: Raft<S>, rd: Ready) -> pb.Message {
+    let m = pb.Message {
+        kind: .Some(.MsgStorageAppend)
+        to: .Some(LOCAL_APPEND_THREAD)
+        from: .Some(r.id)
+        entries: rd.entries.clone()
+    }
+    if rd.hard_state is .Some(hs) {
+        if !is_empty_hard_state(hs) {
+            // The message carries the hard state in its own fields; all
+            // three are set, or none.
+            m.term = .Some(hs.term())
+            m.vote = .Some(hs.vote())
+            m.commit = .Some(hs.commit())
+        }
+    }
+    if !ready_snapshot_empty(rd) { m.snapshot = rd.snapshot.clone() }
+    // The responses are sent once the append is durable, in this order:
+    // first the messages that waited for it, then the acknowledgement that
+    // lets the unstable log shrink.
+    m.responses = r.msgs_after_append.clone()
+    if need_storage_append_resp_msg(r, rd) { m.responses.push(new_storage_append_resp_msg(r, rd)) }
+    m
+}
+
+priv fn new_storage_append_resp_msg<S: Storage>(r: Raft<S>, rd: Ready) -> pb.Message {
+    let m = pb.Message {
+        kind: .Some(.MsgStorageAppendResp)
+        to: .Some(r.id)
+        from: .Some(LOCAL_APPEND_THREAD)
+        // The term guards against acknowledging entries that a later term
+        // has since replaced in the unstable log.
+        term: .Some(r.term)
+    }
+    if r.raft_log.has_next_or_in_progress_unstable_ents() {
+        // Acknowledge everything up to the last unstable entry: the
+        // storage thread persists appends in order, so when this one is
+        // durable all earlier ones are.
+        let last = r.raft_log.last_entry_id()
+        m.index = .Some(last.index)
+        m.log_term = .Some(last.term)
+    }
+    if !ready_snapshot_empty(rd) { m.snapshot = rd.snapshot.clone() }
+    m
+}
+
+priv fn need_storage_apply_msg(rd: Ready) -> bool { rd.committed_entries.len() > 0 }
+
+priv fn new_storage_apply_msg<S: Storage>(r: Raft<S>, rd: Ready) -> pb.Message {
+    pb.Message {
+        kind: .Some(.MsgStorageApply)
+        to: .Some(LOCAL_APPLY_THREAD)
+        from: .Some(r.id)
+        // Committed entries are not applied under any particular term.
+        term: .Some(0)
+        entries: rd.committed_entries.clone()
+        responses: [new_storage_apply_resp_msg(r, rd.committed_entries.view_of())]
+    }
+}
+
+priv fn new_storage_apply_resp_msg<S: Storage>(r: Raft<S>, ents: [pb.Entry]) -> pb.Message {
+    pb.Message {
+        kind: .Some(.MsgStorageApplyResp)
+        to: .Some(r.id)
+        from: .Some(LOCAL_APPLY_THREAD)
+        term: .Some(0)
+        entries: ents.to_vec()
+    }
+}
+
+/// Marks the work in `rd` as handed out.
+pub fn RawNode.accept_ready<S: Storage>(mut rn: RawNode<S>, rd: Ready) {
+    if rd.soft_state is .Some(ss) { rn.prev_soft_st = ss }
+    if rd.hard_state is .Some(hs) {
+        if !is_empty_hard_state(hs) { rn.prev_hard_st = hs.clone() }
+    }
+    if rd.read_states.len() != 0 { rn.raft.read_states = [] }
+    if !rn.async_storage_writes {
+        if rn.steps_on_advance.len() != 0 { fatal("two accepted Ready structs without call to Advance") }
+        for m in rn.raft.msgs_after_append {
+            if m.to() == rn.raft.id { rn.steps_on_advance.push(m.clone()) }
+        }
+        if need_storage_append_resp_msg(rn.raft, rd) {
+            let m = new_storage_append_resp_msg(rn.raft, rd)
+            rn.steps_on_advance.push(move m)
+        }
+        if need_storage_apply_msg(rd) {
+            let m = new_storage_apply_resp_msg(rn.raft, rd.committed_entries.view_of())
+            rn.steps_on_advance.push(move m)
+        }
+    }
+    rn.raft.msgs = []
+    rn.raft.msgs_after_append = []
+    rn.raft.raft_log.accept_unstable()
+    let n = rd.committed_entries.len()
+    if n > 0 {
+        let index = rd.committed_entries[n - 1].index()
+        rn.raft.raft_log.accept_applying(index, ents_size(rd.committed_entries.view_of()), rn.apply_unstable_entries())
+    }
+}
+
+/// Whether committed entries may be applied before they are in stable
+/// storage. True without `async_storage_writes`: the application then
+/// persists a `Ready` before applying it.
+priv fn RawNode.apply_unstable_entries<S: Storage>(rn: RawNode<S>) -> bool { !rn.async_storage_writes }
+
+/// Whether `ready` would return anything.
+pub fn RawNode.has_ready<S: Storage>(rn: RawNode<S>) -> bool {
+    let r = rn.raft
+    if r.soft_state() != rn.prev_soft_st { return true }
+    let hard_st = r.hard_state()
+    if !is_empty_hard_state(hard_st) && !is_hard_state_equal(hard_st, rn.prev_hard_st) { return true }
+    if r.raft_log.has_next_unstable_snapshot() { return true }
+    if r.msgs.len() > 0 || r.msgs_after_append.len() > 0 { return true }
+    if r.raft_log.has_next_unstable_ents() || r.raft_log.has_next_committed_ents(rn.apply_unstable_entries()) { return true }
+    if r.read_states.len() != 0 { return true }
+    false
+}
+
+/// Tells the node that the last `Ready` has been fully handled: persisted,
+/// sent and applied. Not used with `async_storage_writes`, where the local
+/// threads answer with messages instead.
+pub fn RawNode.advance<S: Storage>(mut rn: RawNode<S>) {
+    if rn.async_storage_writes { fatal("Advance must not be called when using AsyncStorageWrites") }
+    for m in move std.mem.take(mut rn.steps_on_advance) {
+        let _ = try rn.raft.step(move m)
+    }
+}
+
+/// Tells the leader that the last message to `id` could not be delivered.
+pub fn RawNode.report_unreachable<S: Storage>(mut rn: RawNode<S>, id: u64) {
+    let _ = try rn.raft.step(pb.Message { kind: .Some(.MsgUnreachable), from: .Some(id) })
+}
+
+/// Tells the leader how sending a snapshot to `id` ended.
+pub fn RawNode.report_snapshot<S: Storage>(mut rn: RawNode<S>, id: u64, status: SnapshotStatus) {
+    let rej = status is .Failure
+    let _ = try rn.raft.step(pb.Message { kind: .Some(.MsgSnapStatus), from: .Some(id), reject: .Some(rej) })
+}
+
+/// Asks the leader to hand leadership to `transferee`.
+pub fn RawNode.transfer_leader<S: Storage>(mut rn: RawNode<S>, transferee: u64) {
+    let _ = try rn.raft.step(pb.Message { kind: .Some(.MsgTransferLeader), from: .Some(transferee) })
+}
+
+/// Makes a follower forget its leader, so that it can vote before its
+/// election timeout. Use only when the leader is known to be gone.
+pub fn RawNode.forget_leader<S: Storage>(mut rn: RawNode<S>) fails { StepError } {
+    rn.raft.step(pb.Message { kind: .Some(.MsgForgetLeader) })?
+}
+
+/// Asks for a read index. The answer arrives in `Ready.read_states`,
+/// tagged with `rctx`.
+pub fn RawNode.read_index<S: Storage>(mut rn: RawNode<S>, rctx: Option<Vec<u8>>) {
+    let _ = try rn.raft.step(pb.Message { kind: .Some(.MsgReadIndex), entries: [pb.Entry { data: rctx.clone() }] })
+}
+
+/// Initializes an empty node with the given first members, as if each had
+/// been added by a committed configuration change at term 1. Every member
+/// of a new cluster must be bootstrapped with the same list.
+pub fn RawNode.bootstrap<S: Storage>(mut rn: RawNode<S>, peers: [Peer]) fails { BootstrapError } {
+    if peers.len() == 0 { fail BootstrapError { what: "must provide at least one peer to Bootstrap" } }
+    if rn.raft.raft_log.storage.last_index() != 0 { fail BootstrapError { what: "can't bootstrap a nonempty Storage" } }
+
+    // The previous hard state is empty, so the first Ready carries the one
+    // set up here.
+    rn.prev_hard_st = pb.HardState {}
+
+    rn.raft.become_follower(1, NONE)
+    let ents: Vec<pb.Entry> = Vec.with_capacity(peers.len())
+    let i: u64 = 0
+    for peer in peers {
+        let cc = pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(peer.id), context: peer.context.clone() }
+        ents.push(pb.Entry { kind: .Some(.EntryConfChange), term: .Some(1), index: .Some(i + 1), data: .Some(cc.encode()) })
+        i += 1
+    }
+    let _ = rn.raft.raft_log.append(mut rn.raft.logger, ents.view_of())
+
+    // The entries are marked committed, though not applied, so the
+    // application sees them in the first Ready and can observe the initial
+    // membership like any later change. The configuration is nevertheless
+    // installed here already, so that the node can campaign before it has
+    // applied them.
+    rn.raft.raft_log.committed = ents.len()
+    for peer in peers {
+        let cc = pb.ConfChange { node_id: .Some(peer.id), kind: .Some(.ConfChangeAddNode) }
+        let _ = rn.raft.apply_conf_change(cc.as_v2())
+    }
+}

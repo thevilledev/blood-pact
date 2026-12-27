@@ -1,0 +1,110 @@
+namespace pact.confchange
+
+// A port of etcd-io/raft v3.7.0 confchange/restore_test.go: restoring any
+// valid ConfState into an empty tracker yields that ConfState again.
+
+priv fn restores(cs: pact.pb.ConfState) -> bool {
+    let chg = Changer { tracker: pact.tracker.ProgressTracker.new(20, 0), last_index: 10 }
+    let r = try restore(move chg, cs)
+    let .Ok(res) = r else { return false }
+    let trk = pact.tracker.ProgressTracker.new(20, 0)
+    trk.config = res.0
+    trk.progress = res.1
+    let cs2 = trk.conf_state()
+    // The tracker reports sorted lists, so sort the input before comparing.
+    let want = pact.pb.ConfState {
+        voters: sorted(cs.voters)
+        learners: sorted(cs.learners)
+        voters_outgoing: sorted(cs.voters_outgoing)
+        learners_next: sorted(cs.learners_next)
+        auto_leave: .Some(cs.auto_leave())
+    }
+    want == cs2 && cs.equivalent(cs2) && cs2.equivalent(cs)
+}
+
+priv fn sorted(ids: Vec<u64>) -> Vec<u64> {
+    let out = ids.clone()
+    out.sort()
+    out
+}
+
+/// etcd's generator: distinct ids, some voters, some learners, an outgoing
+/// config that keeps some voters and adds some removed ones, and some of the
+/// removed ones waiting to become learners.
+priv fn rnd_conf_state(mut t: std.Tape) -> pact.pb.ConfState {
+    let n_voters = 1 + t.pick(5)
+    let n_learners = t.pick(5)
+    let n_removed = t.pick(3)
+
+    // A random permutation of 1..=2*(total), so ids are distinct and nonzero.
+    let total = 2 * (n_voters + n_learners + n_removed)
+    let ids: Vec<u64> = []
+    for i in 0..total { ids.push(i + 1) }
+    for i in 0..total {
+        let j = i + t.pick(total - i)
+        ids.swap(i, j)
+    }
+
+    let cs = pact.pb.ConfState {}
+    let at: u64 = 0
+    for _ in 0..n_voters {
+        cs.voters.push(ids[at])
+        at += 1
+    }
+    for _ in 0..n_learners {
+        cs.learners.push(ids[at])
+        at += 1
+    }
+
+    let n_retained = t.pick(n_voters + 1)
+    if n_retained > 0 || n_removed > 0 {
+        for i in 0..n_retained { cs.voters_outgoing.push(cs.voters[i]) }
+        for i in 0..n_removed { cs.voters_outgoing.push(ids[at + i]) }
+    }
+    if n_removed > 0 {
+        let n_next = t.pick(n_removed + 1)
+        for i in 0..n_next { cs.learners_next.push(ids[at + i]) }
+    }
+    cs.auto_leave = .Some(cs.voters_outgoing.len() > 0 && t.bool())
+    cs
+}
+
+test "restore rebuilds etcd's fixed examples" {
+    assert restores(pact.pb.ConfState { auto_leave: .Some(false) })
+    assert restores(pact.pb.ConfState { voters: [1, 2, 3], auto_leave: .Some(false) })
+    assert restores(pact.pb.ConfState { voters: [1, 2, 3], learners: [4, 5, 6], auto_leave: .Some(false) })
+    assert restores(pact.pb.ConfState {
+        voters: [1, 2, 3]
+        learners: [5]
+        voters_outgoing: [1, 2, 4, 6]
+        learners_next: [4]
+        auto_leave: .Some(false)
+    })
+}
+
+test "restore rebuilds any valid conf state" {
+    verify.property(seed: 31, trials: 1000) { mut t =>
+        restores(rnd_conf_state(mut t))
+    }
+}
+
+test "restore refuses a conf state no sequence of changes could produce" {
+    // The only voter is also listed as a learner: demoting it removes every
+    // voter.
+    let chg = Changer { tracker: pact.tracker.ProgressTracker.new(20, 0), last_index: 10 }
+    let bad = pact.pb.ConfState { voters: [1], learners: [1] }
+    let r = try restore(move chg, bad)
+    assert r.is_err()
+    if r is .Err(e) { assert e.what == "removed all voters" }
+}
+
+test "restore does not itself check that the result matches its input" {
+    // etcd's Restore accepts this and builds voters=(1 2) learners=(3); the
+    // caller compares the result with the ConfState it asked for.
+    assert !restores(pact.pb.ConfState { voters: [1, 2], learners_next: [3] })
+}
+
+test "describe prints the changes as etcd logs them" {
+    let ccs = pact.pb.conf_changes_from_str("v1 r2 l3 u4") ?? []
+    assert describe(ccs) == "ConfChangeAddNode(1) ConfChangeRemoveNode(2) ConfChangeAddLearnerNode(3) ConfChangeUpdateNode(4)"
+}

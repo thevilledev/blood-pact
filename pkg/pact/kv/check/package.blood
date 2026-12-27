@@ -1,0 +1,12 @@
+/// `pact.kv.check`: the history of what clients of the key-value store saw,
+/// and the check that it is linearizable. Pure: it knows nothing of the
+/// server.
+Package {
+    name: "pact.kv.check"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

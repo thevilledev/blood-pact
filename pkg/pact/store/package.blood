@@ -1,0 +1,14 @@
+/// `pact.store`: the durable `Storage` for the Raft core, on Blood's `kv`.
+/// Needs the file system and nothing else.
+Package {
+    name: "pact.store"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "pact", caps: [] }
+        Dep { name: "pact.pb", caps: [] }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

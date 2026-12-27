@@ -1,5 +1,0 @@
-namespace pact.quorum
-
-test "majority of three is two" {
-    assert majority_of(3) == 2
-}

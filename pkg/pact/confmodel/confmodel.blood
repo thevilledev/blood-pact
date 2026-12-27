@@ -1,0 +1,429 @@
+namespace pact.confmodel
+
+// An abstract model of membership change as etcd-io/raft v3.7.0 does it:
+// simple changes, joint consensus, auto-leave, and changes that take effect
+// when a node applies the committed entry. Elections and replication are
+// atomic steps in the style of the Raft TLA+ specification; what is checked is
+// that the rules of `raft.go` keep Raft safe while every node votes and
+// counts quorums with its own applied configuration.
+//
+// The configuration algebra is not modelled. `Model.new` runs the real
+// `pact.confchange.Changer` and `pact.quorum.JointConfig` over every
+// configuration the offered changes can reach and stores the answers in
+// tables; a state holds an index into them.
+//
+// What is proved, at which bounds, and what is not modelled:
+// docs/verification-confchange.md.
+
+/// Node ids are 1..=nodes; a state has room for this many.
+pub const MAX_NODES: u64 = 5
+/// A log is eight one-byte entries packed in a `u64`.
+pub const MAX_LOG: u64 = 8
+/// An entry keeps its term in two bits.
+pub const MAX_TERM: u8 = 3
+/// An entry keeps its kind in six bits: 0 is a normal entry, `k` is change
+/// `k - 1` of the model's table.
+pub const MAX_KINDS: u64 = 63
+/// The configuration id of a node that applied a change the `Changer`
+/// refused. etcd panics there.
+pub const BAD_CONFIG: u8 = 255
+
+/// A deliberate fault in the rules. Every one must make exploration fail.
+@derive(Copy, Eq)
+pub enum Mutant {
+    None
+    /// A change of two or more voters takes effect in one step, with no joint
+    /// phase: the classic disjoint-majorities bug.
+    SimpleMulti
+    /// In a joint configuration a quorum needs only the incoming majority.
+    JointIncomingOnly
+    /// In a joint configuration a quorum needs only the outgoing majority.
+    JointOutgoingOnly
+    /// A leader may propose a conf change while an earlier one in its log is
+    /// not applied (no `pending_conf_index` check).
+    NoPendingCheck
+    /// A node may campaign with committed but unapplied conf changes in its
+    /// log (no `has_unapplied_conf_changes` check in `hup`).
+    CampaignUnapplied
+    /// A conf change takes effect when it is appended, not when it is
+    /// applied, and a second one may be proposed before the first commits.
+    ApplyOnAppend
+    /// An append does not carry the leader's commit index: a follower learns
+    /// what is committed only from a separate message.
+    AppendWithoutCommit
+    /// A conf change takes effect when it is appended, with every other rule
+    /// of etcd kept, the `pending_conf_index` check included.
+    ConfigOnAppend
+}
+
+/// Whether conf changes take effect when they are appended.
+pub fn Mutant.on_append(m: Mutant) -> bool { m == .ApplyOnAppend || m == .ConfigOnAppend }
+
+/// The bounds and switches of one exploration.
+@derive(Copy)
+pub struct Params {
+    /// How many node ids exist, voters or not.
+    pub nodes: u8 = 3
+    /// The initial voters, bit `i` for id `i + 1`. Every node starts with
+    /// this configuration, as if restored from a snapshot at index 0.
+    pub voters: u8 = 7
+    /// The initial learners.
+    pub learners: u8 = 0
+    pub max_term: u8 = 2
+    pub max_log: u8 = 3
+    /// Conf changes clients may propose in one run. The leave that
+    /// `auto_leave` proposes is not counted.
+    pub max_changes: u8 = 1
+    /// Normal entries clients may propose in one run. The empty entry of a
+    /// new leader is not counted.
+    pub max_normal: u8 = 0
+    /// The nodes allowed to campaign: a schedule restriction for larger
+    /// bounds.
+    pub campaigners: u8 = 31
+    /// A schedule restriction for larger bounds: an election is won with a
+    /// minimal quorum, so no node votes whose vote is not needed.
+    pub minimal_votes: bool = false
+    /// etcd's `Config.StepDownOnRemoval`.
+    pub step_down_on_removal: bool = false
+    /// The application proposes only changes the leader's own configuration
+    /// accepts. Raft itself does not check that.
+    pub validate: bool = true
+    /// Start after node 1 won term 1 with every initial voter's vote,
+    /// instead of from the empty cluster.
+    pub led: bool = false
+    pub mutant: Mutant = .None
+    /// A fault of the storage, not of the rules: a follower may write the
+    /// entries of an append and crash before it writes the commit index that
+    /// came with them, and before it acknowledges (`Action.Torn`).
+    pub torn_appends: bool = false
+    /// Also check the auxiliary invariants (`one-pending-change`).
+    pub lemmas: bool = false
+}
+
+/// One membership change a client may propose: sets of node ids as bit masks
+/// and the transition. It becomes a real `pb.ConfChangeV2`.
+@derive(Copy, Eq)
+pub struct Change {
+    /// Voters to add (`ConfChangeAddNode`).
+    pub add: u8 = 0
+    /// Learners to add, or voters to demote (`ConfChangeAddLearnerNode`).
+    pub learn: u8 = 0
+    /// Nodes to remove (`ConfChangeRemoveNode`).
+    pub remove: u8 = 0
+    pub transition: pact.pb.ConfChangeTransition = .ConfChangeTransitionAuto
+}
+
+/// The bit of node id `id` (1-based) in a mask.
+pub fn id_bit(id: u64) -> u8 { 1u8 << (id - 1).to_u8() }
+
+/// Adds voter `id` with the simple protocol.
+pub fn add_voter(id: u64) -> Change { Change { add: id_bit(id) } }
+
+/// Adds learner `id`, or demotes voter `id`, with the simple protocol.
+pub fn add_learner(id: u64) -> Change { Change { learn: id_bit(id) } }
+
+/// Removes node `id` with the simple protocol.
+pub fn remove_node(id: u64) -> Change { Change { remove: id_bit(id) } }
+
+/// Adds and removes voters through a joint configuration that Raft leaves by
+/// itself (`ConfChangeTransitionJointImplicit`).
+pub fn joint_auto(add: u8, remove: u8) -> Change {
+    Change { add, remove, transition: .ConfChangeTransitionJointImplicit }
+}
+
+/// Adds and removes voters through a joint configuration that stays until a
+/// leave is proposed (`ConfChangeTransitionJointExplicit`).
+pub fn joint_explicit(add: u8, remove: u8) -> Change {
+    Change { add, remove, transition: .ConfChangeTransitionJointExplicit }
+}
+
+/// The empty change, which leaves a joint configuration.
+pub fn leave_joint() -> Change { Change {} }
+
+/// The change as Raft carries it in the log.
+pub fn Change.to_conf_change(c: Change) -> pact.pb.ConfChangeV2 {
+    let ops: Vec<pact.pb.ConfChangeSingle> = []
+    for id in 1..=MAX_NODES {
+        if (c.add & id_bit(id)) != 0 {
+            ops.push(pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeAddNode), node_id: .Some(id) })
+        }
+    }
+    for id in 1..=MAX_NODES {
+        if (c.learn & id_bit(id)) != 0 {
+            ops.push(pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeAddLearnerNode), node_id: .Some(id) })
+        }
+    }
+    for id in 1..=MAX_NODES {
+        if (c.remove & id_bit(id)) != 0 {
+            ops.push(pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(id) })
+        }
+    }
+    pact.pb.ConfChangeV2 { transition: .Some(c.transition), changes: ops }
+}
+
+/// `v4 r1 (joint, auto-leave)`: the change for a trace.
+pub fn Change.to_str(c: Change) -> str {
+    let v2 = c.to_conf_change()
+    if v2.leave_joint() { return "leave-joint" }
+    let out: str = pact.pb.conf_changes_to_str(v2.changes.view_of())
+    let (auto_leave, enter) = v2.enter_joint()
+    if enter {
+        if auto_leave { out.push(" (joint, auto-leave)") } else { out.push(" (joint)") }
+    }
+    out
+}
+
+/// What the model needs to know about one configuration, read off the real
+/// `tracker.Config` and progress map.
+@derive(Copy, Eq)
+pub struct ConfInfo {
+    pub incoming: u8 = 0
+    pub outgoing: u8 = 0
+    pub learners: u8 = 0
+    pub learners_next: u8 = 0
+    pub auto_leave: bool = false
+    /// The outgoing half is not empty.
+    pub joint: bool = false
+    /// The nodes with a `Progress`: the ones a leader replicates to.
+    pub tracked: u8 = 0
+    /// The nodes with a `Progress` that are not learners: the ones that may
+    /// campaign (`Raft.promotable`) and that stay leader when they apply
+    /// this configuration (`Raft.switch_to_config`).
+    pub promotable: u8 = 0
+    /// The invariants `confchange.check_invariants` promises hold.
+    pub sane: bool = true
+}
+
+/// One model: the bounds, the offered changes, and the tables computed from
+/// the real configuration code.
+pub struct Model {
+    pub p: Params
+    /// Change `k - 1` is entry kind `k`. The first `client_kinds` are the
+    /// ones clients may propose; a leave is appended if none was offered,
+    /// for `auto_leave`.
+    pub changes: Vec<Change>
+    pub client_kinds: u64
+    /// The entry kind of the leave change.
+    pub leave_kind: u8
+    /// Per change: it carries no operations (etcd's `wantsLeaveJoint`).
+    pub wants_leave: Vec<bool>
+    /// The real configuration and progress map of every configuration id.
+    /// Id 0 is the initial one.
+    pub trackers: Vec<pact.tracker.ProgressTracker>
+    pub info: Vec<ConfInfo>
+    /// `next[config * changes.len() + (kind - 1)]`: the configuration a node in
+    /// `config` has after applying the change, or `BAD_CONFIG`.
+    pub next: Vec<u8>
+    /// `wins[config]`: bit `s` is set when the votes of exactly the node set `s`
+    /// win an election in `config`. The same sets commit an entry.
+    pub wins: Vec<u32>
+}
+
+/// The configuration `cc` leads to from `trk`, or `.None` where the `Changer`
+/// refuses and etcd panics. A port of the dispatch in `Raft.apply_conf_change`
+/// (etcd `raft.go`, `applyConfChange`), on the real `Changer`.
+pub fn next_config(trk: pact.tracker.ProgressTracker, cc: pact.pb.ConfChangeV2, mutant: Mutant) -> Option<pact.tracker.ProgressTracker> {
+    let changer = pact.confchange.Changer { tracker: trk.clone(), last_index: 0 }
+    let (auto_leave, enter) = cc.enter_joint()
+    let res = if cc.leave_joint() {
+        try changer.leave_joint()
+    } else if enter {
+        if mutant == .SimpleMulti {
+            return skip_joint(trk, cc)
+        }
+        try changer.enter_joint(auto_leave, cc.changes.view_of())
+    } else {
+        try changer.simple(cc.changes.view_of())
+    }
+    match res {
+        .Ok((cfg, progress)) => .Some(tracker_of(move cfg, move progress)),
+        .Err(_) => .None,
+    }
+}
+
+/// The `SimpleMulti` mutant: the change is applied to the voters at once.
+/// That is entering the joint configuration and leaving it in the same step.
+priv fn skip_joint(trk: pact.tracker.ProgressTracker, cc: pact.pb.ConfChangeV2) -> Option<pact.tracker.ProgressTracker> {
+    let changer = pact.confchange.Changer { tracker: trk.clone(), last_index: 0 }
+    let entered = try changer.enter_joint(false, cc.changes.view_of())
+    match entered {
+        .Ok((cfg, progress)) => {
+            let again = pact.confchange.Changer { tracker: tracker_of(move cfg, move progress), last_index: 0 }
+            let left = try again.leave_joint()
+            match left {
+                .Ok((cfg2, progress2)) => .Some(tracker_of(move cfg2, move progress2)),
+                .Err(_) => .None,
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn tracker_of(move config: pact.tracker.Config, move progress: pact.tracker.IdMap<pact.tracker.Progress>) -> pact.tracker.ProgressTracker {
+    pact.tracker.ProgressTracker { config, progress, max_inflight: 1, max_inflight_bytes: 0 }
+}
+
+priv fn mask_of(ids: [u64]) -> u8 {
+    let m: u8 = 0
+    for id in ids {
+        if id >= 1 && id <= MAX_NODES { m = m | id_bit(id) }
+    }
+    m
+}
+
+/// Reads the masks and the invariants off a real configuration.
+pub fn conf_info(trk: pact.tracker.ProgressTracker) -> ConfInfo {
+    let c = trk.config
+    let incoming = mask_of(c.voters.incoming.ids())
+    let outgoing = mask_of(c.voters.outgoing.ids())
+    let learners = mask_of(c.learners.ids())
+    let learners_next = mask_of(c.learners_next.ids())
+    let tracked: u8 = 0
+    let marked_learner: u8 = 0
+    for i in 0..trk.progress.len() {
+        let id = trk.progress.ids[i]
+        if id >= 1 && id <= MAX_NODES {
+            tracked = tracked | id_bit(id)
+            if trk.progress.vals[i].is_learner { marked_learner = marked_learner | id_bit(id) }
+        }
+    }
+    let joint = outgoing != 0
+    // What `confchange.check_invariants` checks, plus what `Changer.apply`
+    // refuses: no empty incoming half; learners and voters do not overlap;
+    // a node in learners_next is an outgoing voter and not yet a learner;
+    // outside a joint configuration there is no learners_next and no
+    // auto-leave; exactly the voters and learners are tracked, and exactly
+    // the learners are marked as learners.
+    let sane = incoming != 0
+        && (learners & (incoming | outgoing)) == 0
+        && (learners_next & ~outgoing) == 0
+        && (learners_next & learners) == 0
+        && (joint || (learners_next == 0 && !c.auto_leave))
+        && tracked == (incoming | outgoing | learners)
+        && marked_learner == learners
+    ConfInfo {
+        incoming, outgoing, learners, learners_next
+        auto_leave: c.auto_leave
+        joint
+        tracked
+        promotable: tracked & ~marked_learner
+        sane
+    }
+}
+
+/// Whether the votes of exactly the node set `set` win in `c`, by the real
+/// `JointConfig.vote_result`. The quorum mutants ask one half only.
+pub fn set_wins(c: pact.tracker.Config, set: u32, mutant: Mutant) -> bool {
+    let joint = c.voters.outgoing.len() > 0
+    let r = if joint && mutant == .JointIncomingOnly {
+        c.voters.incoming.vote_result { id => vote_of(set, id) }
+    } else if joint && mutant == .JointOutgoingOnly {
+        c.voters.outgoing.vote_result { id => vote_of(set, id) }
+    } else {
+        c.voters.vote_result { id => vote_of(set, id) }
+    }
+    r == .VoteWon
+}
+
+/// A yes from the members of `set`; nobody else has voted.
+priv fn vote_of(set: u32, id: u64) -> Option<bool> {
+    if id >= 1 && id <= MAX_NODES && (set & (1u32 << (id - 1).to_u32())) != 0 { .Some(true) } else { .None }
+}
+
+/// Builds the tables: every configuration reachable from the initial one by
+/// the changes in the table, in any order, whether or not Raft would allow
+/// the proposal there.
+pub fn Model.new(p: Params, offered: [Change]) -> Model {
+    let changes: Vec<Change> = []
+    let leave_kind: u8 = 0
+    for c in offered {
+        changes.push(c)
+        if leave_kind == 0 && c.to_conf_change().leave_joint() { leave_kind = changes.len().to_u8() }
+    }
+    let client_kinds = changes.len()
+    if leave_kind == 0 {
+        changes.push(leave_joint())
+        leave_kind = changes.len().to_u8()
+    }
+    assert changes.len() <= MAX_KINDS
+    assert p.nodes.to_u64() <= MAX_NODES && p.max_log.to_u64() <= MAX_LOG && p.max_term <= MAX_TERM
+    assert p.max_changes <= 15 && p.max_normal <= 15
+
+    let v2: Vec<pact.pb.ConfChangeV2> = []
+    let wants_leave: Vec<bool> = []
+    for c in changes {
+        let cc = c.to_conf_change()
+        wants_leave.push(cc.changes.is_empty())
+        v2.push(move cc)
+    }
+
+    // The initial configuration, built by the real `confchange.restore`.
+    let cs = pact.pb.ConfState { voters: ids_of(p.voters), learners: ids_of(p.learners) }
+    let empty = pact.confchange.Changer { tracker: pact.tracker.ProgressTracker.new(1, 0), last_index: 0 }
+    let first = try pact.confchange.restore(move empty, cs)
+    let trackers: Vec<pact.tracker.ProgressTracker> = []
+    match first {
+        .Ok((cfg, progress)) => trackers.push(tracker_of(move cfg, move progress)),
+        .Err(_) => assert false,
+    }
+
+    let next: Vec<u8> = []
+    let at: u64 = 0
+    while at < trackers.len() {
+        for k in 0..v2.len() {
+            let found: u8 = match next_config(trackers[at], v2[k], p.mutant) {
+                .None => BAD_CONFIG,
+                .Some(t) => {
+                    let id: u64 = for i in 0..trackers.len() {
+                        if trackers[i].config == t.config { break i }
+                    } else {
+                        trackers.push(move t)
+                        trackers.len() - 1
+                    }
+                    assert id < BAD_CONFIG.to_u64()
+                    id.to_u8()
+                },
+            }
+            next.push(found)
+        }
+        at += 1
+    }
+
+    let info: Vec<ConfInfo> = []
+    let wins: Vec<u32> = []
+    let sets: u32 = 1u32 << p.nodes.to_u32()
+    for t in trackers {
+        info.push(conf_info(t))
+        let w: u32 = 0
+        for s in 0..sets {
+            if set_wins(t.config, s, p.mutant) { w = w | (1u32 << s) }
+        }
+        wins.push(w)
+    }
+    Model { p, changes, client_kinds, leave_kind, wants_leave, trackers, info, next, wins }
+}
+
+priv fn ids_of(mask: u8) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in 1..=MAX_NODES {
+        if (mask & id_bit(id)) != 0 { out.push(id) }
+    }
+    out
+}
+
+/// The configuration after applying change `kind` in `config`.
+pub fn Model.next_config(m: Model, config: u8, kind: u8) -> u8 {
+    if config == BAD_CONFIG { return BAD_CONFIG }
+    m.next[config.to_u64() * m.changes.len() + (kind.to_u64() - 1)]
+}
+
+/// Whether the node set `set` is a quorum of `config`.
+pub fn Model.quorum(m: Model, config: u8, set: u8) -> bool {
+    (m.wins[config.to_u64()] & (1u32 << set.to_u32())) != 0
+}
+
+/// `voters=(1 2 3)&&(1 2) autoleave`: the configuration as etcd prints it.
+pub fn Model.config_str(m: Model, config: u8) -> str {
+    if config == BAD_CONFIG { return "<refused>" }
+    m.trackers[config.to_u64()].config.to_str()
+}

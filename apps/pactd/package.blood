@@ -1,0 +1,16 @@
+/// `pactd`: one node of the replicated key-value server. One process per
+/// node: the Raft runtime, the durable store, the peer transport and the
+/// client API. See `docs/operations.md`.
+Package {
+    name: "pact.pactd"
+    version: "0.1.0"
+    src: "."
+    entry: "pact.pactd.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pact", caps: [] }
+        Dep { name: "pact.net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pact.runtime", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pact.kv", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

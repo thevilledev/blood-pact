@@ -1,0 +1,308 @@
+/// `pact.net`: how Raft messages travel between the nodes of one cluster.
+///
+/// A [[Transport]] takes the messages a `RawNode` hands out in its `Ready` and
+/// gives back the messages that arrived, plus two kinds of feedback Raft wants:
+/// that a peer could not be reached, and how a snapshot transfer ended. It is
+/// best effort: a message is delivered at most once, in order on one stream,
+/// and may be lost without notice. Raft retries what matters.
+///
+/// Two transports implement it: [[GrpcTransport]], on Blood's `grpc` with the
+/// protocol in `proto/pact/v1/transport.proto`, and [[MemTransport]], a table
+/// of inboxes inside one process. Neither needs the node driver.
+///
+/// See `docs/net.md` for the protocol, the limits and what is tested.
+namespace pact.net
+
+/// What a transport hands to its owner.
+pub enum Event {
+    /// A message from a peer: give it to `RawNode.step`.
+    Received { msg: pact.pb.Message },
+    /// Peer `id` could not be reached: `RawNode.report_unreachable(id)`. Reported
+    /// once when a link fails, not once per lost message.
+    Unreachable { id: u64 },
+    /// The transfer of a snapshot to peer `id` ended: `RawNode.report_snapshot`.
+    /// Reported exactly once for every `MsgSnap` given to `send`.
+    SnapshotStatus { id: u64, ok: bool },
+    /// A node that is not in this transport's peer table connected and said
+    /// that it is node `id` of this cluster, to be reached at `address`
+    /// (what it was given with `Transport.advertise`). Nothing is done with that here: an owner
+    /// that wants to answer the node calls `add_peer`. Without it, a
+    /// message from a node this side has no address for can be received
+    /// and never answered. Reported when such a node connects, not once
+    /// per message.
+    Introduced { id: u64, address: str },
+}
+
+/// The interface a node driver talks to. Every method returns at once and none
+/// of them does I/O: the work happens elsewhere (see [[GrpcTransport.run]]).
+pub trait Transport {
+    /// Queues `msgs` for their destinations (`Message.to`). Never blocks. A
+    /// message for an unknown peer, or one that does not fit the peer's queue,
+    /// is dropped and counted.
+    fn send(t: Self, move msgs: Vec<pact.pb.Message>);
+    /// Makes peer `id` known at `address` (`host:port`). Adding a known peer
+    /// re-addresses it.
+    fn add_peer(t: Self, id: u64, address: str);
+    /// Forgets peer `id`: closes its link and drops what is queued for it.
+    fn remove_peer(t: Self, id: u64);
+    /// Changes the address of peer `id`; the link is reopened there. Unknown
+    /// peers are added.
+    fn update_peer(t: Self, id: u64, address: str);
+    /// Sets this node's own address as its peers are to dial it
+    /// (`host:port`). From then on it is told to every peer this node
+    /// connects to, so that a peer that has no address for this node can
+    /// learn one (`Event.Introduced`). Empty, as at the start: nothing is
+    /// told.
+    fn advertise(t: Self, address: str);
+    /// Moves the events that have arrived into `out` and answers how many.
+    fn poll(t: Self, mut out: Vec<Event>) -> u64;
+}
+
+/// Counters of a transport, read with `stats()`. All start at zero and only grow.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Messages written to a peer's stream.
+    pub sent: u64 = 0
+    /// Messages dropped by `send` because the peer's queue was full.
+    pub dropped_queue_full: u64 = 0
+    /// Messages dropped because the peer's link was down, or failed while they
+    /// were queued.
+    pub dropped_unreachable: u64 = 0
+    /// Messages dropped by `send` because their destination is not a peer.
+    pub dropped_no_peer: u64 = 0
+    /// Messages dropped by `send` because they are larger than
+    /// `Config.max_message_bytes`, or carry a snapshot larger than
+    /// `Config.max_snapshot_bytes`.
+    pub dropped_oversize: u64 = 0
+    /// Messages dropped because their peer was removed while they were queued.
+    pub dropped_removed: u64 = 0
+    /// Snapshots sent and acknowledged by the peer.
+    pub snapshots_sent: u64 = 0
+    /// Snapshots that could not be sent.
+    pub snapshots_failed: u64 = 0
+    /// Connections opened to peers, counted once the peer has answered the probe.
+    pub connects: u64 = 0
+    /// Failed attempts to open a connection, including refused probes.
+    pub connect_failures: u64 = 0
+    /// Open links that failed.
+    pub link_failures: u64 = 0
+    /// `Unreachable` events raised.
+    pub unreachable: u64 = 0
+    /// Streams closed in order, with the peer's count read back.
+    pub streams_closed: u64 = 0
+    /// Envelopes the peers said they accepted, summed over closed streams.
+    pub acked: u64 = 0
+    /// Peers not added because `Config.max_peers` were already known.
+    pub peers_refused: u64 = 0
+
+    /// Messages received and handed to the owner.
+    pub received: u64 = 0
+    /// Envelopes and probes refused because they named another cluster.
+    pub recv_wrong_cluster: u64 = 0
+    /// Envelopes and probes refused because they were for another node.
+    pub recv_wrong_destination: u64 = 0
+    /// Envelopes refused because the payload did not decode, or did not match
+    /// its envelope.
+    pub recv_malformed: u64 = 0
+    /// Envelopes refused because the payload was larger than
+    /// `Config.max_message_bytes`.
+    pub recv_oversize: u64 = 0
+    /// Valid messages dropped because the inbox was full.
+    pub recv_dropped_full: u64 = 0
+    /// Snapshots received whole, verified and handed to the owner.
+    pub snapshots_received: u64 = 0
+    /// Snapshot transfers refused or broken off.
+    pub snapshots_rejected: u64 = 0
+    /// Probes answered.
+    pub probes_served: u64 = 0
+    /// `Event.Introduced` reported: a node without an entry in the peer
+    /// table said who it is and where it listens.
+    pub introduced: u64 = 0
+    /// Connections accepted.
+    pub accepted: u64 = 0
+    /// Connections refused because `Config.max_inbound` were open.
+    pub refused: u64 = 0
+    /// Accepted connections closed because nothing arrived on them for
+    /// `Config.inbound_idle_ms`.
+    pub idle_closed: u64 = 0
+}
+
+/// The settings of a [[GrpcTransport]]. Times are in milliseconds.
+@derive(Copy)
+pub struct Config {
+    /// The cluster this node belongs to. Both ends of a link must agree.
+    pub cluster_id: u64
+    /// This node's Raft id. Not zero.
+    pub id: u64
+    /// Seeds the generator that spreads reconnection delays.
+    pub seed: u64 = 0
+
+    /// How many peers the transport can hold at one time.
+    pub max_peers: u64 = 16
+    /// Messages queued for one peer before `send` starts to drop.
+    pub queue_capacity: u64 = 4096
+    /// Bytes of encoded messages queued for one peer before `send` starts to
+    /// drop. Snapshot data is not counted.
+    pub queue_max_bytes: u64 = 67_108_864
+    /// Received messages held for the owner before the receiver starts to drop.
+    pub inbox_capacity: u64 = 4096
+
+    /// The largest encoded `raftpb.Message` sent or accepted, snapshot data
+    /// not counted. At most 4 MiB: `grpc` moves a message as one HTTP/2 body.
+    pub max_message_bytes: u64 = 4_194_304
+    /// The size of one piece of snapshot data on the wire.
+    pub snapshot_chunk_bytes: u64 = 65_536
+    /// The largest snapshot data accepted. A receiver holds it in memory.
+    pub max_snapshot_bytes: u64 = 1_073_741_824
+    /// How long one snapshot transfer may take.
+    pub snapshot_timeout_ms: u64 = 600_000
+
+    /// How long a dial may take.
+    pub connect_timeout_ms: u64 = 1_000
+    /// How long a probe, or the wait for a stream's answer, may take.
+    pub call_timeout_ms: u64 = 2_000
+    /// A message stream is closed and reopened once it is this old.
+    pub stream_max_age_ms: u64 = 2_000
+    /// How many bytes go out on a connection, messages and snapshot data
+    /// together, before the sender stops to wait for an answer from the peer
+    /// (the end of the message stream, or a probe). A single message larger
+    /// than this goes out alone, with a wait before and after.
+    pub stream_max_bytes: u64 = 1_048_576
+    /// A connection with nothing to send for this long is closed.
+    pub idle_close_ms: u64 = 30_000
+    /// An accepted connection on which nothing arrived for this long is closed.
+    pub inbound_idle_ms: u64 = 90_000
+    /// The first delay before dialling again after a failure; it doubles with
+    /// each failure in a row.
+    pub backoff_base_ms: u64 = 100
+    /// The longest delay before dialling again.
+    pub backoff_cap_ms: u64 = 5_000
+
+    /// Accepted connections served at one time.
+    pub max_inbound: u64 = 64
+    /// How often the serving tasks look for a request to stop.
+    pub poll_slice_ms: u64 = 50
+}
+
+/// The settings for node `id` of cluster `cluster_id`, with the defaults.
+pub fn Config.new(cluster_id: u64, id: u64) -> Config {
+    Config { cluster_id, id }
+}
+
+/// Why a [[Config]] or an address was refused.
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Checks that the settings make sense together.
+pub fn Config.validate(c: Config) fails { ConfigError } {
+    if c.id == 0 { fail ConfigError { message: "id must not be zero" } }
+    if c.max_peers == 0 { fail ConfigError { message: "max_peers must not be zero" } }
+    if c.queue_capacity == 0 { fail ConfigError { message: "queue_capacity must not be zero" } }
+    if c.inbox_capacity == 0 { fail ConfigError { message: "inbox_capacity must not be zero" } }
+    if c.max_message_bytes == 0 || c.max_message_bytes > MAX_MESSAGE_BYTES_LIMIT {
+        fail ConfigError { message: "max_message_bytes must be between 1 and $MAX_MESSAGE_BYTES_LIMIT" }
+    }
+    if c.snapshot_chunk_bytes == 0 || c.snapshot_chunk_bytes > c.max_message_bytes {
+        fail ConfigError { message: "snapshot_chunk_bytes must be between 1 and max_message_bytes" }
+    }
+    if c.stream_max_bytes == 0 || c.stream_max_bytes > MAX_MESSAGE_BYTES_LIMIT {
+        fail ConfigError { message: "stream_max_bytes must be between 1 and $MAX_MESSAGE_BYTES_LIMIT" }
+    }
+    if c.max_inbound == 0 { fail ConfigError { message: "max_inbound must not be zero" } }
+    if c.connect_timeout_ms == 0 || c.call_timeout_ms == 0 || c.stream_max_age_ms == 0 || c.snapshot_timeout_ms == 0
+        || c.idle_close_ms == 0 || c.inbound_idle_ms == 0 {
+        fail ConfigError { message: "timeouts must not be zero" }
+    }
+    if c.backoff_base_ms == 0 || c.backoff_cap_ms < c.backoff_base_ms {
+        fail ConfigError { message: "backoff_base_ms must not be zero and backoff_cap_ms not below it" }
+    }
+    if c.poll_slice_ms == 0 { fail ConfigError { message: "poll_slice_ms must not be zero" } }
+}
+
+/// The largest `Config.max_message_bytes`: what `grpc` on HTTP/2 moves as one
+/// message, with room for the envelope around it.
+pub const MAX_MESSAGE_BYTES_LIMIT: u64 = 4_194_304
+
+/// Room the gRPC message limit leaves above `max_message_bytes` for the
+/// envelope's own fields, and for a receiver to see and count a payload that
+/// is a little too large instead of losing the whole stream.
+pub const ENVELOPE_SLACK: u64 = 1024
+
+/// A peer's address, split.
+pub struct HostPort {
+    pub host: str
+    pub port: u16
+}
+
+/// Splits `host:port`. The host may be a name, an IPv4 address or an IPv6
+/// address in brackets.
+pub fn HostPort.parse(address: str) -> HostPort fails { ConfigError } {
+    let n = address.len()
+    let colon: u64 = n
+    let i: u64 = n
+    while i > 0 {
+        if address.byte(i - 1) == ':' { colon = i - 1; break }
+        i -= 1
+    }
+    if colon == n || colon == 0 || colon + 1 >= n {
+        fail ConfigError { message: "address '$address' is not host:port" }
+    }
+    let port: u64 = 0
+    for j in (colon + 1)..n {
+        let b = address.byte(j)
+        if b < '0' || b > '9' { fail ConfigError { message: "address '$address' has a bad port" } }
+        port = port * 10 + (b - '0').to_u64()
+        if port > 65_535 { fail ConfigError { message: "address '$address' has a bad port" } }
+    }
+    let host: str = address[0..colon].clone()
+    if host.len() >= 2 && host.byte(0) == '[' && host.byte(host.len() - 1) == ']' {
+        host = host[1..(host.len() - 1)].clone()
+    }
+    HostPort { host, port: port.to_u16() }
+}
+
+/// SplitMix64: the seeded generator behind the reconnection delays. Not for
+/// anything that needs secrecy.
+@derive(Copy)
+pub struct Jitter {
+    priv state: u64
+}
+
+pub fn Jitter.new(seed: u64) -> Jitter {
+    Jitter { state: seed }
+}
+
+/// A generator for one link: `seed` stirred with two numbers that tell the
+/// link apart (a node id and a peer slot), so that links do not share delays.
+pub fn Jitter.for_link(seed: u64, a: u64, b: u64) -> Jitter {
+    let j = Jitter.new(seed)
+    j.state = j.next() ^ a
+    j.state = j.next() ^ b
+    j
+}
+
+@overflow(wrap)
+pub fn Jitter.next(mut j: Jitter) -> u64 {
+    j.state = j.state + 0x9e37_79b9_7f4a_7c15
+    let z: u64 = j.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// The delay before dial number `attempt + 1` after `attempt` failures in a
+/// row (`attempt` >= 1): `base` doubled for each failure after the first, at
+/// most `cap`, then a value drawn evenly from the upper half of that, so that
+/// nodes which lost a peer at the same moment do not all return at once.
+pub fn backoff_ms(mut j: Jitter, attempt: u64, base_ms: u64, cap_ms: u64) -> u64 {
+    let d: u64 = base_ms
+    let k: u64 = 1
+    while k < attempt && d < cap_ms {
+        d = d * 2
+        k += 1
+    }
+    if d > cap_ms { d = cap_ms }
+    let half: u64 = d / 2
+    half + j.next() % (d - half + 1)
+}

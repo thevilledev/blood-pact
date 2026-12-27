@@ -1,0 +1,27 @@
+namespace pact.testkit
+
+// Cases where the port refuses input that makes etcd-io/raft v3.7.0 panic.
+// See the hardening table in docs/design.md.
+
+priv fn run_script(text: str) -> Vec<str> fails { pact.datadriven.ParseError } {
+    let env = InteractionEnv.new()
+    let out: Vec<str> = []
+    for d in pact.datadriven.parse("inline", text)? { out.push(env.handle(d)) }
+    out
+}
+
+test "an empty conf change with a transition, proposed while joint, is refused instead of trapping on apply" {
+    // etcd validates this proposal as a "leave joint" but applies it as an
+    // "enter joint", which fails with "config is already joint" and panics
+    // on every node that applies the entry.
+    let out = run_script("add-nodes 3 voters=(1,2,3) index=2\n----\n\ncampaign 1\n----\n\nstabilize\n----\n\npropose-conf-change 1 transition=explicit\nv3\n----\n\nstabilize\n----\n\nraft-state\n----\n\npropose-conf-change 1 transition=explicit\n----\n\nstabilize\n----\n\npropose-conf-change 1\n----\n\nstabilize\n----\n")?
+    assert out.len() == 10
+    // The first change put the cluster into a joint configuration.
+    assert std.text.contains(out[4], "switched to configuration voters=(1 2 3)&&(1 2 3)")
+    // The hazardous proposal is turned into an empty entry.
+    assert std.text.contains(out[6], "ignoring conf change")
+    assert std.text.contains(out[6], "must transition out of joint config first")
+    assert !std.text.contains(out[7], "switched to configuration")
+    // A real leave still works afterwards.
+    assert std.text.contains(out[9], "switched to configuration voters=(1 2 3)\n")
+}

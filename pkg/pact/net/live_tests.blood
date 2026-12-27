@@ -1,0 +1,331 @@
+/// The network transport on real localhost sockets, with native threads.
+namespace pact.net
+
+priv const LIVE_CLUSTER: u64 = 0xB100D
+
+priv fn live_address(l: Listener) -> str { "127.0.0.1:${l.port()}" }
+
+/// Polls `t` into `got` until `done` says so or `budget_ms` has passed.
+priv fn live_await(t: GrpcTransport, mut got: Vec<Event>, budget_ms: u64, done: (Vec<Event>) -> bool) -> bool needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        let _ = t.poll_wait(mut got, 5)
+        if done(got) { return true }
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { return false }
+    }
+}
+
+/// How many file descriptors this process has open: `/dev/fd` lists them on
+/// Linux and macOS. 0 when the list cannot be read.
+priv fn open_fds() -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.list("/dev/fd")) {
+        .Ok(entries) => entries.len(),
+        .Err(_) => 0,
+    }
+}
+
+/// Whether something accepts connections on `port`.
+priv fn port_open(port: u16) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// The three-node script: every pair exchanges messages both ways, node 1
+/// sends a message close to the size limit and a snapshot of 3 MiB to node 3
+/// while heartbeats to node 3 keep flowing.
+priv fn live_script(a: GrpcTransport, b: GrpcTransport, c: GrpcTransport) -> Vec<str> needs { std.sys.Clock } {
+    let log: Vec<str> = []
+    let n: u64 = 200
+    Transport.send(a, beats(1, 2, 1_200_000, n))
+    Transport.send(a, beats(1, 3, 1_300_000, n))
+    Transport.send(b, beats(2, 1, 2_100_000, n))
+    Transport.send(b, beats(2, 3, 2_300_000, n))
+    Transport.send(c, beats(3, 1, 3_100_000, n))
+    Transport.send(c, beats(3, 2, 3_200_000, n))
+    let at_a: Vec<Event> = []
+    let at_b: Vec<Event> = []
+    let at_c: Vec<Event> = []
+    expect(mut log, live_await(a, mut at_a, 20_000) { evs => has_received(evs, 2 * n) }, "a got ${commits(at_a).len()} of ${2 * n}")
+    expect(mut log, live_await(b, mut at_b, 20_000) { evs => has_received(evs, 2 * n) }, "b got ${commits(at_b).len()} of ${2 * n}")
+    expect(mut log, live_await(c, mut at_c, 20_000) { evs => has_received(evs, 2 * n) }, "c got ${commits(at_c).len()} of ${2 * n}")
+    expect(mut log, commits_from(at_a, 2) == [2_100_000 + i for i in 0..n], "a from 2 out of order")
+    expect(mut log, commits_from(at_a, 3) == [3_100_000 + i for i in 0..n], "a from 3 out of order")
+    expect(mut log, commits_from(at_b, 1) == [1_200_000 + i for i in 0..n], "b from 1 out of order")
+    expect(mut log, commits_from(at_b, 3) == [3_200_000 + i for i in 0..n], "b from 3 out of order")
+    expect(mut log, commits_from(at_c, 1) == [1_300_000 + i for i in 0..n], "c from 1 out of order")
+    expect(mut log, commits_from(at_c, 2) == [2_300_000 + i for i in 0..n], "c from 2 out of order")
+
+    // One message just under the limit of 4 MiB.
+    let big = append(1, 3, 77, 4_194_304 - 64)
+    let big_size: u64 = big.size()
+    expect(mut log, big_size <= 4_194_304 && big_size > 4_194_304 - 64, "the big message is $big_size bytes")
+    Transport.send(a, [big])
+    // A snapshot of 3 MiB, with heartbeats queued behind it.
+    let data: Vec<u8> = snapshot_bytes(3 * 1_048_576, 42)
+    Transport.send(a, [snapshot(1, 3, 900, data.clone())])
+    Transport.send(a, beats(1, 3, 1_400_000, 50))
+    at_c.clear()
+    expect(mut log, live_await(c, mut at_c, 60_000) { evs => evs.len() >= 52 }, "c got ${at_c.len()} of 52 events in the second round")
+    let big_ok: bool = false
+    let snap_ok: bool = false
+    let beats_after_snapshot: u64 = 0
+    let seen_snapshot: bool = false
+    for ev in at_c {
+        if ev is .Received { msg } {
+            if is_snapshot(msg) {
+                seen_snapshot = true
+                snap_ok = msg.snapshot is .Some(s) && s.data() == data.view_of() && s.index() == 900
+            } else if msg.kind() is .MsgApp {
+                big_ok = msg.entries.len() == 1 && msg.entries[0].data().len() == 4_194_304 - 64
+            } else if seen_snapshot {
+                beats_after_snapshot += 1
+            }
+        }
+    }
+    expect(mut log, big_ok, "the message of nearly 4 MiB did not arrive whole")
+    expect(mut log, snap_ok, "the snapshot of 3 MiB did not arrive whole")
+    // Heartbeats overtake the snapshot: most of the 50 arrive before it does.
+    expect(mut log, beats_after_snapshot < 50, "no heartbeat overtook the snapshot")
+    expect(mut log, commits_from(at_c, 1).len() >= 50, "heartbeats behind the snapshot: ${commits_from(at_c, 1).len()}")
+    at_a.clear()
+    expect(mut log, live_await(a, mut at_a, 10_000) { evs => snapshot_reports(evs, 3).len() >= 1 }, "no snapshot status")
+    expect(mut log, snapshot_reports(at_a, 3) == [true], "snapshot status ${snapshot_reports(at_a, 3)}")
+    let sa: Stats = a.stats()
+    let sc: Stats = c.stats()
+    expect(mut log, sa.sent == 2 * n + 51 && sa.snapshots_sent == 1, "a sent ${sa.sent} messages and ${sa.snapshots_sent} snapshots")
+    expect(mut log, sc.received == 2 * n + 52 && sc.snapshots_received == 1, "c received ${sc.received} and ${sc.snapshots_received} snapshots")
+    expect(mut log, sa.unreachable == 0 && sa.link_failures == 0 && sa.connects == 2, "a: ${sa.unreachable} unreachable, ${sa.link_failures} link failures, ${sa.connects} connects")
+    // 3 MiB and a message of 4 MiB with a wait for the peer after each MiB.
+    expect(mut log, sc.probes_served + sa.streams_closed >= 6, "${sc.probes_served} probes and ${sa.streams_closed} stream ends")
+    // The cause first, so that it is not cut off when the test prints the log.
+    let out: Vec<str> = []
+    if a.last_error() != "" { out.push("a's last error: ${a.last_error()}") }
+    for line in log { out.push(line.clone()) }
+    out
+}
+
+/// Runs [[live_script]] on three transports bound to free ports. Answers
+/// what went wrong, how long stopping took, and the ports that were used.
+priv fn live_three() -> (Vec<str>, u64, Vec<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    fails { ConfigError } {
+    let a = GrpcTransport.new(Config.new(LIVE_CLUSTER, 1))?
+    defer a.close()
+    let b = GrpcTransport.new(Config.new(LIVE_CLUSTER, 2))?
+    defer b.close()
+    let c = GrpcTransport.new(Config.new(LIVE_CLUSTER, 3))?
+    defer c.close()
+    let la = listen("127.0.0.1:0")?
+    defer la.close()
+    let lb = listen("127.0.0.1:0")?
+    defer lb.close()
+    let lc = listen("127.0.0.1:0")?
+    defer lc.close()
+    let ports: Vec<u16> = [la.port(), lb.port(), lc.port()]
+    Transport.add_peer(a, 2, live_address(lb))
+    Transport.add_peer(a, 3, live_address(lc))
+    Transport.add_peer(b, 1, live_address(la))
+    Transport.add_peer(b, 3, live_address(lc))
+    Transport.add_peer(c, 1, live_address(la))
+    Transport.add_peer(c, 2, live_address(lb))
+    let (wrong, stop_ms): (Vec<str>, u64) = scope {
+        let ra = fork { a.run(la) }
+        let rb = fork { b.run(lb) }
+        let rc = fork { c.run(lc) }
+        let found: Vec<str> = live_script(a, b, c)
+        let t0: u64 = std.sys.Clock.now()
+        a.stop()
+        b.stop()
+        c.stop()
+        std.tasks.Task.join_ok(move ra)
+        std.tasks.Task.join_ok(move rb)
+        std.tasks.Task.join_ok(move rc)
+        (found, (std.sys.Clock.now() - t0) / 1_000_000)
+    }
+    (wrong, stop_ms, ports)
+}
+
+@timeout(ms: 120000)
+test "live: three endpoints on localhost exchange messages and a 3 MiB snapshot, then stop clean" {
+    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fds_before: u64 = open_fds()
+        let (wrong, stop_ms, ports): (Vec<str>, u64, Vec<u16>) = live_three()?
+        assert told(wrong) == ""
+        // Every task has ended (the scope joined them); it took at most a few
+        // poll slices.
+        assert stop_ms < 2_000
+        // Nothing is left open: no descriptor, and nobody answers on the ports.
+        assert fds_before > 0
+        assert open_fds() == fds_before
+        assert !port_open(ports[0]) && !port_open(ports[1]) && !port_open(ports[2])
+    }
+}
+
+/// A loopback port nobody listens on, from a range the kernel does not give
+/// out by itself and the blocks of the other packages' socket tests (from
+/// 12000 up) do not reach.
+priv fn quiet_port() -> u16 needs { std.sys.Net, std.sys.Clock } fails { ConfigError } {
+    let span: u64 = 12_000 - 10_000
+    let at: u64 = (std.sys.Clock.now() / 1_000) % span
+    for i in 0..span {
+        let port: u64 = 10_000 + (at + i * 7) % span
+        let .Some(l) = (try listen("127.0.0.1:${port}")).ok() else { continue }
+        let got: u16 = l.port()
+        l.close()
+        return got
+    }
+    fail ConfigError { message: "no free port on the loopback" }
+}
+
+/// Node 1 sends to a port that refuses, then node 2 starts there.
+priv fn live_down_then_up() -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    fails { ConfigError } {
+    let a = GrpcTransport.new(Config.new(LIVE_CLUSTER, 1))?
+    defer a.close()
+    let b = GrpcTransport.new(Config.new(LIVE_CLUSTER, 2))?
+    defer b.close()
+    let la = listen("127.0.0.1:0")?
+    defer la.close()
+    // A port for node 2 that refuses until node 2 listens there. Below the
+    // range the kernel gives out by itself, and found free now: a port got
+    // from the kernel and closed again can be somebody else's a moment later.
+    let port_b: u16 = quiet_port()?
+    Transport.add_peer(a, 2, "127.0.0.1:$port_b")
+    Transport.add_peer(b, 1, live_address(la))
+    scope {
+        let log: Vec<str> = []
+        let ra = fork { a.run(la) }
+        let at_a: Vec<Event> = []
+        for round in 0..20 {
+            Transport.send(a, [beat(1, 2, 100 + round)])
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        let _ = Transport.poll(a, mut at_a)
+        let down: Stats = a.stats()
+        expect(mut log, unreachable_count(at_a, 2) == 1, "unreachable reported ${unreachable_count(at_a, 2)} times while down")
+        expect(mut log, down.connects == 0 && down.connect_failures >= 2, "dials while down: ${down.connects} ok, ${down.connect_failures} failed")
+        expect(mut log, down.dropped_unreachable == 20, "dropped while down ${down.dropped_unreachable}")
+        live_late_start(a, b, port_b, mut log)
+        a.stop()
+        std.tasks.Task.join_ok(move ra)
+        log
+    }
+}
+
+@timeout(ms: 60000)
+test "live: a peer nobody listens for is reported once, reached when it appears, and stop is prompt" {
+    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fds_before: u64 = open_fds()
+        let wrong: Vec<str> = live_down_then_up()?
+        assert told(wrong) == ""
+        assert open_fds() == fds_before
+    }
+}
+
+/// Starts node 2 on `port`, sends it messages from node 1 until one arrives,
+/// and stops it again.
+priv fn live_late_start(a: GrpcTransport, b: GrpcTransport, port: u16, mut log: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    let lb = match (try listen("127.0.0.1:$port")) {
+        .Ok(l) => l,
+        .Err(e) => {
+            log.push("node 2 could not listen: ${e.message}")
+            return
+        },
+    }
+    scope {
+        let rb = fork { b.run(lb) }
+        let at_b: Vec<Event> = []
+        let reached: bool = false
+        for round in 0..200 {
+            if reached { break }
+            Transport.send(a, [beat(1, 2, 500 + round)])
+            reached = live_await(b, mut at_b, 50) { evs => has_received(evs, 1) }
+        }
+        expect(mut log, reached, "node 2 was never reached once it listened")
+        let up: Stats = a.stats()
+        expect(mut log, up.connects == 1 && up.unreachable == 1, "once up: ${up.connects} connects, ${up.unreachable} unreachable")
+        let t0: u64 = std.sys.Clock.now()
+        b.stop()
+        std.tasks.Task.join_ok(move rb)
+        let took: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+        expect(mut log, took < 2_000, "stopping node 2 took $took ms")
+    }
+    lb.close()
+}
+
+/// Node 1 sends node 2 a run of messages at the size limit with small ones in
+/// between and two snapshots: the load that leaves the most unread on a
+/// connection.
+priv fn live_large() -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    fails { ConfigError } {
+    let a = GrpcTransport.new(Config.new(LIVE_CLUSTER, 1))?
+    defer a.close()
+    let b = GrpcTransport.new(Config.new(LIVE_CLUSTER, 2))?
+    defer b.close()
+    let la = listen("127.0.0.1:0")?
+    defer la.close()
+    let lb = listen("127.0.0.1:0")?
+    defer lb.close()
+    Transport.add_peer(a, 2, live_address(lb))
+    Transport.add_peer(b, 1, live_address(la))
+    scope {
+        let log: Vec<str> = []
+        let ra = fork { a.run(la) }
+        let rb = fork { b.run(lb) }
+        let rounds: u64 = 10
+        let at_b: Vec<Event> = []
+        let data: Vec<u8> = snapshot_bytes(3 * 1_048_576, 7)
+        for round in 0..rounds {
+            // The entry is sized so that the encoded message is exactly 4 MiB.
+            let big = append(1, 2, round, 4_194_304 - 30)
+            let pad: u64 = 4_194_304 - big.size()
+            Transport.send(a, [beat(1, 2, 1_000 + round), append(1, 2, round, 4_194_304 - 30 + pad), beat(1, 2, 2_000 + round)])
+            if round == 3 || round == 7 { Transport.send(a, [snapshot(1, 2, 900 + round, data.clone())]) }
+            // Keep the queue under its byte bound: wait for this round to arrive.
+            let want: u64 = 3 * (round + 1) + (if round >= 7 { 2 } else if round >= 3 { 1 } else { 0 })
+            expect(mut log, live_await(b, mut at_b, 30_000) { evs => evs.len() >= want }, "round $round: b has ${at_b.len()} of $want")
+        }
+        let full: u64 = 0
+        let snaps: u64 = 0
+        for ev in at_b {
+            if ev is .Received { msg } {
+                if msg.kind() is .MsgApp && msg.size() == 4_194_304 { full += 1 }
+                if is_snapshot(msg) && msg.snapshot is .Some(sn) && sn.data() == data.view_of() { snaps += 1 }
+            }
+        }
+        expect(mut log, full == rounds, "$full of $rounds messages of exactly 4 MiB arrived")
+        expect(mut log, snaps == 2, "$snaps of 2 snapshots arrived whole")
+        let sa: Stats = a.stats()
+        expect(mut log, sa.link_failures == 0 && sa.unreachable == 0 && sa.connects == 1, "a: ${sa.link_failures} link failures, ${sa.unreachable} unreachable, ${sa.connects} connects")
+        expect(mut log, sa.dropped_oversize == 0 && sa.dropped_queue_full == 0, "a dropped ${sa.dropped_oversize} oversize, ${sa.dropped_queue_full} full")
+        // One byte more is refused before it is queued.
+        Transport.send(a, [append(1, 2, 99, 4_194_304 - 30 + (4_194_304 - append(1, 2, 99, 4_194_304 - 30).size()) + 1)])
+        expect(mut log, a.stats().dropped_oversize == 1, "a message of 4 MiB + 1 was not refused")
+        a.stop()
+        b.stop()
+        std.tasks.Task.join_ok(move ra)
+        std.tasks.Task.join_ok(move rb)
+        let out: Vec<str> = []
+        if a.last_error() != "" { out.push("a's last error: ${a.last_error()}") }
+        for line in log { out.push(line.clone()) }
+        out
+    }
+}
+
+@timeout(ms: 300000)
+test "live: ten messages of exactly 4 MiB and two snapshots in a row arrive on one connection" {
+    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fds_before: u64 = open_fds()
+        let wrong: Vec<str> = live_large()?
+        assert told(wrong) == ""
+        assert open_fds() == fds_before
+    }
+}

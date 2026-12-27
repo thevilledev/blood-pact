@@ -1,0 +1,411 @@
+/// `pactload`: a workload against a running cluster, recorded, and the
+/// check of the record.
+///
+///     pactload run --endpoints LIST --history FILE [options]
+///     pactload check FILE [--budget N]
+///
+/// `run` starts `--clients` clients that put, get, compare-and-swap and
+/// delete keys through the real client library until `--seconds` have
+/// passed or the file named by `--until-file` exists. Then it reads every
+/// key it used once more, and writes what every client saw, with the time
+/// each operation began and ended, to the history file. Every value is
+/// written at most once, so that each write can be told from every other;
+/// an operation whose outcome the client does not know is recorded as
+/// that. Exit: 0 the record is written; 2 bad command line; 4 a final read
+/// got no answer; 6 the record could not be written.
+///
+/// `check` reads a history file and searches for an order of its
+/// operations that a store doing one thing at a time could have produced.
+/// Exit: 0 linearizable; 1 not linearizable; 2 bad command line or file;
+/// 3 undecided within the budget.
+namespace pact.pactload
+
+priv const USAGE: str = "usage: pactload run --endpoints LIST --history FILE [--clients N] [--keys N] [--rotate-ms MS] [--seconds S] [--until-file PATH] [--timeout-ms MS] [--pause-ms MS] [--seed N]
+       pactload check FILE [--budget N]"
+
+struct Bad {
+    message: str
+}
+
+struct Options {
+    endpoints: Vec<str> = []
+    history: str = ""
+    clients: u64 = 5
+    /// Keys in use at one time.
+    keys: u64 = 6
+    /// After this long the clients move on to a new set of keys, so that
+    /// no key's history grows without end.
+    rotate_ms: u64 = 4_000
+    seconds: u64 = 60
+    until_file: str = ""
+    timeout_ms: u64 = 5_000
+    pause_ms: u64 = 2
+    seed: u64 = 1
+    budget: u64 = 50_000_000
+}
+
+priv fn number(name: str, text: str) -> u64 fails { Bad } {
+    try { std.text.parse_u64(text)? } catch { _ => fail Bad { message: "$name: '$text' is not a number" } }
+}
+
+priv fn parse(args: [str]) -> Options fails { Bad } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name: str = args[i].clone()
+        i += 1
+        if i >= args.len() { fail Bad { message: "$name needs a value" } }
+        let value: str = args[i].clone()
+        i += 1
+        if name == "--endpoints" {
+            for part in value.split(",") {
+                let item: str = part.trim()
+                if item.len() == 0 { continue }
+                match (try pact.net.HostPort.parse(item)) {
+                    .Ok(_) => o.endpoints.push(item),
+                    .Err(_) => fail Bad { message: "--endpoints: '$item' is not host:port" },
+                }
+            }
+        }
+        else if name == "--history" { o.history = value.clone() }
+        else if name == "--clients" { o.clients = number(name, value)? }
+        else if name == "--keys" { o.keys = number(name, value)? }
+        else if name == "--rotate-ms" { o.rotate_ms = number(name, value)? }
+        else if name == "--seconds" { o.seconds = number(name, value)? }
+        else if name == "--until-file" { o.until_file = value.clone() }
+        else if name == "--timeout-ms" { o.timeout_ms = number(name, value)? }
+        else if name == "--pause-ms" { o.pause_ms = number(name, value)? }
+        else if name == "--seed" { o.seed = number(name, value)? }
+        else if name == "--budget" { o.budget = number(name, value)? }
+        else { fail Bad { message: "unknown option $name" } }
+    }
+    o
+}
+
+/// A small generator: the workload needs variety, not quality.
+struct Rng {
+    state: u64
+}
+
+priv fn Rng.next(mut r: Rng) -> u64 {
+    let x: u64 = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    x
+}
+
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// What one client did.
+struct Trail {
+    events: Vec<pact.kv.check.Event> = []
+    acked_writes: u64 = 0
+    unknown_writes: u64 = 0
+    failed_writes: u64 = 0
+    reads: u64 = 0
+    failed_reads: u64 = 0
+    attempts: u64 = 0
+    redirects: u64 = 0
+    retries_after_maybe: u64 = 0
+    sessions: u64 = 0
+    /// Answers that make no sense: a value that is not a number.
+    wrong: Vec<str> = []
+}
+
+priv fn key_name(k: u64) -> Vec<u8> { std.bytes.of_str("load/$k") }
+
+/// The number a stored value stands for; `std.u64.MAX` for one that no
+/// client of this workload can have written.
+priv fn value_of(b: [u8]) -> u64 {
+    let n: Option<u64> = try std.text.parse_u64(std.text.from_utf8_lossy(b))
+    n ?? std.u64.MAX
+}
+
+/// Nanoseconds since the workload began, never zero.
+priv fn stamp(t0: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() - t0 + 1 }
+
+priv struct Shared {
+    stop: std.sync.Atomic<u32>
+}
+
+priv fn Shared.stopped(s: Shared) -> bool { s.stop.load(.SeqCst) != 0 }
+priv fn Shared.end(s: Shared) { s.stop.store(1, .SeqCst) }
+
+/// One client: operations one after another until told to stop.
+priv fn worker(index: u64, o: Options, t0: u64, shared: Shared) -> Trail
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let t = Trail {}
+    // Each client starts at another member.
+    let endpoints: Vec<str> = []
+    for k in 0..o.endpoints.len() { endpoints.push(o.endpoints[(k + index) % o.endpoints.len()].clone()) }
+    let r = pact.kv.Remote.new(pact.kv.ClientOptions { endpoints, timeout_ms: o.timeout_ms, attempt_ms: 1_000 })
+    let rng = Rng { state: (o.seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (index + 1).wrapping_mul(0xD1B5_4A32_D192_ED03) }
+    // The client's number in the history. A client that got no answer to
+    // a write is not heard of again: the next operation is another's.
+    let life: u64 = 0
+    let written: u64 = 0
+    let seen: std.Map<u64, u64> = std.Map.new()
+    let last: u64 = 0
+    while !shared.stopped() {
+        let client: u64 = (index + 1) * 100_000 + life
+        let epoch: u64 = (std.sys.Clock.now() - t0) / (o.rotate_ms * 1_000_000)
+        let key: u64 = epoch * 1_000 + rng.below(o.keys)
+        let dice: u64 = rng.below(100)
+        written += 1
+        let value: u64 = (index + 1) * 1_000_000_000 + written
+        let text: Vec<u8> = std.bytes.of_str("$value")
+        let invoke: u64 = if stamp(t0) > last { stamp(t0) } else { last + 1 }
+        if dice < 40 {
+            let e = r.call(.Put { session: 0, seq: 0, key: key_name(key), value: text })
+            let now: u64 = stamp(t0)
+            let ret: u64 = if now > invoke { now } else { invoke + 1 }
+            last = ret
+            match e {
+                .Done(reply) => match reply.body {
+                    .Put { version } => {
+                        t.acked_writes += 1
+                        let _ = seen.replace(key, version)
+                        t.events.push(pact.kv.check.Event { client, key, invoke, ret: .Some(ret), op: .Put { value, version } })
+                    },
+                    _ => t.wrong.push("a put was answered with another body"),
+                },
+                .Failed(_) => t.failed_writes += 1,
+                .Unknown(_) => {
+                    t.unknown_writes += 1
+                    life += 1
+                    t.events.push(pact.kv.check.Event { client, key, invoke, ret: .None, op: .PutUnknown { value } })
+                },
+            }
+        } else if dice < 75 {
+            let e = r.call(.Get { key: key_name(key), serializable: false })
+            let now: u64 = stamp(t0)
+            let ret: u64 = if now > invoke { now } else { invoke + 1 }
+            last = ret
+            match e {
+                .Done(reply) => match reply.body {
+                    .Get(found) => {
+                        t.reads += 1
+                        let (v, version): (u64, u64) = match found {
+                            .Some(p) => (value_of(p.value), p.version),
+                            .None => (0u64, 0u64),
+                        }
+                        if v == std.u64.MAX { t.wrong.push("key $key holds a value that nobody wrote") }
+                        let _ = seen.replace(key, version)
+                        t.events.push(pact.kv.check.Event { client, key, invoke, ret: .Some(ret), op: .Get { value: v, version } })
+                    },
+                    _ => t.wrong.push("a get was answered with another body"),
+                },
+                _ => t.failed_reads += 1,
+            }
+        } else if dice < 90 {
+            let expect: u64 = seen.get(key) ?? 0
+            let e = r.call(.Cas { session: 0, seq: 0, key: key_name(key), compare: .Version, version: expect, expect: [], revision: 0, value: text, delete: false })
+            let now: u64 = stamp(t0)
+            let ret: u64 = if now > invoke { now } else { invoke + 1 }
+            last = ret
+            match e {
+                .Done(reply) => match reply.body {
+                    .Cas { succeeded, version, .. } => {
+                        t.acked_writes += 1
+                        let _ = seen.replace(key, version)
+                        t.events.push(pact.kv.check.Event { client, key, invoke, ret: .Some(ret), op: .Cas { expect, value, succeeded, version } })
+                    },
+                    _ => t.wrong.push("a cas was answered with another body"),
+                },
+                .Failed(_) => t.failed_writes += 1,
+                .Unknown(_) => {
+                    t.unknown_writes += 1
+                    life += 1
+                    t.events.push(pact.kv.check.Event { client, key, invoke, ret: .None, op: .CasUnknown { expect, value } })
+                },
+            }
+        } else {
+            let e = r.call(.Delete { session: 0, seq: 0, key: key_name(key) })
+            let now: u64 = stamp(t0)
+            let ret: u64 = if now > invoke { now } else { invoke + 1 }
+            last = ret
+            match e {
+                .Done(reply) => match reply.body {
+                    .Delete { deleted } => {
+                        t.acked_writes += 1
+                        let _ = seen.replace(key, 0)
+                        t.events.push(pact.kv.check.Event { client, key, invoke, ret: .Some(ret), op: .Delete { deleted } })
+                    },
+                    _ => t.wrong.push("a delete was answered with another body"),
+                },
+                .Failed(_) => t.failed_writes += 1,
+                .Unknown(_) => {
+                    t.unknown_writes += 1
+                    life += 1
+                    t.events.push(pact.kv.check.Event { client, key, invoke, ret: .None, op: .DeleteUnknown })
+                },
+            }
+        }
+        if o.pause_ms > 0 { std.sys.Clock.sleep(std.time.nanos(o.pause_ms * 1_000_000)) }
+    }
+    t.attempts = r.client.stats.attempts
+    t.redirects = r.client.stats.redirects
+    t.retries_after_maybe = r.client.stats.retries_after_maybe
+    t.sessions = r.client.stats.sessions_opened
+    r.end_session()
+    r.close()
+    t
+}
+
+priv fn Trail.add(mut t: Trail, other: Trail) {
+    for e in other.events { t.events.push(e) }
+    for w in other.wrong { t.wrong.push(w.clone()) }
+    t.acked_writes += other.acked_writes
+    t.unknown_writes += other.unknown_writes
+    t.failed_writes += other.failed_writes
+    t.reads += other.reads
+    t.failed_reads += other.failed_reads
+    t.attempts += other.attempts
+    t.redirects += other.redirects
+    t.retries_after_maybe += other.retries_after_maybe
+    t.sessions += other.sessions
+}
+
+priv fn out(text: str) needs { std.sys.Stdio } {
+    let line: str = "$text\n"
+    let bytes: [u8] = line
+    std.sys.Stdio.write_out(bytes) ?? ()
+}
+
+priv fn run(o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio } {
+    let t0: u64 = std.sys.Clock.now()
+    let shared = Shared { stop: std.sync.Atomic.new(0u32) }
+    let all = Trail {}
+    scope {
+        let jobs: Vec<std.tasks.Task<Trail, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..o.clients {
+            let job = fork { worker(i, o, t0, shared) }
+            jobs.push_linear(move job)
+        }
+        loop {
+            std.sys.Clock.sleep(std.time.millis(50))
+            if std.sys.Clock.now() - t0 >= o.seconds * 1_000_000_000 { break }
+            if o.until_file.len() > 0 {
+                let there: Option<bool> = try std.sys.Fs.exists(o.until_file)
+                if there ?? false { break }
+            }
+        }
+        shared.end()
+        for job in move jobs { all.add(std.tasks.Task.join_ok(move job)) }
+    }
+    // Every key once more, after everything else: what is there in the
+    // end goes into the record like any other read.
+    let keys: Vec<u64> = []
+    let known: std.Map<u64, bool> = std.Map.new()
+    for e in all.events {
+        if !(known.get(e.key) ?? false) {
+            let _ = known.replace(e.key, true)
+            keys.push(e.key)
+        }
+    }
+    keys.sort()
+    let r = pact.kv.Remote.new(pact.kv.ClientOptions { endpoints: o.endpoints.clone(), timeout_ms: 30_000, attempt_ms: 2_000 })
+    let final_reads: u64 = 0
+    let missed: u64 = 0
+    for key in keys {
+        let invoke: u64 = stamp(t0)
+        match r.call(.Get { key: key_name(key), serializable: false }) {
+            .Done(reply) => match reply.body {
+                .Get(found) => {
+                    let (v, version): (u64, u64) = match found {
+                        .Some(p) => (value_of(p.value), p.version),
+                        .None => (0u64, 0u64),
+                    }
+                    let now: u64 = stamp(t0)
+                    final_reads += 1
+                    all.events.push(pact.kv.check.Event { client: 99_000_000, key, invoke, ret: .Some(if now > invoke { now } else { invoke + 1 }), op: .Get { value: v, version } })
+                },
+                _ => missed += 1,
+            },
+            _ => missed += 1,
+        }
+    }
+    r.close()
+    let h = pact.kv.check.History { events: all.events.clone() }
+    let seconds: u64 = (std.sys.Clock.now() - t0) / 1_000_000_000
+    let summary: str = "operations=${h.len()} acked_writes=${all.acked_writes} unknown_writes=${all.unknown_writes} failed_writes=${all.failed_writes} reads=${all.reads} failed_reads=${all.failed_reads} keys=${keys.len()} final_reads=$final_reads final_reads_missed=$missed attempts=${all.attempts} redirects=${all.redirects} retries_after_maybe=${all.retries_after_maybe} sessions=${all.sessions} clients=${o.clients} seconds=$seconds"
+    let text: str = "# pactload history: client key invoke return kind a b c d\n# $summary\n${h.encode()}"
+    let done: Option<()> = try std.sys.Fs.write(o.history, std.bytes.of_str(text))
+    let wrote: bool = done is .Some(_)
+    out(summary)
+    for w in all.wrong { std.sys.Stdio.eprintln("pactload: $w") }
+    if !wrote {
+        std.sys.Stdio.eprintln("pactload: cannot write ${o.history}")
+        return 6
+    }
+    if missed > 0 {
+        std.sys.Stdio.eprintln("pactload: $missed final reads got no answer")
+        return 4
+    }
+    0
+}
+
+priv fn check(path: str, budget: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else {
+        std.sys.Stdio.eprintln("pactload: cannot read $path")
+        return 2
+    }
+    let h: pact.kv.check.History = match (try pact.kv.check.History.decode(text)) {
+        .Ok(h) => h,
+        .Err(pact.kv.check.BadLine { line }) => {
+            std.sys.Stdio.eprintln("pactload: $path:$line: not an operation")
+            return 2
+        },
+    }
+    let v: pact.kv.check.Verdict = h.check(budget)
+    out("history: ${h.len()} operations, ${h.unknown()} without an answer: ${v.describe()}")
+    match v {
+        .Linearizable { .. } => 0,
+        .Violation { .. } => 1,
+        .Undecided { .. } => 3,
+        .Malformed { .. } => 2,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        if args.len() == 0 || args[0] == "--help" {
+            out(USAGE)
+            return if args.len() == 0 { 2 } else { 0 }
+        }
+        let rest: Vec<str> = []
+        if args[0] == "run" {
+            for i in 1..args.len() { rest.push(args[i].clone()) }
+            match (try parse(rest)) {
+                .Ok(o) => {
+                    if o.endpoints.len() == 0 || o.history.len() == 0 || o.clients == 0 || o.clients > 500 || o.keys == 0 || o.keys > 999 || o.rotate_ms == 0 {
+                        std.sys.Stdio.eprintln(USAGE)
+                        return 2
+                    }
+                    run(o)
+                },
+                .Err(Bad { message }) => {
+                    std.sys.Stdio.eprintln("pactload: $message")
+                    2
+                },
+            }
+        } else if args[0] == "check" && args.len() >= 2 {
+            for i in 2..args.len() { rest.push(args[i].clone()) }
+            match (try parse(rest)) {
+                .Ok(o) => check(args[1], o.budget),
+                .Err(Bad { message }) => {
+                    std.sys.Stdio.eprintln("pactload: $message")
+                    2
+                },
+            }
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+    }
+}

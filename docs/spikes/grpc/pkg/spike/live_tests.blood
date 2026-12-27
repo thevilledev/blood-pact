@@ -1,0 +1,39 @@
+/// The same service and client code on real localhost sockets (native engine only).
+namespace spike
+
+test "live: grpc unary echo on 127.0.0.1 with real sockets" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        assert port != 0
+        let (clean, echoed): (bool, Result<Vec<u8>, grpc.Status>) = scope {
+            let client = fork { unary_once(port, b"raft-msg-live")? }
+            // The live `accept` blocks, so no pause is needed.
+            let ok: bool = serve_one(listener, 10_000_000_000) { => () }
+            (ok, std.tasks.Task.join(move client))
+        }
+        let payload: Vec<u8> = echoed?
+        assert clean
+        assert std.bytes.eq(payload.view_of(), b"raft-msg-live")
+    }
+}
+
+test "live: many-connection accept loop serves two channels in turn" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let stop = std.sync.WaitFlag.new()
+        let (accepted, first, second): (u64, Result<Vec<u8>, grpc.Status>, Result<Vec<u8>, grpc.Status>) = scope {
+            let server = fork { serve_many(listener, stop) { => std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) } }
+            let a = try unary_once(port, b"one")
+            let b = try unary_once(port, b"two")
+            stop.notify_all()
+            (std.tasks.Task.join_ok(move server), a, b)
+        }
+        assert std.bytes.eq(first?.view_of(), b"one")
+        assert std.bytes.eq(second?.view_of(), b"two")
+        assert accepted == 2
+    }
+}

@@ -1,0 +1,154 @@
+/// The state machine of the simulation: a few registers, written by
+/// commands that name their client and sequence number.
+namespace pact.testkit.cluster
+
+/// Number of registers.
+pub const KEYS: u64 = 4
+
+/// A write of `value` to register `key`, by `client` as its `seq`th
+/// command. `pad` only makes the entry larger, so that some log writes span
+/// several disk sectors.
+@derive(Copy, Eq)
+pub struct Command {
+    pub client: u64
+    pub seq: u64
+    pub key: u64
+    pub value: u64
+    pub pad: u64 = 0
+}
+
+priv const COMMAND_BYTES: u64 = 32
+
+pub fn Command.encode(c: Command) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(COMMAND_BYTES + c.pad)
+    out.push_u64_be(c.client)
+    out.push_u64_be(c.seq)
+    out.push_u64_be(c.key)
+    out.push_u64_be(c.value)
+    for i in 0..c.pad { out.push(((c.value + i * 31) & 255).to_u8()) }
+    out
+}
+
+pub fn Command.decode(data: [u8]) -> Option<Command> {
+    if data.len() < COMMAND_BYTES { return .None }
+    let c = Command {
+        client: std.bytes.load_u64_be(data, 0), seq: std.bytes.load_u64_be(data, 8),
+        key: std.bytes.load_u64_be(data, 16), value: std.bytes.load_u64_be(data, 24),
+        pad: data.len() - COMMAND_BYTES,
+    }
+    if c.key >= KEYS { return .None }
+    .Some(c)
+}
+
+/// What the state machine was given at one index: the simulation reads
+/// these to compare what every node applied.
+@derive(Copy, Eq)
+pub struct Record {
+    pub index: u64
+    pub term: u64
+    /// The command, or `.None` for an entry the state machine skipped.
+    pub command: Option<Command>
+    /// A fingerprint of the entry's bytes.
+    pub hash: u64 = 0
+    /// The command changed a register: it was not a repeat.
+    pub effective: bool = false
+}
+
+/// The registers, and for each client the highest sequence number applied:
+/// a command at or below it is a repeat and changes nothing. That is what
+/// makes a command safe to propose again.
+pub struct Kv {
+    pub applied: u64 = 0
+    pub values: Vec<u64> = [0, 0, 0, 0]
+    /// `(client, highest seq)`, ascending by client.
+    pub sessions: Vec<(u64, u64)> = []
+    /// Everything applied in this life of the node, oldest first. Not part
+    /// of the state.
+    pub journal: Vec<Record> = []
+}
+
+priv const SNAPSHOT_MAGIC: u64 = 0x504b5631
+
+priv fn Kv.session(sm: Kv, client: u64) -> u64 {
+    for s in sm.sessions {
+        if s.0 == client { return s.1 }
+    }
+    0
+}
+
+priv fn Kv.set_session(mut sm: Kv, client: u64, seq: u64) {
+    for i in 0..sm.sessions.len() {
+        if sm.sessions[i].0 == client {
+            sm.sessions[i] = (client, seq)
+            return
+        }
+    }
+    sm.sessions.push((client, seq))
+    sm.sessions.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// A fingerprint of the whole state.
+pub fn Kv.digest(sm: Kv) -> u64 {
+    let b: Vec<u8> = Vec.with_capacity(8 * (1 + KEYS + 2 * sm.sessions.len()))
+    b.push_u64_be(sm.applied)
+    for v in sm.values { b.push_u64_be(v) }
+    for s in sm.sessions {
+        b.push_u64_be(s.0)
+        b.push_u64_be(s.1)
+    }
+    std.hash.xxh64(b, 0x6b76)
+}
+
+impl pact.node.StateMachine for Kv {
+    /// The answer is one byte: 1 if the command took effect, 0 if it was a
+    /// repeat.
+    fn apply(mut sm: Self, index: u64, term: u64, data: [u8]) -> Vec<u8> {
+        sm.applied = index
+        let hash = std.hash.xxh64(data, 0)
+        let .Some(c) = Command.decode(data) else {
+            sm.journal.push(Record { index, term, command: .None, hash })
+            return [2]
+        }
+        let effective = c.seq > sm.session(c.client)
+        if effective {
+            sm.values[c.key] = c.value
+            sm.set_session(c.client, c.seq)
+        }
+        sm.journal.push(Record { index, term, command: .Some(c), hash, effective })
+        if effective { [1] } else { [0] }
+    }
+
+    fn skip(mut sm: Self, index: u64, term: u64) {
+        sm.applied = index
+        sm.journal.push(Record { index, term, command: .None })
+    }
+
+    fn snapshot(sm: Self) -> Vec<u8> {
+        let out: Vec<u8> = Vec.with_capacity(8 * (3 + KEYS + 2 * sm.sessions.len()))
+        out.push_u64_be(SNAPSHOT_MAGIC)
+        out.push_u64_be(sm.applied)
+        for v in sm.values { out.push_u64_be(v) }
+        out.push_u64_be(sm.sessions.len())
+        for s in sm.sessions {
+            out.push_u64_be(s.0)
+            out.push_u64_be(s.1)
+        }
+        out
+    }
+
+    fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool {
+        let _ = term
+        let head = 8 * (3 + KEYS)
+        if data.len() < head || std.bytes.load_u64_be(data, 0) != SNAPSHOT_MAGIC { return false }
+        if std.bytes.load_u64_be(data, 8) != index { return false }
+        let n = std.bytes.load_u64_be(data, head - 8)
+        if data.len() != head + 16 * n { return false }
+        sm.applied = index
+        for k in 0..KEYS { sm.values[k] = std.bytes.load_u64_be(data, 16 + 8 * k) }
+        sm.sessions = []
+        for i in 0..n {
+            sm.sessions.push((std.bytes.load_u64_be(data, head + 16 * i), std.bytes.load_u64_be(data, head + 16 * i + 8)))
+        }
+        true
+    }
+}

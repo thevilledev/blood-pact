@@ -1,0 +1,366 @@
+add-nodes 3 voters=(1,2,3) index=2 async-storage-writes=true max-committed-size-per-ready=20 prevote=false
+----
+INFO 1 switched to configuration voters=(1 2 3)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [1,2,3], term: 0, commit: 2, applied: 2, lastindex: 2, lastterm: 1]
+INFO 2 switched to configuration voters=(1 2 3)
+INFO 2 became follower at term 0
+INFO newRaft 2 [peers: [1,2,3], term: 0, commit: 2, applied: 2, lastindex: 2, lastterm: 1]
+INFO 3 switched to configuration voters=(1 2 3)
+INFO 3 became follower at term 0
+INFO newRaft 3 [peers: [1,2,3], term: 0, commit: 2, applied: 2, lastindex: 2, lastterm: 1]
+
+campaign 1
+----
+INFO 1 is starting a new election at term 0
+INFO 1 became candidate at term 1
+INFO 1 [logterm: 1, index: 2] sent MsgVote request to 2 at term 1
+INFO 1 [logterm: 1, index: 2] sent MsgVote request to 3 at term 1
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:1 Vote:1 Commit:2
+  Messages:
+  1->2 MsgVote Term:1 Log:1/2
+  1->3 MsgVote Term:1 Log:1/2
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:2 Vote:1 Responses:[
+    1->1 MsgVoteResp Term:1 Log:0/0
+  ]
+> 2 receiving messages
+  1->2 MsgVote Term:1 Log:1/2
+  INFO 2 [term: 0] received a MsgVote message with higher term from 1 [term: 1]
+  INFO 2 became follower at term 1
+  INFO 2 [logterm: 1, index: 2, vote: 0] cast MsgVote for 1 [logterm: 1, index: 2] at term 1
+> 3 receiving messages
+  1->3 MsgVote Term:1 Log:1/2
+  INFO 3 [term: 0] received a MsgVote message with higher term from 1 [term: 1]
+  INFO 3 became follower at term 1
+  INFO 3 [logterm: 1, index: 2, vote: 0] cast MsgVote for 1 [logterm: 1, index: 2] at term 1
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:2 Vote:1
+  Responses:
+  1->1 MsgVoteResp Term:1 Log:0/0
+> 2 handling Ready
+  Ready MustSync=true:
+  HardState Term:1 Vote:1 Commit:2
+  Messages:
+  2->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:2 Vote:1 Responses:[
+    2->1 MsgVoteResp Term:1 Log:0/0
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  HardState Term:1 Vote:1 Commit:2
+  Messages:
+  3->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:2 Vote:1 Responses:[
+    3->1 MsgVoteResp Term:1 Log:0/0
+  ]
+> 1 receiving messages
+  1->1 MsgVoteResp Term:1 Log:0/0
+  INFO 1 received MsgVoteResp from 1 at term 1
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:2 Vote:1
+  Responses:
+  2->1 MsgVoteResp Term:1 Log:0/0
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:2 Vote:1
+  Responses:
+  3->1 MsgVoteResp Term:1 Log:0/0
+> 1 receiving messages
+  2->1 MsgVoteResp Term:1 Log:0/0
+  INFO 1 received MsgVoteResp from 2 at term 1
+  INFO 1 has received 2 MsgVoteResp votes and 0 vote rejections
+  INFO 1 became leader at term 1
+  3->1 MsgVoteResp Term:1 Log:0/0
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateLeader
+  Entries:
+  1/3 EntryNormal ""
+  Messages:
+  1->2 MsgApp Term:1 Log:1/2 Commit:2 Entries:[1/3 EntryNormal ""]
+  1->3 MsgApp Term:1 Log:1/2 Commit:2 Entries:[1/3 EntryNormal ""]
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/3 EntryNormal ""] Responses:[
+    1->1 MsgAppResp Term:1 Log:0/3
+    AppendThread->1 MsgStorageAppendResp Term:1 Log:1/3
+  ]
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/2 Commit:2 Entries:[1/3 EntryNormal ""]
+> 3 receiving messages
+  1->3 MsgApp Term:1 Log:1/2 Commit:2 Entries:[1/3 EntryNormal ""]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  Responses:
+  1->1 MsgAppResp Term:1 Log:0/3
+  AppendThread->1 MsgStorageAppendResp Term:1 Log:1/3
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateFollower
+  Entries:
+  1/3 EntryNormal ""
+  Messages:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/3 EntryNormal ""] Responses:[
+    2->1 MsgAppResp Term:1 Log:0/3
+    AppendThread->2 MsgStorageAppendResp Term:1 Log:1/3
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateFollower
+  Entries:
+  1/3 EntryNormal ""
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/3 EntryNormal ""] Responses:[
+    3->1 MsgAppResp Term:1 Log:0/3
+    AppendThread->3 MsgStorageAppendResp Term:1 Log:1/3
+  ]
+> 1 receiving messages
+  1->1 MsgAppResp Term:1 Log:0/3
+  AppendThread->1 MsgStorageAppendResp Term:1 Log:1/3
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  Responses:
+  2->1 MsgAppResp Term:1 Log:0/3
+  AppendThread->2 MsgStorageAppendResp Term:1 Log:1/3
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  Responses:
+  3->1 MsgAppResp Term:1 Log:0/3
+  AppendThread->3 MsgStorageAppendResp Term:1 Log:1/3
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/3
+  3->1 MsgAppResp Term:1 Log:0/3
+> 2 receiving messages
+  AppendThread->2 MsgStorageAppendResp Term:1 Log:1/3
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:1 Log:1/3
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:3
+  CommittedEntries:
+  1/3 EntryNormal ""
+  Messages:
+  1->2 MsgApp Term:1 Log:1/3 Commit:3
+  1->3 MsgApp Term:1 Log:1/3 Commit:3
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:3 Vote:1
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/3 EntryNormal ""] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  ]
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/3 Commit:3
+> 3 receiving messages
+  1->3 MsgApp Term:1 Log:1/3 Commit:3
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:3 Vote:1
+  Responses:
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:3
+  CommittedEntries:
+  1/3 EntryNormal ""
+  Messages:
+  2->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:3 Vote:1 Responses:[
+    2->1 MsgAppResp Term:1 Log:0/3
+  ]
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/3 EntryNormal ""] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:3
+  CommittedEntries:
+  1/3 EntryNormal ""
+  Messages:
+  3->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:3 Vote:1 Responses:[
+    3->1 MsgAppResp Term:1 Log:0/3
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/3 EntryNormal ""] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  ]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:3 Vote:1
+  Responses:
+  2->1 MsgAppResp Term:1 Log:0/3
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:1 Log:0/0 Commit:3 Vote:1
+  Responses:
+  3->1 MsgAppResp Term:1 Log:0/3
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/3
+  3->1 MsgAppResp Term:1 Log:0/3
+> 2 receiving messages
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[1/3 EntryNormal ""]
+
+raft-log 3
+----
+1/3 EntryNormal ""
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+2: StateFollower (Voter) Term:1 Lead:1
+3: StateFollower (Voter) Term:1 Lead:1
+
+add-nodes 1 async-storage-writes=true max-committed-size-per-ready=20 checkquorum=true
+----
+INFO 4 switched to configuration voters=()
+INFO 4 became follower at term 0
+INFO newRaft 4 [peers: [], term: 0, commit: 0, applied: 0, lastindex: 0, lastterm: 0]
+
+propose-conf-change 1
+v4
+----
+ok
+
+campaign 3
+----
+INFO 3 is starting a new election at term 1
+INFO 3 became candidate at term 2
+INFO 3 [logterm: 1, index: 3] sent MsgVote request to 1 at term 2
+INFO 3 [logterm: 1, index: 3] sent MsgVote request to 2 at term 2
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/4 EntryConfChangeV2 v4
+  Messages:
+  1->2 MsgApp Term:1 Log:1/3 Commit:3 Entries:[1/4 EntryConfChangeV2 v4]
+  1->3 MsgApp Term:1 Log:1/3 Commit:3 Entries:[1/4 EntryConfChangeV2 v4]
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/4 EntryConfChangeV2 v4] Responses:[
+    1->1 MsgAppResp Term:1 Log:0/4
+    AppendThread->1 MsgStorageAppendResp Term:1 Log:1/4
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:2 Vote:3 Commit:3
+  Messages:
+  3->1 MsgVote Term:2 Log:1/3
+  3->2 MsgVote Term:2 Log:1/3
+  3->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:3 Vote:3 Responses:[
+    3->3 MsgVoteResp Term:2 Log:0/0
+  ]
+> 1 receiving messages
+  3->1 MsgVote Term:2 Log:1/3
+  INFO 1 [term: 1] received a MsgVote message with higher term from 3 [term: 2]
+  INFO 1 became follower at term 2
+  INFO 1 [logterm: 1, index: 4, vote: 0] rejected MsgVote from 3 [logterm: 1, index: 3] at term 2
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/3 Commit:3 Entries:[1/4 EntryConfChangeV2 v4]
+  3->2 MsgVote Term:2 Log:1/3
+  INFO 2 [term: 1] received a MsgVote message with higher term from 3 [term: 2]
+  INFO 2 became follower at term 2
+  INFO 2 [logterm: 1, index: 4, vote: 0] rejected MsgVote from 3 [logterm: 1, index: 3] at term 2
+> 3 receiving messages
+  1->3 MsgApp Term:1 Log:1/3 Commit:3 Entries:[1/4 EntryConfChangeV2 v4]
+  INFO 3 [term: 2] ignored a MsgApp message with lower term from 1 [term: 1]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[1/4 EntryConfChangeV2 v4]
+  Responses:
+  1->1 MsgAppResp Term:1 Log:0/4
+  AppendThread->1 MsgStorageAppendResp Term:1 Log:1/4
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:3 Vote:3
+  Responses:
+  3->3 MsgVoteResp Term:2 Log:0/0
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:2 Commit:3
+  Messages:
+  1->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:3 Responses:[
+    1->3 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+    AppendThread->1 MsgStorageAppendResp Term:2 Log:1/4
+  ]
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:2 Commit:3
+  Entries:
+  1/4 EntryConfChangeV2 v4
+  Messages:
+  2->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:3 Entries:[1/4 EntryConfChangeV2 v4] Responses:[
+    2->1 MsgAppResp Term:1 Log:0/4
+    2->3 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+    AppendThread->2 MsgStorageAppendResp Term:2 Log:1/4
+  ]
+> 1 receiving messages
+  1->1 MsgAppResp Term:1 Log:0/4
+  INFO 1 [term: 2] ignored a MsgAppResp message with lower term from 1 [term: 1]
+  AppendThread->1 MsgStorageAppendResp Term:1 Log:1/4
+  INFO 1 [term: 2] ignored entry appends from a MsgStorageAppendResp message with lower term [term: 1]
+> 3 receiving messages
+  3->3 MsgVoteResp Term:2 Log:0/0
+  INFO 3 received MsgVoteResp from 3 at term 2
+  INFO 3 has received 1 MsgVoteResp votes and 0 vote rejections
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:3
+  Responses:
+  1->3 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+  AppendThread->1 MsgStorageAppendResp Term:2 Log:1/4
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:3 Entries:[1/4 EntryConfChangeV2 v4]
+  Responses:
+  2->1 MsgAppResp Term:1 Log:0/4
+  2->3 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+  AppendThread->2 MsgStorageAppendResp Term:2 Log:1/4
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:2 Log:1/4
+  2->1 MsgAppResp Term:1 Log:0/4
+  INFO 1 [term: 2] ignored a MsgAppResp message with lower term from 2 [term: 1]
+> 2 receiving messages
+  AppendThread->2 MsgStorageAppendResp Term:2 Log:1/4
+> 3 receiving messages
+  1->3 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+  INFO 3 received MsgVoteResp rejection from 1 at term 2
+  INFO 3 has received 1 MsgVoteResp votes and 1 vote rejections
+  2->3 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+  INFO 3 received MsgVoteResp rejection from 2 at term 2
+  INFO 3 has received 1 MsgVoteResp votes and 2 vote rejections
+  INFO 3 became follower at term 2
+> 3 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StateFollower
+
+raft-state
+----
+1: StateFollower (Voter) Term:2 Lead:0
+2: StateFollower (Voter) Term:2 Lead:0
+3: StateFollower (Voter) Term:2 Lead:0
+4: StateFollower (Non-Voter) Term:0 Lead:0

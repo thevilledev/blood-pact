@@ -1,0 +1,44 @@
+/// Port of etcd-io/raft v3.7.0 types.go.
+namespace pact
+
+/// Identifies one log entry by term and index.
+@derive(Copy, Eq)
+pub struct EntryId {
+    pub term: u64 = 0
+    pub index: u64 = 0
+}
+
+pub fn EntryId.of(e: pact.pb.Entry) -> EntryId { EntryId { term: e.term(), index: e.index() } }
+
+/// A run of consecutive entries that follows `prev`, sent by the leader of
+/// `term`.
+pub struct LogSlice {
+    pub term: u64 = 0
+    pub prev: EntryId = EntryId {}
+    pub entries: Vec<pact.pb.Entry> = []
+}
+
+pub fn LogSlice.last_index(s: LogSlice) -> u64 { s.prev.index + s.entries.len() }
+
+pub fn LogSlice.last_entry_id(s: LogSlice) -> EntryId {
+    let n = s.entries.len()
+    if n != 0 { return EntryId.of(s.entries[n - 1]) }
+    s.prev
+}
+
+/// Checks that the entries are consecutive, non-decreasing in term, and no
+/// newer than the leader term. Returns etcd's error text when they are not.
+pub fn LogSlice.valid(s: LogSlice) -> Option<str> {
+    let prev = s.prev
+    for e in s.entries {
+        let id = EntryId.of(e)
+        if id.term < prev.term || id.index != prev.index + 1 {
+            return .Some("leader term ${s.term}: entries {term:${prev.term} index:${prev.index}} and {term:${id.term} index:${id.index}} not consistent")
+        }
+        prev = id
+    }
+    if s.term < prev.term {
+        return .Some("leader term ${s.term}: entry {term:${prev.term} index:${prev.index}} has a newer term")
+    }
+    .None
+}

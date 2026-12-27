@@ -1,0 +1,159 @@
+/// On Blood's deterministic network simulator.
+///
+/// Only the runtime's network half can run there. The simulator's fibers
+/// exist under the VM engine alone, and the VM refuses a test that reaches
+/// the durable store: Blood's `kv`, on which `pact.store` is built, needs
+/// native execution ("host effects require native execution", toolchain
+/// 0.0.24). A whole node (loop, driver, store) over gRPC is therefore
+/// tested on real sockets (`live_tests.blood`) and, deterministically, on
+/// the in-process transport (`mem_tests.blood`). What is tested here is the
+/// piece that joins the network transport to the loop: the pump and the
+/// port's bell.
+namespace pact.runtime
+
+priv const SIM_PORT: u64 = 7300
+
+priv fn sim_address(id: u64) -> str { "127.0.0.1:${SIM_PORT + id}" }
+
+priv fn sim_net_config(id: u64, seed: u64) -> pact.net.Config {
+    let c = pact.net.Config.new(CLUSTER, id)
+    c.seed = seed
+    c.max_peers = 4
+    c.max_inbound = 8
+    c.connect_timeout_ms = 100
+    c.call_timeout_ms = 200
+    c.backoff_base_ms = 20
+    c.backoff_cap_ms = 80
+    c.poll_slice_ms = 500
+    c
+}
+
+priv fn sim_pass(ms: u64) needs { std.sim.ClockCtrl } {
+    pact.net.coop_sleep(ms * 1_000_000)
+}
+
+/// A heartbeat from `from` to `to`; `commit` tells messages apart.
+priv fn beat(from: u64, to: u64, commit: u64) -> pact.pb.Message {
+    pact.pb.Message { kind: .Some(.MsgHeartbeat), from: .Some(from), to: .Some(to), term: .Some(7), commit: .Some(commit) }
+}
+
+/// Sleeps on the port's bell, as the loop does, and takes what the pump
+/// brought, until `want` messages have been received or `budget_ms` has
+/// passed. Counts the wake-ups that brought something.
+priv fn sim_take(port: Port, mut got: Vec<pact.net.Event>, want: u64, budget_ms: u64, mut rings: u64) -> bool needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        let before: u64 = got.len()
+        let _ = port.events.drain(mut got)
+        if got.len() > before { rings += 1 }
+        let n: u64 = 0
+        for ev in got {
+            if ev is .Received { .. } { n += 1 }
+        }
+        if n >= want { return true }
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { return false }
+        port.wait(100_000_000)
+    }
+}
+
+priv fn commits(events: Vec<pact.net.Event>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ev in events {
+        if ev is .Received { msg } { out.push(msg.commit()) }
+    }
+    out
+}
+
+priv fn unreachable(events: Vec<pact.net.Event>, id: u64) -> u64 {
+    let n: u64 = 0
+    for ev in events {
+        if ev is .Unreachable { id: who } {
+            if who == id { n += 1 }
+        }
+    }
+    n
+}
+
+/// Two transports; node 2's events go through a pump to a port.
+priv fn sim_pump(seed: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl, std.sim.ClockCtrl }
+    fails { pact.net.ConfigError } {
+    let a = pact.net.GrpcTransport.new(sim_net_config(1, seed))?
+    defer a.close()
+    let b = pact.net.GrpcTransport.new(sim_net_config(2, seed))?
+    defer b.close()
+    let la = pact.net.listen(sim_address(1))?
+    defer la.close()
+    let lb = pact.net.listen(sim_address(2))?
+    defer lb.close()
+    pact.net.Transport.add_peer(a, 2, sim_address(2))
+    pact.net.Transport.add_peer(b, 1, sim_address(1))
+    let port = Port.new(4)
+    let log: Vec<str> = scope {
+        let log: Vec<str> = []
+        let ra = fork { a.run(la) }
+        let rb = fork { b.run(lb) }
+        let feed = fork { pump(b, port, 500) }
+        // 1. What node 1 sends arrives at the port in order, and the bell
+        //    wakes whoever sleeps on it.
+        let got: Vec<pact.net.Event> = []
+        let rings: u64 = 0
+        pact.net.Transport.send(a, [beat(1, 2, 1), beat(1, 2, 2), beat(1, 2, 3)])
+        expect(mut log, sim_take(port, mut got, 3, 2_000, mut rings), "the port got ${commits(got)}")
+        expect(mut log, commits(got) == [1, 2, 3], "out of order: ${commits(got)}")
+        expect(mut log, rings >= 1, "nothing was brought")
+        // The pump is the transport's only reader: nothing is left behind.
+        let direct: Vec<pact.net.Event> = []
+        expect(mut log, pact.net.Transport.poll(b, mut direct) == 0, "the transport still held ${direct.len()} events")
+
+        // 2. Node 1 can no longer be reached. The transport's report of it
+        //    comes through the pump like a message.
+        std.sim.NetCtrl.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.loopback((SIM_PORT + 1).to_u16()))
+        for round in 0u64..20 {
+            pact.net.Transport.send(b, [beat(2, 1, 100 + round)])
+            sim_pass(50)
+            let _ = port.events.drain(mut got)
+        }
+        expect(mut log, unreachable(got, 1) == 1, "unreachable came ${unreachable(got, 1)} times")
+        // The other direction has its own connection and still delivers.
+        pact.net.Transport.send(a, [beat(1, 2, 4)])
+        expect(mut log, sim_take(port, mut got, 4, 2_000, mut rings), "through the one-way cut the port got ${commits(got)}")
+
+        // 3. The cut ends; node 2 reaches node 1 again.
+        std.sim.NetCtrl.heal_both(std.sim.Endpoint.any(), std.sim.Endpoint.loopback((SIM_PORT + 1).to_u16()))
+        let at_a: Vec<pact.net.Event> = []
+        let reached: bool = false
+        for round in 0u64..40 {
+            if reached { break }
+            pact.net.Transport.send(b, [beat(2, 1, 200 + round)])
+            sim_pass(50)
+            let _ = pact.net.Transport.poll(a, mut at_a)
+            reached = commits(at_a).len() > 0
+        }
+        expect(mut log, reached, "node 1 was not reached after the heal")
+
+        // 4. The loop ends: the port is shut and the pump ends by itself,
+        //    within one of its waits.
+        let t0: u64 = std.sys.Clock.now()
+        abandon(port)
+        std.tasks.Task.join_ok(move feed)
+        let took: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+        expect(mut log, took <= 600, "the pump took ${took} ms to end")
+        a.stop()
+        b.stop()
+        std.tasks.Task.join_ok(move ra)
+        std.tasks.Task.join_ok(move rb)
+        log
+    }
+    port.close()
+    let open: u64 = std.sim.NetCtrl.open_socket_count()
+    expect(mut log, open == 2, "${open} sockets open at the end, the 2 listeners expected")
+    log
+}
+
+test "sim: the pump carries the network transport's events to the port, wakes the loop, and ends with it" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, pact.net.CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_pump(seed)?
+        assert told(wrong) == ""
+    }
+}

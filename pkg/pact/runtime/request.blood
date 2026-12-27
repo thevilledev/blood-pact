@@ -1,0 +1,328 @@
+/// How the rest of the process talks to the loop: requests, their answers,
+/// and the [[Port]] they travel through.
+///
+/// Every request gets exactly one [[Answer]], and never waits for ever: it
+/// carries a deadline, the loop answers `TimedOut` once the deadline has
+/// passed, and a caller that blocks in [[Ticket.wait]] gives up by itself a
+/// little later even if the loop is stuck.
+namespace pact.runtime
+
+/// A change of membership.
+pub enum Change {
+    /// Adds a voting member that listens at `address`. The new node is
+    /// started empty, with `Start.Join`; it may be started before or after.
+    AddVoter { id: u64, address: str }
+    /// Adds a member that receives the log but does not vote.
+    AddLearner { id: u64, address: str }
+    /// Makes learner `id` a voter. Its address stays.
+    Promote { id: u64 }
+    /// Removes member `id`.
+    Remove { id: u64 }
+    /// Member `id` now listens at `address`.
+    Update { id: u64, address: str }
+    /// Replaces voter `old` by a new voter `id` at `address`, in one joint
+    /// configuration change that is left automatically.
+    Replace { old: u64, id: u64, address: str }
+}
+
+/// What can be asked of a node.
+pub enum Request {
+    /// Replicate `data` and apply it to the state machine.
+    Propose { data: Vec<u8> }
+    Change(Change)
+    /// A linearizable read: `query` is answered by the state machine
+    /// (`Query.query`) once this node has applied everything that was
+    /// committed when the request arrived.
+    Read { query: Vec<u8> }
+    /// A read of this node's own state as it is now, without asking the
+    /// leader: `Query.query` at once, on any node, also one that has no
+    /// leader or was removed. The answer may be stale.
+    Peek { query: Vec<u8> }
+    /// Hand leadership to voter `to`.
+    Transfer { to: u64 }
+    Status
+    /// Take a snapshot of the state machine now and compact the log.
+    Snapshot
+    /// End the loop.
+    Stop
+}
+
+/// Why a request was turned down. Nothing was done in any of these cases.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The request queue is full.
+    Overloaded
+    /// The leader takes no proposals right now: it is handing leadership
+    /// over, or too much is uncommitted.
+    Busy
+    /// This node has been removed from the cluster.
+    Removed
+    /// The request makes no sense: an empty command, an address that is not
+    /// `host:port`, an id that is zero or was removed before, a member that
+    /// does not exist, a transfer to a node that is not a voter.
+    Invalid
+    /// The command is larger than `Config.max_command_bytes`.
+    TooLarge
+    /// The leader would not take the membership change: an earlier change
+    /// is not applied yet, or this one does not fit the configuration.
+    ChangeRefused
+}
+
+/// The one answer to a request. See `docs/runtime.md`, "The request
+/// contract", for what a caller may conclude from each.
+pub enum Answer {
+    /// The command or membership change is committed and was applied at
+    /// `index`. `result` is the state machine's answer to a command.
+    Applied { index: u64, term: u64, result: Vec<u8> }
+    /// The read was served with the state as of `index`.
+    Read { index: u64, result: Vec<u8> }
+    Status(Status)
+    /// A transfer, a snapshot or a stop was carried out.
+    Done
+    /// This node does not lead; nothing was proposed. `leader` and
+    /// `address` name the leader it knows, zero and empty if none.
+    NotLeader { leader: u64, address: str }
+    /// The proposal will never be applied: another entry was committed in
+    /// its place.
+    Lost
+    /// The proposal's fate is not known here and will not be. It may have
+    /// been applied or may still be.
+    Unknown
+    /// The deadline passed first. A write may still be applied.
+    TimedOut
+    /// The node is stopping; the request was not started.
+    ShuttingDown
+    Refused(Refusal)
+}
+
+/// Whether the request may have taken effect, or may still: true for
+/// `Unknown` and `TimedOut`, and for the answers that say it did.
+pub fn Answer.may_have_happened(a: Answer) -> bool {
+    match a {
+        .Applied { .. } | .Read { .. } | .Status(_) | .Done | .Unknown | .TimedOut => true,
+        .NotLeader { .. } | .Lost | .ShuttingDown | .Refused(_) => false,
+    }
+}
+
+/// A short name for the answer, for logs and tests.
+pub fn Answer.name(a: Answer) -> str {
+    match a {
+        .Applied { .. } => "applied",
+        .Read { .. } => "read",
+        .Status(_) => "status",
+        .Done => "done",
+        .NotLeader { .. } => "not-leader",
+        .Lost => "lost",
+        .Unknown => "unknown",
+        .TimedOut => "timed-out",
+        .ShuttingDown => "shutting-down",
+        .Refused(why) => "refused:$why",
+    }
+}
+
+/// One request on its way to the loop.
+priv linear struct Call {
+    request: Request
+    /// When the request times out: a reading of `std.sys.Clock.now`.
+    deadline: u64
+    reply: std.sync.Sink<Answer>
+}
+
+/// How far a node behind a port is from its end. [[serve]] moves through
+/// all four; a loop run by hand ([[Runtime.run]], [[Runtime.close]]) goes
+/// from `Serving` to `Answered` and, in `close`, to `Closed`.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// The loop runs, or has not started.
+    Serving,
+    /// The loop has ended and every request has its answer. Nothing new is
+    /// taken: callers read `ShuttingDown`.
+    Answered,
+    /// The transport has stopped as well: nothing is sent or received.
+    Offline,
+    /// The store is closed and its lock released: the directory may be
+    /// opened again.
+    Closed,
+}
+
+/// The way into a loop. One port serves one life of a runtime: make it
+/// before the loop starts, hand it to as many callers as needed (it may be
+/// borrowed across tasks), and [[Port.close]] it after the loop has ended.
+pub struct Port {
+    /// Requests waiting for the loop: the bounded queue.
+    priv calls: std.sync.Channel<Call>
+    /// Transport events moved here by a pump ([[pump]]).
+    priv events: std.sync.Channel<pact.net.Event>
+    /// Wakes the loop: holds at most one token.
+    priv bell: std.sync.Channel<u8>
+    /// How far the end of the loop has come: a [[Stage]] as a number.
+    priv shut: std.sync.Atomic<u32>
+    /// How long past its deadline a blocked caller waits for the loop's
+    /// answer before it answers `TimedOut` itself, in nanoseconds.
+    priv grace_ns: u64
+}
+
+/// A port whose queue holds at most `capacity` requests.
+pub fn Port.new(capacity: u64) -> Port {
+    Port {
+        calls: std.sync.Channel.new<Call>(std.num.max(capacity, 1)),
+        events: std.sync.Channel.unbounded<pact.net.Event>(),
+        bell: std.sync.Channel.new<u8>(1),
+        shut: std.sync.Atomic.new<u32>(0),
+        grace_ns: 2_000_000_000,
+    }
+}
+
+priv fn drop_call(move c: Call) {
+    let Call { request: _, deadline: _, reply } = move c
+    std.sync.Sink.release(move reply)
+}
+
+/// Frees the port. Requests still queued were never started: their callers
+/// read `ShuttingDown`.
+pub fn Port.close(move p: Port) {
+    let Port { calls, events, bell, shut: _, grace_ns: _ } = move p
+    std.sync.Channel.close_drain(move calls) { move c => drop_call(move c) }
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move bell)
+}
+
+/// Whether the loop behind this port has ended or is ending.
+pub fn Port.is_shut(p: Port) -> bool { p.shut.load(.SeqCst) != 0 }
+
+/// How far the node behind this port is from its end.
+pub fn Port.stage(p: Port) -> Stage {
+    match p.shut.load(.SeqCst) {
+        0 => .Serving,
+        1 => .Answered,
+        2 => .Offline,
+        _ => .Closed,
+    }
+}
+
+/// Moves the stage forward to `to`; it never goes back.
+priv fn reach(p: Port, to: u32) {
+    if p.shut.load(.SeqCst) < to { p.shut.store(to, .SeqCst) }
+}
+
+/// Requests queued and not yet taken by the loop.
+pub fn Port.queued(p: Port) -> u64 { p.calls.len() }
+
+/// Wakes the loop if it sleeps.
+pub fn Port.ring(p: Port) {
+    let _ = p.bell.try_send(1)
+}
+
+/// Sleeps until someone rings or `timeout_ns` have passed.
+pub fn Port.wait(p: Port, timeout_ns: u64) {
+    let _ = p.bell.recv_timeout(timeout_ns)
+}
+
+/// The claim on one request's answer. Linear: end it with [[Ticket.wait]]
+/// or [[Ticket.close]].
+pub linear struct Ticket {
+    priv reply: std.sync.Channel<Answer>
+    priv deadline: u64
+    priv grace_ns: u64
+}
+
+/// Queues `request` with `timeout_ms` to be answered in, and returns the
+/// claim on its answer. Never blocks. When the queue is full the ticket is
+/// answered `Refused(Overloaded)` at once, and `ShuttingDown` when the loop
+/// has ended.
+pub fn Port.submit(p: Port, move request: Request, timeout_ms: u64) -> Ticket needs { std.sys.Clock } {
+    p.submit_by(move request, std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000)))
+}
+
+/// [[Port.submit]] for a caller that cannot read the clock itself (a trait
+/// method, which can need no service): `deadline` is the reading of
+/// `std.sys.Clock.now` at which the request times out.
+pub fn Port.submit_by(p: Port, move request: Request, deadline: u64) -> Ticket {
+    let reply: std.sync.Channel<Answer> = std.sync.Channel.new<Answer>(1)
+    if p.is_shut() {
+        let _ = reply.try_send(Answer.ShuttingDown)
+        return Ticket { reply, deadline, grace_ns: p.grace_ns }
+    }
+    match move p.calls.try_send(Call { request, deadline, reply: reply.sink() }) {
+        .Ok(_) => p.ring(),
+        // The answer first: letting go of the call's end of the reply
+        // channel closes it.
+        .Err(.Full { item }) => {
+            let _ = reply.try_send(Answer.Refused(.Overloaded))
+            drop_call(move item)
+        },
+        .Err(.Closed { item }) => {
+            let _ = reply.try_send(Answer.ShuttingDown)
+            drop_call(move item)
+        },
+    }
+    Ticket { reply, deadline, grace_ns: p.grace_ns }
+}
+
+/// The answer, if it is there. A ticket gives its answer once: close it
+/// after `.Some`.
+pub fn Ticket.poll(t: Ticket) -> Option<Answer> {
+    let got: Result<Answer, std.sync.TryRecvError> = t.reply.try_recv()
+    if got is .Err(.Empty) { return .None }
+    // Closed and empty: the request was dropped unanswered, which only a
+    // port closed with requests still queued does.
+    .Some(got.ok() ?? Answer.ShuttingDown)
+}
+
+/// Gives the claim up. The request itself is not withdrawn.
+pub fn Ticket.close(move t: Ticket) {
+    let Ticket { reply, deadline: _, grace_ns: _ } = move t
+    std.sync.Channel.release(move reply)
+}
+
+/// Blocks until the answer is there. The loop answers `TimedOut` at the
+/// deadline; if it has not answered a grace period after that (it is stuck
+/// in a write, or gone), the caller stops waiting and reads `TimedOut` all
+/// the same.
+pub fn Ticket.wait(move t: Ticket) -> Answer needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let left: u64 = if t.deadline > now { t.deadline - now } else { 0 }
+    t.wait_for(left)
+}
+
+/// [[Ticket.wait]] for a caller that cannot read the clock: blocks until
+/// the answer is there, at most `left_ns` and the grace period.
+pub fn Ticket.wait_for(move t: Ticket, left_ns: u64) -> Answer {
+    let heard: Result<Answer, std.sync.RecvTimeoutError> = t.reply.recv_timeout(left_ns.saturating_add(t.grace_ns))
+    let late: bool = heard is .Err(.Timeout)
+    let got: Answer = heard.ok() ?? (if late { Answer.TimedOut } else { Answer.ShuttingDown })
+    t.close()
+    got
+}
+
+/// Submits `request` and waits for its answer.
+pub fn Port.call(p: Port, move request: Request, timeout_ms: u64) -> Answer needs { std.sys.Clock } {
+    let t = p.submit(move request, timeout_ms)
+    t.wait()
+}
+
+pub fn Port.propose(p: Port, data: [u8], timeout_ms: u64) -> Answer needs { std.sys.Clock } {
+    p.call(.Propose { data: data.to_vec() }, timeout_ms)
+}
+
+pub fn Port.read(p: Port, query: [u8], timeout_ms: u64) -> Answer needs { std.sys.Clock } {
+    p.call(.Read { query: query.to_vec() }, timeout_ms)
+}
+
+pub fn Port.change(p: Port, move change: Change, timeout_ms: u64) -> Answer needs { std.sys.Clock } {
+    p.call(.Change(change), timeout_ms)
+}
+
+/// The node's status, or `.None` if it did not answer in time or has
+/// stopped.
+pub fn Port.status(p: Port, timeout_ms: u64) -> Option<Status> needs { std.sys.Clock } {
+    match move p.call(.Status, timeout_ms) {
+        .Status(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Asks the loop to end. `Done` when it has taken the request.
+pub fn Port.stop(p: Port, timeout_ms: u64) -> Answer needs { std.sys.Clock } {
+    p.call(.Stop, timeout_ms)
+}

@@ -1,0 +1,2662 @@
+log-level none
+----
+ok
+
+add-nodes 3 voters=(2,3) learners=(1) index=3 async-storage-writes=true checkquorum=true step-down-on-removal=true
+----
+ok
+
+campaign 2
+----
+ok
+
+stabilize
+----
+ok
+
+log-level debug
+----
+ok
+
+add-nodes 1 checkquorum=true async-storage-writes=true step-down-on-removal=true
+----
+INFO 4 switched to configuration voters=()
+INFO 4 became follower at term 0
+INFO newRaft 4 [peers: [], term: 0, commit: 0, applied: 0, lastindex: 0, lastterm: 0]
+
+propose-conf-change 2 transition=explicit
+v4
+----
+ok
+
+deliver-msgs 2 1 type=MsgHeartbeatResp
+----
+no messages
+
+propose 2 prop_1
+----
+ok
+
+set-randomized-election-timeout 3 timeout=3
+----
+ok
+
+tick-election 3
+----
+INFO 3 is starting a new election at term 1
+INFO 3 became candidate at term 2
+INFO 3 [logterm: 1, index: 4] sent MsgVote request to 2 at term 2
+
+set-randomized-election-timeout 2 timeout=4
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+propose-conf-change 2 transition=auto
+v4 v1
+----
+INFO 2 ignoring conf change transition:ConfChangeTransitionAuto changes:{type:ConfChangeAddNode node_id:4} changes:{type:ConfChangeAddNode node_id:1} at config voters=(2 3) learners=(1): possible unapplied conf change at index 5 (applied to 4)
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/5 EntryConfChangeV2 v4
+  1/6 EntryNormal "prop_1"
+  1/7 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:1 Log:1/4 Commit:4 Entries:[1/5 EntryConfChangeV2 v4]
+  2->3 MsgApp Term:1 Log:1/4 Commit:4 Entries:[1/5 EntryConfChangeV2 v4]
+  2->1 MsgApp Term:1 Log:1/5 Commit:4 Entries:[1/6 EntryNormal "prop_1"]
+  2->3 MsgApp Term:1 Log:1/5 Commit:4 Entries:[1/6 EntryNormal "prop_1"]
+  2->1 MsgHeartbeat Term:1 Log:0/0 Commit:4
+  2->3 MsgHeartbeat Term:1 Log:0/0 Commit:4
+  2->1 MsgApp Term:1 Log:1/6 Commit:4 Entries:[1/7 EntryNormal ""]
+  2->3 MsgApp Term:1 Log:1/6 Commit:4 Entries:[1/7 EntryNormal ""]
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+  ] Responses:[
+    2->2 MsgAppResp Term:1 Log:0/5
+    2->2 MsgAppResp Term:1 Log:0/6
+    2->2 MsgAppResp Term:1 Log:0/7
+    AppendThread->2 MsgStorageAppendResp Term:1 Log:1/7
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:2 Vote:3 Commit:4
+  Messages:
+  3->2 MsgVote Term:2 Log:1/4
+  3->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:4 Vote:3 Responses:[
+    3->3 MsgVoteResp Term:2 Log:0/0
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:1 Log:1/4 Commit:4 Entries:[1/5 EntryConfChangeV2 v4]
+  2->1 MsgApp Term:1 Log:1/5 Commit:4 Entries:[1/6 EntryNormal "prop_1"]
+  2->1 MsgHeartbeat Term:1 Log:0/0 Commit:4
+  2->1 MsgApp Term:1 Log:1/6 Commit:4 Entries:[1/7 EntryNormal ""]
+> 2 receiving messages
+  3->2 MsgVote Term:2 Log:1/4
+  INFO 2 [logterm: 1, index: 7, vote: 2] ignored MsgVote from 3 [logterm: 1, index: 4] at term 1: lease is not expired (remaining ticks: 2)
+> 3 receiving messages
+  2->3 MsgApp Term:1 Log:1/4 Commit:4 Entries:[1/5 EntryConfChangeV2 v4]
+  2->3 MsgApp Term:1 Log:1/5 Commit:4 Entries:[1/6 EntryNormal "prop_1"]
+  2->3 MsgHeartbeat Term:1 Log:0/0 Commit:4
+  2->3 MsgApp Term:1 Log:1/6 Commit:4 Entries:[1/7 EntryNormal ""]
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+  ]
+  Responses:
+  2->2 MsgAppResp Term:1 Log:0/5
+  2->2 MsgAppResp Term:1 Log:0/6
+  2->2 MsgAppResp Term:1 Log:0/7
+  AppendThread->2 MsgStorageAppendResp Term:1 Log:1/7
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:4 Vote:3
+  Responses:
+  3->3 MsgVoteResp Term:2 Log:0/0
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/5 EntryConfChangeV2 v4
+  1/6 EntryNormal "prop_1"
+  1/7 EntryNormal ""
+  Messages:
+  1->2 MsgHeartbeatResp Term:1 Log:0/0
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+  ] Responses:[
+    1->2 MsgAppResp Term:1 Log:0/5
+    1->2 MsgAppResp Term:1 Log:0/6
+    1->2 MsgAppResp Term:1 Log:0/7
+    AppendThread->1 MsgStorageAppendResp Term:1 Log:1/7
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    3->2 MsgAppResp Term:2 Log:0/0
+    3->2 MsgAppResp Term:2 Log:0/0
+    3->2 MsgAppResp Term:2 Log:0/0
+    3->2 MsgAppResp Term:2 Log:0/0
+  ]
+> 2 receiving messages
+  2->2 MsgAppResp Term:1 Log:0/5
+  2->2 MsgAppResp Term:1 Log:0/6
+  2->2 MsgAppResp Term:1 Log:0/7
+  AppendThread->2 MsgStorageAppendResp Term:1 Log:1/7
+  1->2 MsgHeartbeatResp Term:1 Log:0/0
+> 3 receiving messages
+  3->3 MsgVoteResp Term:2 Log:0/0
+  INFO 3 received MsgVoteResp from 3 at term 2
+  INFO 3 has received 1 MsgVoteResp votes and 0 vote rejections
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+  ]
+  Responses:
+  1->2 MsgAppResp Term:1 Log:0/5
+  1->2 MsgAppResp Term:1 Log:0/6
+  1->2 MsgAppResp Term:1 Log:0/7
+  AppendThread->1 MsgStorageAppendResp Term:1 Log:1/7
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  3->2 MsgAppResp Term:2 Log:0/0
+  3->2 MsgAppResp Term:2 Log:0/0
+  3->2 MsgAppResp Term:2 Log:0/0
+  3->2 MsgAppResp Term:2 Log:0/0
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgApp Term:1 Log:1/7 Commit:4
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:1 Log:1/7
+  2->1 MsgApp Term:1 Log:1/7 Commit:4
+> 2 receiving messages
+  1->2 MsgAppResp Term:1 Log:0/5
+  1->2 MsgAppResp Term:1 Log:0/6
+  1->2 MsgAppResp Term:1 Log:0/7
+  3->2 MsgAppResp Term:2 Log:0/0
+  INFO 2 [term: 1] received a MsgAppResp message with higher term from 3 [term: 2]
+  INFO 2 became follower at term 2
+  3->2 MsgAppResp Term:2 Log:0/0
+  3->2 MsgAppResp Term:2 Log:0/0
+  3->2 MsgAppResp Term:2 Log:0/0
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    1->2 MsgAppResp Term:1 Log:0/7
+  ]
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:2 Commit:4
+  Messages:
+  2->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:4
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  1->2 MsgAppResp Term:1 Log:0/7
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:2 Log:0/0 Commit:4
+  Responses:
+> 2 receiving messages
+  1->2 MsgAppResp Term:1 Log:0/7
+  INFO 2 [term: 2] ignored a MsgAppResp message with lower term from 1 [term: 1]
+
+campaign 2
+----
+INFO 2 is starting a new election at term 2
+INFO 2 became candidate at term 3
+INFO 2 [logterm: 1, index: 7] sent MsgVote request to 3 at term 3
+
+stabilize 4 3 2
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:3 Vote:2 Commit:4
+  Messages:
+  2->3 MsgVote Term:3 Log:1/7
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:4 Vote:2 Responses:[
+    2->2 MsgVoteResp Term:3 Log:0/0
+  ]
+> 3 receiving messages
+  2->3 MsgVote Term:3 Log:1/7
+  INFO 3 [term: 2] received a MsgVote message with higher term from 2 [term: 3]
+  INFO 3 became follower at term 3
+  INFO 3 [logterm: 1, index: 4, vote: 0] cast MsgVote for 2 [logterm: 1, index: 7] at term 3
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:4 Vote:2
+  Responses:
+  2->2 MsgVoteResp Term:3 Log:0/0
+> 3 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:3 Vote:2 Commit:4
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:4 Vote:2 Responses:[
+    3->2 MsgVoteResp Term:3 Log:0/0
+  ]
+> 2 receiving messages
+  2->2 MsgVoteResp Term:3 Log:0/0
+  INFO 2 received MsgVoteResp from 2 at term 3
+  INFO 2 has received 1 MsgVoteResp votes and 0 vote rejections
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:4 Vote:2
+  Responses:
+  3->2 MsgVoteResp Term:3 Log:0/0
+> 2 receiving messages
+  3->2 MsgVoteResp Term:3 Log:0/0
+  INFO 2 received MsgVoteResp from 3 at term 3
+  INFO 2 has received 2 MsgVoteResp votes and 0 vote rejections
+  INFO 2 became leader at term 3
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateLeader
+  Entries:
+  3/8 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:3 Log:1/7 Commit:4 Entries:[3/8 EntryNormal ""]
+  2->3 MsgApp Term:3 Log:1/7 Commit:4 Entries:[3/8 EntryNormal ""]
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/8 EntryNormal ""] Responses:[
+    2->2 MsgAppResp Term:3 Log:0/8
+    AppendThread->2 MsgStorageAppendResp Term:3 Log:3/8
+  ]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:1/7 Commit:4 Entries:[3/8 EntryNormal ""]
+  DEBUG 3 [logterm: 0, index: 7] rejected MsgApp [logterm: 1, index: 7] from 2
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/8 EntryNormal ""]
+  Responses:
+  2->2 MsgAppResp Term:3 Log:0/8
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/8
+> 3 handling Ready
+  Ready MustSync=false:
+  Lead:2 State:StateFollower
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    3->2 MsgAppResp Term:3 Log:1/7 Rejected (Hint: 4)
+  ]
+> 2 receiving messages
+  2->2 MsgAppResp Term:3 Log:0/8
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/8
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  3->2 MsgAppResp Term:3 Log:1/7 Rejected (Hint: 4)
+> 2 receiving messages
+  3->2 MsgAppResp Term:3 Log:1/7 Rejected (Hint: 4)
+  DEBUG 2 received MsgAppResp(rejected, hint: (index 4, term 1)) from 3 for index 7
+  DEBUG 2 decreased progress of 3 to [StateProbe match=0 next=5]
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->3 MsgApp Term:3 Log:1/4 Commit:4 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:1/4 Commit:4 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/5 EntryConfChangeV2 v4
+  1/6 EntryNormal "prop_1"
+  1/7 EntryNormal ""
+  3/8 EntryNormal ""
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ] Responses:[
+    3->2 MsgAppResp Term:3 Log:0/8
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/8
+  ]
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/8
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/8
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/8
+> 2 receiving messages
+  3->2 MsgAppResp Term:3 Log:0/8
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:8
+  CommittedEntries:
+  1/5 EntryConfChangeV2 v4
+  1/6 EntryNormal "prop_1"
+  1/7 EntryNormal ""
+  3/8 EntryNormal ""
+  Messages:
+  2->3 MsgApp Term:3 Log:3/8 Commit:8
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:8 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      1/5 EntryConfChangeV2 v4
+      1/6 EntryNormal "prop_1"
+      1/7 EntryNormal ""
+      3/8 EntryNormal ""
+    ]
+  ]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/8 Commit:8
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:8 Vote:2
+  Responses:
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+  INFO 2 switched to configuration voters=(2 3 4)&&(2 3) learners=(1)
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:8
+  CommittedEntries:
+  1/5 EntryConfChangeV2 v4
+  1/6 EntryNormal "prop_1"
+  1/7 EntryNormal ""
+  3/8 EntryNormal ""
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:8 Vote:2 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/8
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      1/5 EntryConfChangeV2 v4
+      1/6 EntryNormal "prop_1"
+      1/7 EntryNormal ""
+      3/8 EntryNormal ""
+    ]
+  ]
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->4 MsgApp Term:3 Log:1/7 Commit:8 Entries:[3/8 EntryNormal ""]
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:1/7 Commit:8 Entries:[3/8 EntryNormal ""]
+  INFO 4 [term: 0] received a MsgApp message with higher term from 2 [term: 3]
+  INFO 4 became follower at term 3
+  DEBUG 4 [logterm: 0, index: 7] rejected MsgApp [logterm: 1, index: 7] from 2
+> 2 receiving messages
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:8 Vote:2
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/8
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+  INFO 3 switched to configuration voters=(2 3 4)&&(2 3) learners=(1)
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+> 4 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  HardState Term:3 Commit:0
+  Messages:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Responses:[
+    4->2 MsgAppResp Term:3 Log:0/7 Rejected (Hint: 0)
+  ]
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+> 2 receiving messages
+  3->2 MsgAppResp Term:3 Log:0/8
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/7 Rejected (Hint: 0)
+> 2 receiving messages
+  4->2 MsgAppResp Term:3 Log:0/7 Rejected (Hint: 0)
+  DEBUG 2 received MsgAppResp(rejected, hint: (index 0, term 0)) from 4 for index 7
+  DEBUG 2 decreased progress of 4 to [StateProbe match=0 next=1]
+  DEBUG 2 [firstindex: 4, commit: 8] sent snapshot[index: 8, term: 3] to 4 [StateProbe match=0 next=1]
+  DEBUG 2 paused sending replication messages to 4 [StateSnapshot match=0 next=9 paused pendingSnap=8]
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->4 MsgSnap Term:3 Log:0/0
+    Snapshot: Index:8 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+> 4 receiving messages
+  2->4 MsgSnap Term:3 Log:0/0
+    Snapshot: Index:8 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+  INFO log [committed=0, applied=0, applying=0, unstable.offset=1, unstable.offsetInProgress=1, len(unstable.Entries)=0] starts to restore snapshot [index: 8, term: 3]
+  INFO 4 switched to configuration voters=(2 3 4)&&(2 3) learners=(1)
+  INFO 4 [commit: 8, lastindex: 8, lastterm: 3] restored snapshot [index: 8, term: 3]
+  INFO 4 [commit: 8] restored snapshot [index: 8, term: 3]
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:8
+  Snapshot Index:8 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+  Messages:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:8
+    Snapshot: Index:8 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false Responses:[
+    4->2 MsgAppResp Term:3 Log:0/8
+    AppendThread->4 MsgStorageAppendResp Term:3 Log:0/0
+      Snapshot: Index:8 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+  ]
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:8
+    Snapshot: Index:8 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/8
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:0/0
+    Snapshot: Index:8 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+> 4 receiving messages
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:0/0
+    Snapshot: Index:8 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+> 2 receiving messages
+  4->2 MsgAppResp Term:3 Log:0/8
+  DEBUG 2 recovered from needing snapshot, resumed sending replication messages to 4 [StateSnapshot match=8 next=9 paused pendingSnap=8]
+
+stabilize
+----
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:1/7 Commit:4 Entries:[3/8 EntryNormal ""]
+  INFO 1 [term: 1] received a MsgApp message with higher term from 2 [term: 3]
+  INFO 1 became follower at term 3
+> 1 handling Ready
+  Ready MustSync=true:
+  HardState Term:3 Commit:4
+  Entries:
+  3/8 EntryNormal ""
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:4 Entries:[3/8 EntryNormal ""] Responses:[
+    1->2 MsgAppResp Term:3 Log:0/8
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/8
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:4 Entries:[3/8 EntryNormal ""]
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/8
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/8
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/8
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/8
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgApp Term:3 Log:3/8 Commit:8
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/8 Commit:8
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:8
+  CommittedEntries:
+  1/5 EntryConfChangeV2 v4
+  1/6 EntryNormal "prop_1"
+  1/7 EntryNormal ""
+  3/8 EntryNormal ""
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:8 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/8
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      1/5 EntryConfChangeV2 v4
+      1/6 EntryNormal "prop_1"
+      1/7 EntryNormal ""
+      3/8 EntryNormal ""
+    ]
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:8
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/8
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+  INFO 1 switched to configuration voters=(2 3 4)&&(2 3) learners=(1)
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    1/5 EntryConfChangeV2 v4
+    1/6 EntryNormal "prop_1"
+    1/7 EntryNormal ""
+    3/8 EntryNormal ""
+  ]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/8
+
+report-unreachable 2 3
+----
+DEBUG 2 failed to send message to 3 because it is unreachable [StateProbe match=8 next=9]
+
+propose 2 prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345
+----
+ok
+
+process-ready 2
+----
+Ready MustSync=true:
+Entries:
+3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+Messages:
+2->1 MsgApp Term:3 Log:3/8 Commit:8 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+2->3 MsgApp Term:3 Log:3/8 Commit:8 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+2->4 MsgApp Term:3 Log:3/8 Commit:8 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+  2->2 MsgAppResp Term:3 Log:0/9
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/9
+]
+
+stabilize
+----
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/8 Commit:8 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/8 Commit:8 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/8 Commit:8 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  2->2 MsgAppResp Term:3 Log:0/9
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/9
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    1->2 MsgAppResp Term:3 Log:0/9
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/9
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    3->2 MsgAppResp Term:3 Log:0/9
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/9
+  ]
+> 4 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    4->2 MsgAppResp Term:3 Log:0/9
+    AppendThread->4 MsgStorageAppendResp Term:3 Log:3/9
+  ]
+> 2 receiving messages
+  2->2 MsgAppResp Term:3 Log:0/9
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/9
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/9
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/9
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/9
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/9
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/9
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:3/9
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/9
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/9
+  3->2 MsgAppResp Term:3 Log:0/9
+  4->2 MsgAppResp Term:3 Log:0/9
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/9
+> 4 receiving messages
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:3/9
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:9
+  CommittedEntries:
+  3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/9 Commit:9
+  2->3 MsgApp Term:3 Log:3/9 Commit:9
+  2->4 MsgApp Term:3 Log:3/9 Commit:9
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:9 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/9 Commit:9
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/9 Commit:9
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/9 Commit:9
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:9 Vote:2
+  Responses:
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:9
+  CommittedEntries:
+  3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:9 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/9
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:9
+  CommittedEntries:
+  3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:9 Vote:2 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/9
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  ]
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:9
+  CommittedEntries:
+  3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:9 Responses:[
+    4->2 MsgAppResp Term:3 Log:0/9
+  ]
+  4->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  ]
+> 2 receiving messages
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:9
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/9
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:9 Vote:2
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/9
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:9
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/9
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 4 processing apply thread
+  Processing:
+  4->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/9
+  3->2 MsgAppResp Term:3 Log:0/9
+  4->2 MsgAppResp Term:3 Log:0/9
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 4 receiving messages
+  ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+
+send-snapshot 2 3
+----
+2->3 MsgSnap Term:3 Log:0/0
+  Snapshot: Index:9 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+
+propose 2 prop_3
+----
+ok
+
+propose 2 prop_4_efghijklmnopqrstuvwxyz01234
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/10 EntryNormal "prop_3"
+  3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/9 Commit:9 Entries:[3/10 EntryNormal "prop_3"]
+  2->3 MsgApp Term:3 Log:3/9 Commit:9 Entries:[3/10 EntryNormal "prop_3"]
+  2->4 MsgApp Term:3 Log:3/9 Commit:9 Entries:[3/10 EntryNormal "prop_3"]
+  2->1 MsgApp Term:3 Log:3/10 Commit:9 Entries:[3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"]
+  2->3 MsgApp Term:3 Log:3/10 Commit:9 Entries:[3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"]
+  2->4 MsgApp Term:3 Log:3/10 Commit:9 Entries:[3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"]
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ] Responses:[
+    2->2 MsgAppResp Term:3 Log:0/10
+    2->2 MsgAppResp Term:3 Log:0/11
+    AppendThread->2 MsgStorageAppendResp Term:3 Log:3/11
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/9 Commit:9 Entries:[3/10 EntryNormal "prop_3"]
+  2->1 MsgApp Term:3 Log:3/10 Commit:9 Entries:[3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"]
+> 3 receiving messages
+  2->3 MsgSnap Term:3 Log:0/0
+    Snapshot: Index:9 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[2 3] Learners:[1] LearnersNext:[] AutoLeave:false
+  INFO 3 [commit: 9] ignored snapshot [index: 9, term: 3]
+  2->3 MsgApp Term:3 Log:3/9 Commit:9 Entries:[3/10 EntryNormal "prop_3"]
+  2->3 MsgApp Term:3 Log:3/10 Commit:9 Entries:[3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"]
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/9 Commit:9 Entries:[3/10 EntryNormal "prop_3"]
+  2->4 MsgApp Term:3 Log:3/10 Commit:9 Entries:[3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"]
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+  Responses:
+  2->2 MsgAppResp Term:3 Log:0/10
+  2->2 MsgAppResp Term:3 Log:0/11
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/11
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/10 EntryNormal "prop_3"
+  3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ] Responses:[
+    1->2 MsgAppResp Term:3 Log:0/10
+    1->2 MsgAppResp Term:3 Log:0/11
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/11
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/10 EntryNormal "prop_3"
+  3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ] Responses:[
+    3->2 MsgAppResp Term:3 Log:0/9
+    3->2 MsgAppResp Term:3 Log:0/10
+    3->2 MsgAppResp Term:3 Log:0/11
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/11
+  ]
+> 4 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/10 EntryNormal "prop_3"
+  3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  Messages:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ] Responses:[
+    4->2 MsgAppResp Term:3 Log:0/10
+    4->2 MsgAppResp Term:3 Log:0/11
+    AppendThread->4 MsgStorageAppendResp Term:3 Log:3/11
+  ]
+> 2 receiving messages
+  2->2 MsgAppResp Term:3 Log:0/10
+  2->2 MsgAppResp Term:3 Log:0/11
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/11
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/10
+  1->2 MsgAppResp Term:3 Log:0/11
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/11
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/9
+  3->2 MsgAppResp Term:3 Log:0/10
+  3->2 MsgAppResp Term:3 Log:0/11
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/11
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/10
+  4->2 MsgAppResp Term:3 Log:0/11
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:3/11
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/11
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/10
+  1->2 MsgAppResp Term:3 Log:0/11
+  3->2 MsgAppResp Term:3 Log:0/9
+  3->2 MsgAppResp Term:3 Log:0/10
+  3->2 MsgAppResp Term:3 Log:0/11
+  4->2 MsgAppResp Term:3 Log:0/10
+  4->2 MsgAppResp Term:3 Log:0/11
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/11
+> 4 receiving messages
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:3/11
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:11
+  CommittedEntries:
+  3/10 EntryNormal "prop_3"
+  3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/11 Commit:10
+  2->3 MsgApp Term:3 Log:3/11 Commit:10
+  2->4 MsgApp Term:3 Log:3/11 Commit:10
+  2->1 MsgApp Term:3 Log:3/11 Commit:11
+  2->3 MsgApp Term:3 Log:3/11 Commit:11
+  2->4 MsgApp Term:3 Log:3/11 Commit:11
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:11 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/10 EntryNormal "prop_3"
+      3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+    ]
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/11 Commit:10
+  2->1 MsgApp Term:3 Log:3/11 Commit:11
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/11 Commit:10
+  2->3 MsgApp Term:3 Log:3/11 Commit:11
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/11 Commit:10
+  2->4 MsgApp Term:3 Log:3/11 Commit:11
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:11 Vote:2
+  Responses:
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:11
+  CommittedEntries:
+  3/10 EntryNormal "prop_3"
+  3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:11 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/11
+    1->2 MsgAppResp Term:3 Log:0/11
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/10 EntryNormal "prop_3"
+      3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+    ]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:11
+  CommittedEntries:
+  3/10 EntryNormal "prop_3"
+  3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:11 Vote:2 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/11
+    3->2 MsgAppResp Term:3 Log:0/11
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/10 EntryNormal "prop_3"
+      3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+    ]
+  ]
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:11
+  CommittedEntries:
+  3/10 EntryNormal "prop_3"
+  3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  Messages:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:11 Responses:[
+    4->2 MsgAppResp Term:3 Log:0/11
+    4->2 MsgAppResp Term:3 Log:0/11
+  ]
+  4->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ] Responses:[
+    ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/10 EntryNormal "prop_3"
+      3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+    ]
+  ]
+> 2 receiving messages
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:11
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/11
+  1->2 MsgAppResp Term:3 Log:0/11
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:11 Vote:2
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/11
+  3->2 MsgAppResp Term:3 Log:0/11
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:11
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/11
+  4->2 MsgAppResp Term:3 Log:0/11
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+> 4 processing apply thread
+  Processing:
+  4->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+  Responses:
+  ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/11
+  1->2 MsgAppResp Term:3 Log:0/11
+  3->2 MsgAppResp Term:3 Log:0/11
+  3->2 MsgAppResp Term:3 Log:0/11
+  4->2 MsgAppResp Term:3 Log:0/11
+  4->2 MsgAppResp Term:3 Log:0/11
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+> 4 receiving messages
+  ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/10 EntryNormal "prop_3"
+    3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+  ]
+
+propose 2 prop_5
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/12 EntryNormal "prop_5"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5"]
+  2->3 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5"]
+  2->4 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5"]
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"] Responses:[
+    2->2 MsgAppResp Term:3 Log:0/12
+    AppendThread->2 MsgStorageAppendResp Term:3 Log:3/12
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5"]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5"]
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5"]
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  Responses:
+  2->2 MsgAppResp Term:3 Log:0/12
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/12
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/12 EntryNormal "prop_5"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"] Responses:[
+    1->2 MsgAppResp Term:3 Log:0/12
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/12
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/12 EntryNormal "prop_5"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"] Responses:[
+    3->2 MsgAppResp Term:3 Log:0/12
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/12
+  ]
+> 4 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/12 EntryNormal "prop_5"
+  Messages:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"] Responses:[
+    4->2 MsgAppResp Term:3 Log:0/12
+    AppendThread->4 MsgStorageAppendResp Term:3 Log:3/12
+  ]
+> 2 receiving messages
+  2->2 MsgAppResp Term:3 Log:0/12
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/12
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/12
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/12
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/12
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/12
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/12
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:3/12
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/12
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/12
+  3->2 MsgAppResp Term:3 Log:0/12
+  4->2 MsgAppResp Term:3 Log:0/12
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/12
+> 4 receiving messages
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:3/12
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:12
+  CommittedEntries:
+  3/12 EntryNormal "prop_5"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/12 Commit:12
+  2->3 MsgApp Term:3 Log:3/12 Commit:12
+  2->4 MsgApp Term:3 Log:3/12 Commit:12
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:12 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/12 Commit:12
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/12 Commit:12
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/12 Commit:12
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:12 Vote:2
+  Responses:
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:12
+  CommittedEntries:
+  3/12 EntryNormal "prop_5"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:12 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/12
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:12
+  CommittedEntries:
+  3/12 EntryNormal "prop_5"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:12 Vote:2 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/12
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  ]
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:12
+  CommittedEntries:
+  3/12 EntryNormal "prop_5"
+  Messages:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:12 Responses:[
+    4->2 MsgAppResp Term:3 Log:0/12
+  ]
+  4->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"] Responses:[
+    ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  ]
+> 2 receiving messages
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:12
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/12
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:12 Vote:2
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/12
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:12
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/12
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+> 4 processing apply thread
+  Processing:
+  4->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+  Responses:
+  ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/12
+  3->2 MsgAppResp Term:3 Log:0/12
+  4->2 MsgAppResp Term:3 Log:0/12
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+> 4 receiving messages
+  ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/12 EntryNormal "prop_5"]
+
+process-ready 2
+----
+<empty Ready>
+
+status 2
+----
+1: StateReplicate match=12 next=13 learner
+2: StateReplicate match=12 next=13
+3: StateReplicate match=12 next=13
+4: StateReplicate match=12 next=13
+
+propose-conf-change 2
+----
+ok
+
+propose 1 prop_6
+----
+ok
+
+propose 1 prop_7
+----
+ok
+
+propose 2 prop_8
+----
+ok
+
+propose 2 prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde
+----
+ok
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:3 Lead:2
+2: StateLeader (Voter) Term:3 Lead:2
+3: StateFollower (Voter) Term:3 Lead:2
+4: StateFollower (Voter) Term:3 Lead:2
+
+propose-conf-change 2
+----
+INFO 2 ignoring conf change transition:ConfChangeTransitionAuto at config voters=(2 3 4)&&(2 3) learners=(1): possible unapplied conf change at index 13 (applied to 12)
+
+log-level info
+----
+ok
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:3 Lead:2
+2: StateLeader (Voter) Term:3 Lead:2
+3: StateFollower (Voter) Term:3 Lead:2
+4: StateFollower (Voter) Term:3 Lead:2
+
+log-level debug
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+stabilize 1 2 3
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_6"]
+  1->2 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_7"]
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/13 EntryConfChangeV2
+  3/14 EntryNormal "prop_8"
+  3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+  3/16 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:3 Log:3/12 Commit:12 Entries:[3/13 EntryConfChangeV2]
+  2->3 MsgApp Term:3 Log:3/12 Commit:12 Entries:[3/13 EntryConfChangeV2]
+  2->4 MsgApp Term:3 Log:3/12 Commit:12 Entries:[3/13 EntryConfChangeV2]
+  2->1 MsgApp Term:3 Log:3/13 Commit:12 Entries:[3/14 EntryNormal "prop_8"]
+  2->3 MsgApp Term:3 Log:3/13 Commit:12 Entries:[3/14 EntryNormal "prop_8"]
+  2->4 MsgApp Term:3 Log:3/13 Commit:12 Entries:[3/14 EntryNormal "prop_8"]
+  2->1 MsgApp Term:3 Log:3/14 Commit:12 Entries:[3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"]
+  2->3 MsgApp Term:3 Log:3/14 Commit:12 Entries:[3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"]
+  2->4 MsgApp Term:3 Log:3/14 Commit:12 Entries:[3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"]
+  2->1 MsgApp Term:3 Log:3/15 Commit:12 Entries:[3/16 EntryNormal ""]
+  2->3 MsgApp Term:3 Log:3/15 Commit:12 Entries:[3/16 EntryNormal ""]
+  2->4 MsgApp Term:3 Log:3/15 Commit:12 Entries:[3/16 EntryNormal ""]
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ] Responses:[
+    2->2 MsgAppResp Term:3 Log:0/13
+    2->2 MsgAppResp Term:3 Log:0/14
+    2->2 MsgAppResp Term:3 Log:0/15
+    2->2 MsgAppResp Term:3 Log:0/16
+    AppendThread->2 MsgStorageAppendResp Term:3 Log:3/16
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/12 Commit:12 Entries:[3/13 EntryConfChangeV2]
+  2->1 MsgApp Term:3 Log:3/13 Commit:12 Entries:[3/14 EntryNormal "prop_8"]
+  2->1 MsgApp Term:3 Log:3/14 Commit:12 Entries:[3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"]
+  2->1 MsgApp Term:3 Log:3/15 Commit:12 Entries:[3/16 EntryNormal ""]
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:12
+> 2 receiving messages
+  1->2 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_6"]
+  1->2 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_7"]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/12 Commit:12 Entries:[3/13 EntryConfChangeV2]
+  2->3 MsgApp Term:3 Log:3/13 Commit:12 Entries:[3/14 EntryNormal "prop_8"]
+  2->3 MsgApp Term:3 Log:3/14 Commit:12 Entries:[3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"]
+  2->3 MsgApp Term:3 Log:3/15 Commit:12 Entries:[3/16 EntryNormal ""]
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:12
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+  Responses:
+  2->2 MsgAppResp Term:3 Log:0/13
+  2->2 MsgAppResp Term:3 Log:0/14
+  2->2 MsgAppResp Term:3 Log:0/15
+  2->2 MsgAppResp Term:3 Log:0/16
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/16
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/13 EntryConfChangeV2
+  3/14 EntryNormal "prop_8"
+  3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+  3/16 EntryNormal ""
+  Messages:
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ] Responses:[
+    1->2 MsgAppResp Term:3 Log:0/13
+    1->2 MsgAppResp Term:3 Log:0/14
+    1->2 MsgAppResp Term:3 Log:0/15
+    1->2 MsgAppResp Term:3 Log:0/16
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/16
+  ]
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/17 EntryNormal "prop_6"
+  3/18 EntryNormal "prop_7"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/16 Commit:12 Entries:[3/17 EntryNormal "prop_6"]
+  2->3 MsgApp Term:3 Log:3/16 Commit:12 Entries:[3/17 EntryNormal "prop_6"]
+  2->4 MsgApp Term:3 Log:3/16 Commit:12 Entries:[3/17 EntryNormal "prop_6"]
+  2->1 MsgApp Term:3 Log:3/17 Commit:12 Entries:[3/18 EntryNormal "prop_7"]
+  2->3 MsgApp Term:3 Log:3/17 Commit:12 Entries:[3/18 EntryNormal "prop_7"]
+  2->4 MsgApp Term:3 Log:3/17 Commit:12 Entries:[3/18 EntryNormal "prop_7"]
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ] Responses:[
+    2->2 MsgAppResp Term:3 Log:0/17
+    2->2 MsgAppResp Term:3 Log:0/18
+    AppendThread->2 MsgStorageAppendResp Term:3 Log:3/18
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/13 EntryConfChangeV2
+  3/14 EntryNormal "prop_8"
+  3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+  3/16 EntryNormal ""
+  Messages:
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ] Responses:[
+    3->2 MsgAppResp Term:3 Log:0/13
+    3->2 MsgAppResp Term:3 Log:0/14
+    3->2 MsgAppResp Term:3 Log:0/15
+    3->2 MsgAppResp Term:3 Log:0/16
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/16
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/16 Commit:12 Entries:[3/17 EntryNormal "prop_6"]
+  2->1 MsgApp Term:3 Log:3/17 Commit:12 Entries:[3/18 EntryNormal "prop_7"]
+> 2 receiving messages
+  2->2 MsgAppResp Term:3 Log:0/13
+  2->2 MsgAppResp Term:3 Log:0/14
+  2->2 MsgAppResp Term:3 Log:0/15
+  2->2 MsgAppResp Term:3 Log:0/16
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/16
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/16 Commit:12 Entries:[3/17 EntryNormal "prop_6"]
+  2->3 MsgApp Term:3 Log:3/17 Commit:12 Entries:[3/18 EntryNormal "prop_7"]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/13
+  1->2 MsgAppResp Term:3 Log:0/14
+  1->2 MsgAppResp Term:3 Log:0/15
+  1->2 MsgAppResp Term:3 Log:0/16
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/16
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+  Responses:
+  2->2 MsgAppResp Term:3 Log:0/17
+  2->2 MsgAppResp Term:3 Log:0/18
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/18
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/13
+  3->2 MsgAppResp Term:3 Log:0/14
+  3->2 MsgAppResp Term:3 Log:0/15
+  3->2 MsgAppResp Term:3 Log:0/16
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/16
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/17 EntryNormal "prop_6"
+  3/18 EntryNormal "prop_7"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ] Responses:[
+    1->2 MsgAppResp Term:3 Log:0/17
+    1->2 MsgAppResp Term:3 Log:0/18
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/18
+  ]
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgApp Term:3 Log:3/18 Commit:12
+  2->3 MsgApp Term:3 Log:3/18 Commit:12
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/17 EntryNormal "prop_6"
+  3/18 EntryNormal "prop_7"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ] Responses:[
+    3->2 MsgAppResp Term:3 Log:0/17
+    3->2 MsgAppResp Term:3 Log:0/18
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/18
+  ]
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/16
+  2->1 MsgApp Term:3 Log:3/18 Commit:12
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/13
+  1->2 MsgAppResp Term:3 Log:0/14
+  1->2 MsgAppResp Term:3 Log:0/15
+  1->2 MsgAppResp Term:3 Log:0/16
+  2->2 MsgAppResp Term:3 Log:0/17
+  2->2 MsgAppResp Term:3 Log:0/18
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/18
+  3->2 MsgAppResp Term:3 Log:0/13
+  3->2 MsgAppResp Term:3 Log:0/14
+  3->2 MsgAppResp Term:3 Log:0/15
+  3->2 MsgAppResp Term:3 Log:0/16
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/16
+  2->3 MsgApp Term:3 Log:3/18 Commit:12
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/17
+  1->2 MsgAppResp Term:3 Log:0/18
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/18
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/17
+  3->2 MsgAppResp Term:3 Log:0/18
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/18
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/18
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/18
+  ]
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:16
+  CommittedEntries:
+  3/13 EntryConfChangeV2
+  3/14 EntryNormal "prop_8"
+  3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+  3/16 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:3 Log:3/18 Commit:13
+  2->3 MsgApp Term:3 Log:3/18 Commit:13
+  2->4 MsgApp Term:3 Log:3/18 Commit:13
+  2->1 MsgApp Term:3 Log:3/18 Commit:14
+  2->3 MsgApp Term:3 Log:3/18 Commit:14
+  2->4 MsgApp Term:3 Log:3/18 Commit:14
+  2->1 MsgApp Term:3 Log:3/18 Commit:15
+  2->3 MsgApp Term:3 Log:3/18 Commit:15
+  2->4 MsgApp Term:3 Log:3/18 Commit:15
+  2->1 MsgApp Term:3 Log:3/18 Commit:16
+  2->3 MsgApp Term:3 Log:3/18 Commit:16
+  2->4 MsgApp Term:3 Log:3/18 Commit:16
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:16 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/13 EntryConfChangeV2
+      3/14 EntryNormal "prop_8"
+      3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+      3/16 EntryNormal ""
+    ]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/18
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/18
+  ]
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/18
+  2->1 MsgApp Term:3 Log:3/18 Commit:13
+  2->1 MsgApp Term:3 Log:3/18 Commit:14
+  2->1 MsgApp Term:3 Log:3/18 Commit:15
+  2->1 MsgApp Term:3 Log:3/18 Commit:16
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/17
+  1->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/17
+  3->2 MsgAppResp Term:3 Log:0/18
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/18
+  2->3 MsgApp Term:3 Log:3/18 Commit:13
+  2->3 MsgApp Term:3 Log:3/18 Commit:14
+  2->3 MsgApp Term:3 Log:3/18 Commit:15
+  2->3 MsgApp Term:3 Log:3/18 Commit:16
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/18
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/18
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:16 Vote:2
+  Responses:
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/18
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/18
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+  INFO 2 switched to configuration voters=(2 3 4) learners=(1)
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:16
+  CommittedEntries:
+  3/13 EntryConfChangeV2
+  3/14 EntryNormal "prop_8"
+  3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+  3/16 EntryNormal ""
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:16 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/18
+    1->2 MsgAppResp Term:3 Log:0/18
+    1->2 MsgAppResp Term:3 Log:0/18
+    1->2 MsgAppResp Term:3 Log:0/18
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/13 EntryConfChangeV2
+      3/14 EntryNormal "prop_8"
+      3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+      3/16 EntryNormal ""
+    ]
+  ]
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:18
+  CommittedEntries:
+  3/17 EntryNormal "prop_6"
+  3/18 EntryNormal "prop_7"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/18 Commit:17
+  2->3 MsgApp Term:3 Log:3/18 Commit:17
+  2->4 MsgApp Term:3 Log:3/18 Commit:17
+  2->1 MsgApp Term:3 Log:3/18 Commit:18
+  2->3 MsgApp Term:3 Log:3/18 Commit:18
+  2->4 MsgApp Term:3 Log:3/18 Commit:18
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:18 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/17 EntryNormal "prop_6"
+      3/18 EntryNormal "prop_7"
+    ]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:16
+  CommittedEntries:
+  3/13 EntryConfChangeV2
+  3/14 EntryNormal "prop_8"
+  3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+  3/16 EntryNormal ""
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:16 Vote:2 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/18
+    3->2 MsgAppResp Term:3 Log:0/18
+    3->2 MsgAppResp Term:3 Log:0/18
+    3->2 MsgAppResp Term:3 Log:0/18
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/13 EntryConfChangeV2
+      3/14 EntryNormal "prop_8"
+      3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+      3/16 EntryNormal ""
+    ]
+  ]
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/18
+  INFO entry at index 18 missing from unstable log; ignoring
+  2->1 MsgApp Term:3 Log:3/18 Commit:17
+  2->1 MsgApp Term:3 Log:3/18 Commit:18
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/18
+  INFO entry at index 18 missing from unstable log; ignoring
+  2->3 MsgApp Term:3 Log:3/18 Commit:17
+  2->3 MsgApp Term:3 Log:3/18 Commit:18
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:16
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/18
+  1->2 MsgAppResp Term:3 Log:0/18
+  1->2 MsgAppResp Term:3 Log:0/18
+  1->2 MsgAppResp Term:3 Log:0/18
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:18 Vote:2
+  Responses:
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:16 Vote:2
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+  INFO 1 switched to configuration voters=(2 3 4) learners=(1)
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+  INFO 3 switched to configuration voters=(2 3 4) learners=(1)
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:18
+  CommittedEntries:
+  3/17 EntryNormal "prop_6"
+  3/18 EntryNormal "prop_7"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:18 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/18
+    1->2 MsgAppResp Term:3 Log:0/18
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/17 EntryNormal "prop_6"
+      3/18 EntryNormal "prop_7"
+    ]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:18
+  CommittedEntries:
+  3/17 EntryNormal "prop_6"
+  3/18 EntryNormal "prop_7"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:18 Vote:2 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/18
+    3->2 MsgAppResp Term:3 Log:0/18
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+      3/17 EntryNormal "prop_6"
+      3/18 EntryNormal "prop_7"
+    ]
+  ]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/18
+  1->2 MsgAppResp Term:3 Log:0/18
+  1->2 MsgAppResp Term:3 Log:0/18
+  1->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/13 EntryConfChangeV2
+    3/14 EntryNormal "prop_8"
+    3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+    3/16 EntryNormal ""
+  ]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:18
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/18
+  1->2 MsgAppResp Term:3 Log:0/18
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:18 Vote:2
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/18
+  1->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+  3->2 MsgAppResp Term:3 Log:0/18
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[
+    3/17 EntryNormal "prop_6"
+    3/18 EntryNormal "prop_7"
+  ]
+
+deliver-msgs drop=(4)
+----
+dropped: 2->4 MsgApp Term:3 Log:3/12 Commit:12 Entries:[3/13 EntryConfChangeV2]
+dropped: 2->4 MsgApp Term:3 Log:3/13 Commit:12 Entries:[3/14 EntryNormal "prop_8"]
+dropped: 2->4 MsgApp Term:3 Log:3/14 Commit:12 Entries:[3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"]
+dropped: 2->4 MsgApp Term:3 Log:3/15 Commit:12 Entries:[3/16 EntryNormal ""]
+dropped: 2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+dropped: 2->4 MsgApp Term:3 Log:3/16 Commit:12 Entries:[3/17 EntryNormal "prop_6"]
+dropped: 2->4 MsgApp Term:3 Log:3/17 Commit:12 Entries:[3/18 EntryNormal "prop_7"]
+dropped: 2->4 MsgApp Term:3 Log:3/18 Commit:13
+dropped: 2->4 MsgApp Term:3 Log:3/18 Commit:14
+dropped: 2->4 MsgApp Term:3 Log:3/18 Commit:15
+dropped: 2->4 MsgApp Term:3 Log:3/18 Commit:16
+dropped: 2->4 MsgApp Term:3 Log:3/18 Commit:17
+dropped: 2->4 MsgApp Term:3 Log:3/18 Commit:18
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+stabilize 1 2 3
+----
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:18
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:18
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+> 1 receiving messages
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:18
+> 3 receiving messages
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:18
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+> 3 handling Ready
+  Ready MustSync=false:
+  Messages:
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+> 2 receiving messages
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+
+deliver-msgs drop=(4)
+----
+dropped: 2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+
+propose 2 prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345
+----
+ok
+
+stabilize 1 2 3
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/18 Commit:18 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  2->3 MsgApp Term:3 Log:3/18 Commit:18 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  2->4 MsgApp Term:3 Log:3/18 Commit:18 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    2->2 MsgAppResp Term:3 Log:0/19
+    AppendThread->2 MsgStorageAppendResp Term:3 Log:3/19
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/18 Commit:18 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/18 Commit:18 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  2->2 MsgAppResp Term:3 Log:0/19
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/19
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    1->2 MsgAppResp Term:3 Log:0/19
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/19
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    3->2 MsgAppResp Term:3 Log:0/19
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/19
+  ]
+> 2 receiving messages
+  2->2 MsgAppResp Term:3 Log:0/19
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/19
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/19
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/19
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/19
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/19
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/19
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/19
+  3->2 MsgAppResp Term:3 Log:0/19
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/19
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:19
+  CommittedEntries:
+  3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/19 Commit:19
+  2->3 MsgApp Term:3 Log:3/19 Commit:19
+  2->4 MsgApp Term:3 Log:3/19 Commit:19
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:19 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/19 Commit:19
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/19 Commit:19
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:19 Vote:2
+  Responses:
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:19
+  CommittedEntries:
+  3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:19 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/19
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:19
+  CommittedEntries:
+  3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:19 Vote:2 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/19
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  ]
+> 2 receiving messages
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:19
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/19
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:19 Vote:2
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/19
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/19
+  3->2 MsgAppResp Term:3 Log:0/19
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+
+deliver-msgs drop=(4)
+----
+dropped: 2->4 MsgApp Term:3 Log:3/18 Commit:18 Entries:[3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"]
+dropped: 2->4 MsgApp Term:3 Log:3/19 Commit:19
+
+compact 2 19
+----
+log is empty: first index=20, last index=19
+
+set-randomized-election-timeout 2 timeout=4
+----
+ok
+
+tick-election 2
+----
+ok
+
+propose 2 prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"
+  Messages:
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->1 MsgApp Term:3 Log:3/19 Commit:19 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  2->3 MsgApp Term:3 Log:3/19 Commit:19 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  2->4 MsgApp Term:3 Log:3/19 Commit:19 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"] Responses:[
+    2->2 MsgAppResp Term:3 Log:0/20
+    AppendThread->2 MsgStorageAppendResp Term:3 Log:3/20
+  ]
+> 1 receiving messages
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->1 MsgApp Term:3 Log:3/19 Commit:19 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 3 receiving messages
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:19
+  2->3 MsgApp Term:3 Log:3/19 Commit:19 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 4 receiving messages
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:12
+  2->4 MsgApp Term:3 Log:3/19 Commit:19 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  DEBUG 4 [logterm: 0, index: 19] rejected MsgApp [logterm: 3, index: 19] from 2
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  Responses:
+  2->2 MsgAppResp Term:3 Log:0/20
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/20
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"
+  Messages:
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"] Responses:[
+    1->2 MsgAppResp Term:3 Log:0/20
+    AppendThread->1 MsgStorageAppendResp Term:3 Log:3/20
+  ]
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"
+  Messages:
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"] Responses:[
+    3->2 MsgAppResp Term:3 Log:0/20
+    AppendThread->3 MsgStorageAppendResp Term:3 Log:3/20
+  ]
+> 4 handling Ready
+  Ready MustSync=false:
+  Messages:
+  4->2 MsgHeartbeatResp Term:3 Log:0/0
+  4->2 MsgHeartbeatResp Term:3 Log:0/0
+  4->2 MsgHeartbeatResp Term:3 Log:0/0
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    4->2 MsgAppResp Term:3 Log:3/19 Rejected (Hint: 12)
+  ]
+> 2 receiving messages
+  2->2 MsgAppResp Term:3 Log:0/20
+  AppendThread->2 MsgStorageAppendResp Term:3 Log:3/20
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  1->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+  3->2 MsgHeartbeatResp Term:3 Log:0/0
+  4->2 MsgHeartbeatResp Term:3 Log:0/0
+  4->2 MsgHeartbeatResp Term:3 Log:0/0
+  4->2 MsgHeartbeatResp Term:3 Log:0/0
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/20
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/20
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/20
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/20
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  4->2 MsgAppResp Term:3 Log:3/19 Rejected (Hint: 12)
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgApp Term:3 Log:3/20 Commit:19
+  2->1 MsgApp Term:3 Log:3/20 Commit:19
+  2->1 MsgApp Term:3 Log:3/20 Commit:19
+  2->3 MsgApp Term:3 Log:3/20 Commit:19
+  2->3 MsgApp Term:3 Log:3/20 Commit:19
+  2->3 MsgApp Term:3 Log:3/20 Commit:19
+  2->4 MsgApp Term:3 Log:3/20 Commit:19
+  2->4 MsgApp Term:3 Log:3/20 Commit:19
+  2->4 MsgApp Term:3 Log:3/20 Commit:19
+> 1 receiving messages
+  AppendThread->1 MsgStorageAppendResp Term:3 Log:3/20
+  2->1 MsgApp Term:3 Log:3/20 Commit:19
+  2->1 MsgApp Term:3 Log:3/20 Commit:19
+  2->1 MsgApp Term:3 Log:3/20 Commit:19
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/20
+  3->2 MsgAppResp Term:3 Log:0/20
+  4->2 MsgAppResp Term:3 Log:3/19 Rejected (Hint: 12)
+  DEBUG 2 received MsgAppResp(rejected, hint: (index 12, term 3)) from 4 for index 19
+  DEBUG 2 decreased progress of 4 to [StateReplicate match=12 next=13 inflight=8]
+  DEBUG 2 [firstindex: 20, commit: 20] sent snapshot[index: 19, term: 3] to 4 [StateProbe match=12 next=13]
+  DEBUG 2 paused sending replication messages to 4 [StateSnapshot match=12 next=20 paused pendingSnap=19]
+> 3 receiving messages
+  AppendThread->3 MsgStorageAppendResp Term:3 Log:3/20
+  2->3 MsgApp Term:3 Log:3/20 Commit:19
+  2->3 MsgApp Term:3 Log:3/20 Commit:19
+  2->3 MsgApp Term:3 Log:3/20 Commit:19
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/20 Commit:19
+  DEBUG 4 [logterm: 0, index: 20] rejected MsgApp [logterm: 3, index: 20] from 2
+  2->4 MsgApp Term:3 Log:3/20 Commit:19
+  DEBUG 4 [logterm: 0, index: 20] rejected MsgApp [logterm: 3, index: 20] from 2
+  2->4 MsgApp Term:3 Log:3/20 Commit:19
+  DEBUG 4 [logterm: 0, index: 20] rejected MsgApp [logterm: 3, index: 20] from 2
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/20
+    1->2 MsgAppResp Term:3 Log:0/20
+    1->2 MsgAppResp Term:3 Log:0/20
+  ]
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:20
+  CommittedEntries:
+  3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/20 Commit:20
+  2->3 MsgApp Term:3 Log:3/20 Commit:20
+  2->4 MsgApp Term:3 Log:3/20 Commit:20
+  2->4 MsgSnap Term:3 Log:0/0
+    Snapshot: Index:19 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[] Learners:[1] LearnersNext:[] AutoLeave:false
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:20 Vote:2
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"] Responses:[
+    ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  Messages:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/20
+    3->2 MsgAppResp Term:3 Log:0/20
+    3->2 MsgAppResp Term:3 Log:0/20
+  ]
+> 4 handling Ready
+  Ready MustSync=false:
+  Messages:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0 Responses:[
+    4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+    4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+    4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/20 Commit:20
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/20 Commit:20
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/20 Commit:20
+  DEBUG 4 [logterm: 0, index: 20] rejected MsgApp [logterm: 3, index: 20] from 2
+  2->4 MsgSnap Term:3 Log:0/0
+    Snapshot: Index:19 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[] Learners:[1] LearnersNext:[] AutoLeave:false
+  INFO log [committed=12, applied=12, applying=12, unstable.offset=13, unstable.offsetInProgress=13, len(unstable.Entries)=0] starts to restore snapshot [index: 19, term: 3]
+  INFO 4 switched to configuration voters=(2 3 4) learners=(1)
+  INFO 4 [commit: 19, lastindex: 19, lastterm: 3] restored snapshot [index: 19, term: 3]
+  INFO 4 [commit: 19] restored snapshot [index: 19, term: 3]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/20
+  1->2 MsgAppResp Term:3 Log:0/20
+  1->2 MsgAppResp Term:3 Log:0/20
+> 2 processing append thread
+  Processing:
+  2->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:20 Vote:2
+  Responses:
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/20
+  3->2 MsgAppResp Term:3 Log:0/20
+  3->2 MsgAppResp Term:3 Log:0/20
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:0 Log:0/0
+  Responses:
+  4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+  4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+  4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+> 2 processing apply thread
+  Processing:
+  2->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  Responses:
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:20
+  CommittedEntries:
+  3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"
+  Messages:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:20 Responses:[
+    1->2 MsgAppResp Term:3 Log:0/20
+  ]
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"] Responses:[
+    ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  ]
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:20
+  CommittedEntries:
+  3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"
+  Messages:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:20 Vote:2 Responses:[
+    3->2 MsgAppResp Term:3 Log:0/20
+  ]
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"] Responses:[
+    ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  ]
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Commit:19
+  Snapshot Index:19 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[] Learners:[1] LearnersNext:[] AutoLeave:false
+  Messages:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:19
+    Snapshot: Index:19 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[] Learners:[1] LearnersNext:[] AutoLeave:false Responses:[
+    4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+    4->2 MsgAppResp Term:3 Log:0/19
+    AppendThread->4 MsgStorageAppendResp Term:3 Log:0/0
+      Snapshot: Index:19 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[] Learners:[1] LearnersNext:[] AutoLeave:false
+  ]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/20
+  1->2 MsgAppResp Term:3 Log:0/20
+  1->2 MsgAppResp Term:3 Log:0/20
+  3->2 MsgAppResp Term:3 Log:0/20
+  3->2 MsgAppResp Term:3 Log:0/20
+  3->2 MsgAppResp Term:3 Log:0/20
+  4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+  DEBUG 2 received MsgAppResp(rejected, hint: (index 12, term 3)) from 4 for index 20
+  4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+  DEBUG 2 received MsgAppResp(rejected, hint: (index 12, term 3)) from 4 for index 20
+  4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+  DEBUG 2 received MsgAppResp(rejected, hint: (index 12, term 3)) from 4 for index 20
+  ApplyThread->2 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 1 processing append thread
+  Processing:
+  1->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:20
+  Responses:
+  1->2 MsgAppResp Term:3 Log:0/20
+> 3 processing append thread
+  Processing:
+  3->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:20 Vote:2
+  Responses:
+  3->2 MsgAppResp Term:3 Log:0/20
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:19
+    Snapshot: Index:19 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[] Learners:[1] LearnersNext:[] AutoLeave:false
+  Responses:
+  4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+  4->2 MsgAppResp Term:3 Log:0/19
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:0/0
+    Snapshot: Index:19 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[] Learners:[1] LearnersNext:[] AutoLeave:false
+> 1 processing apply thread
+  Processing:
+  1->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  Responses:
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 3 processing apply thread
+  Processing:
+  3->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  Responses:
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 1 receiving messages
+  ApplyThread->1 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/20
+  3->2 MsgAppResp Term:3 Log:0/20
+  4->2 MsgAppResp Term:3 Log:3/20 Rejected (Hint: 12)
+  DEBUG 2 received MsgAppResp(rejected, hint: (index 12, term 3)) from 4 for index 20
+  4->2 MsgAppResp Term:3 Log:0/19
+  DEBUG 2 recovered from needing snapshot, resumed sending replication messages to 4 [StateSnapshot match=19 next=20 paused pendingSnap=19]
+> 3 receiving messages
+  ApplyThread->3 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 4 receiving messages
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:0/0
+    Snapshot: Index:19 Term:3 ConfState:Voters:[2 3 4] VotersOutgoing:[] Learners:[1] LearnersNext:[] AutoLeave:false
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->4 MsgApp Term:3 Log:3/19 Commit:20 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/19 Commit:20 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 4 handling Ready
+  Ready MustSync=true:
+  HardState Term:3 Commit:20
+  Entries:
+  3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"
+  Messages:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:20 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"] Responses:[
+    4->2 MsgAppResp Term:3 Log:0/20
+    AppendThread->4 MsgStorageAppendResp Term:3 Log:3/20
+  ]
+> 4 processing append thread
+  Processing:
+  4->AppendThread MsgStorageAppend Term:3 Log:0/0 Commit:20 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  Responses:
+  4->2 MsgAppResp Term:3 Log:0/20
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:3/20
+> 2 receiving messages
+  4->2 MsgAppResp Term:3 Log:0/20
+> 4 receiving messages
+  AppendThread->4 MsgStorageAppendResp Term:3 Log:3/20
+> 4 handling Ready
+  Ready MustSync=false:
+  CommittedEntries:
+  3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"
+  Messages:
+  4->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"] Responses:[
+    ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  ]
+> 4 processing apply thread
+  Processing:
+  4->ApplyThread MsgStorageApply Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+  Responses:
+  ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+> 4 receiving messages
+  ApplyThread->4 MsgStorageApplyResp Term:0 Log:0/0 Entries:[3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"]
+
+raft-state
+----
+1: StateFollower (Non-Voter) Term:3 Lead:2
+2: StateLeader (Voter) Term:3 Lead:2
+3: StateFollower (Voter) Term:3 Lead:2
+4: StateFollower (Voter) Term:3 Lead:2
+
+raft-log 1
+----
+1/4 EntryNormal ""
+1/5 EntryConfChangeV2 v4
+1/6 EntryNormal "prop_1"
+1/7 EntryNormal ""
+3/8 EntryNormal ""
+3/9 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+3/10 EntryNormal "prop_3"
+3/11 EntryNormal "prop_4_efghijklmnopqrstuvwxyz01234"
+3/12 EntryNormal "prop_5"
+3/13 EntryConfChangeV2
+3/14 EntryNormal "prop_8"
+3/15 EntryNormal "prop_9_jklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcde"
+3/16 EntryNormal ""
+3/17 EntryNormal "prop_6"
+3/18 EntryNormal "prop_7"
+3/19 EntryNormal "prop_10_klmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345"
+3/20 EntryNormal "prop_11_lmnopqrstuvwxyz0123456789abcdefghijklmnopqrstu"

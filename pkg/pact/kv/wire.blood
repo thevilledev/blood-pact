@@ -1,0 +1,502 @@
+/// The bytes of the store: how commands, their results, queries and
+/// snapshots are laid out. Everything is big-endian; a byte string is its
+/// length in four bytes and then the bytes. Decoding fails closed: bytes
+/// that are not what they should be are refused, never guessed at.
+namespace pact.kv
+
+/// Bytes that are not what they were expected to be.
+pub struct Bad {}
+
+/// The version of the command and snapshot formats. A node refuses a
+/// command or a snapshot of another version.
+pub const FORMAT: u8 = 1
+
+priv fn put_bytes(mut out: Vec<u8>, b: [u8]) {
+    out.push_u32_be(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn put_bool(mut out: Vec<u8>, b: bool) {
+    out.push(if b { 1 } else { 0 })
+}
+
+priv fn take_u8(data: [u8], mut at: u64) -> u8 fails { Bad } {
+    if at + 1 > data.len() { fail Bad {} }
+    let v: u8 = data[at]
+    at += 1
+    v
+}
+
+priv fn take_bool(data: [u8], mut at: u64) -> bool fails { Bad } {
+    match take_u8(data, mut at)? {
+        0 => false,
+        1 => true,
+        _ => fail Bad {},
+    }
+}
+
+priv fn take_u32(data: [u8], mut at: u64) -> u64 fails { Bad } {
+    if at + 4 > data.len() { fail Bad {} }
+    let v: u64 = std.bytes.load_u32_be(data, at).to_u64()
+    at += 4
+    v
+}
+
+priv fn take_u64(data: [u8], mut at: u64) -> u64 fails { Bad } {
+    if at + 8 > data.len() { fail Bad {} }
+    let v: u64 = std.bytes.load_u64_be(data, at)
+    at += 8
+    v
+}
+
+priv fn take_bytes(data: [u8], mut at: u64) -> Vec<u8> fails { Bad } {
+    let n: u64 = take_u32(data, mut at)?
+    if at + n > data.len() { fail Bad {} }
+    let v: Vec<u8> = data[at..at + n].to_vec()
+    at += n
+    v
+}
+
+priv fn take_str(data: [u8], mut at: u64) -> str fails { Bad } {
+    let b: Vec<u8> = take_bytes(data, mut at)?
+    try { std.text.from_utf8(b)? } catch { _ => fail Bad {} }
+}
+
+/// What a comparison of [[Command.Cas]] looks at.
+@derive(Copy, Eq, Show)
+pub enum Test {
+    /// The key's version; zero is "the key does not exist".
+    Version,
+    /// The key exists and has this value.
+    Value,
+    /// The key's mod revision; zero is "the key does not exist".
+    ModRevision,
+}
+
+/// A command of the replicated log. `session` and `seq` are zero for a
+/// write outside any session.
+@derive(Eq)
+pub enum Command {
+    OpenSession
+    CloseSession { session: u64 }
+    Put { session: u64, seq: u64, key: Vec<u8>, value: Vec<u8> }
+    Delete { session: u64, seq: u64, key: Vec<u8> }
+    Cas { session: u64, seq: u64, key: Vec<u8>, compare: Test, version: u64, expect: Vec<u8>, revision: u64, value: Vec<u8>, delete: bool }
+    /// Member `id` serves clients at `address`.
+    SetClientAddress { id: u64, address: str }
+}
+
+priv const TAG_OPEN: u8 = 1
+priv const TAG_CLOSE: u8 = 2
+priv const TAG_PUT: u8 = 3
+priv const TAG_DELETE: u8 = 4
+priv const TAG_CAS: u8 = 5
+priv const TAG_CLIENT_ADDRESS: u8 = 6
+
+pub fn Command.encode(c: Command) -> Vec<u8> {
+    let out: Vec<u8> = [FORMAT]
+    match c {
+        .OpenSession => out.push(TAG_OPEN),
+        .CloseSession { session } => {
+            out.push(TAG_CLOSE)
+            out.push_u64_be(session)
+        },
+        .Put { session, seq, key, value } => {
+            out.push(TAG_PUT)
+            out.push_u64_be(session)
+            out.push_u64_be(seq)
+            put_bytes(mut out, key)
+            put_bytes(mut out, value)
+        },
+        .Delete { session, seq, key } => {
+            out.push(TAG_DELETE)
+            out.push_u64_be(session)
+            out.push_u64_be(seq)
+            put_bytes(mut out, key)
+        },
+        .Cas { session, seq, key, compare, version, expect, revision, value, delete } => {
+            out.push(TAG_CAS)
+            out.push_u64_be(session)
+            out.push_u64_be(seq)
+            put_bytes(mut out, key)
+            out.push(match compare {
+                .Version => 0,
+                .Value => 1,
+                .ModRevision => 2,
+            })
+            out.push_u64_be(version)
+            put_bytes(mut out, expect)
+            out.push_u64_be(revision)
+            put_bytes(mut out, value)
+            put_bool(mut out, delete)
+        },
+        .SetClientAddress { id, address } => {
+            out.push(TAG_CLIENT_ADDRESS)
+            out.push_u64_be(id)
+            put_bytes(mut out, std.bytes.of_str(address))
+        },
+    }
+    out
+}
+
+/// Reads [[Command.encode]]'s bytes, which must be all of `data`.
+pub fn Command.decode(data: [u8]) -> Command fails { Bad } {
+    let at: u64 = 0
+    if take_u8(data, mut at)? != FORMAT { fail Bad {} }
+    let tag: u8 = take_u8(data, mut at)?
+    let c: Command = if tag == TAG_OPEN {
+        Command.OpenSession
+    } else if tag == TAG_CLOSE {
+        Command.CloseSession { session: take_u64(data, mut at)? }
+    } else if tag == TAG_PUT {
+        let session: u64 = take_u64(data, mut at)?
+        let seq: u64 = take_u64(data, mut at)?
+        let key: Vec<u8> = take_bytes(data, mut at)?
+        let value: Vec<u8> = take_bytes(data, mut at)?
+        Command.Put { session, seq, key, value }
+    } else if tag == TAG_DELETE {
+        let session: u64 = take_u64(data, mut at)?
+        let seq: u64 = take_u64(data, mut at)?
+        let key: Vec<u8> = take_bytes(data, mut at)?
+        Command.Delete { session, seq, key }
+    } else if tag == TAG_CAS {
+        let session: u64 = take_u64(data, mut at)?
+        let seq: u64 = take_u64(data, mut at)?
+        let key: Vec<u8> = take_bytes(data, mut at)?
+        let compare: Test = match take_u8(data, mut at)? {
+            0 => Test.Version,
+            1 => Test.Value,
+            2 => Test.ModRevision,
+            _ => fail Bad {},
+        }
+        let version: u64 = take_u64(data, mut at)?
+        let expect: Vec<u8> = take_bytes(data, mut at)?
+        let revision: u64 = take_u64(data, mut at)?
+        let value: Vec<u8> = take_bytes(data, mut at)?
+        let delete: bool = take_bool(data, mut at)?
+        Command.Cas { session, seq, key, compare, version, expect, revision, value, delete }
+    } else if tag == TAG_CLIENT_ADDRESS {
+        let id: u64 = take_u64(data, mut at)?
+        let address: str = take_str(data, mut at)?
+        Command.SetClientAddress { id, address }
+    } else {
+        fail Bad {}
+    }
+    if at != data.len() { fail Bad {} }
+    c
+}
+
+/// How the state machine answered a command.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// Carried out.
+    Done,
+    /// The command's session does not exist. Not carried out.
+    NoSession,
+    /// The session has seen a higher sequence number. Not carried out.
+    Stale,
+    /// Not a command of this format, or one that breaks a rule the server
+    /// checks before it proposes (an empty key). Not carried out.
+    Invalid,
+    /// A key or a value over the limit. Not carried out.
+    TooLarge,
+    /// The store is full. Not carried out.
+    Full,
+}
+
+/// The state machine's answer to a command: 34 bytes. What `flag`, `a` and
+/// `b` mean depends on the command:
+///
+/// | Command | `flag` | `a` | `b` |
+/// | --- | --- | --- | --- |
+/// | `OpenSession` | | the session's id | |
+/// | `CloseSession` | the session existed | | |
+/// | `Put` | | the key's new version | |
+/// | `Delete` | the key existed | | |
+/// | `Cas` | the comparison held | the key's version afterwards | its mod revision afterwards |
+/// | `SetClientAddress` | the member exists | | |
+///
+/// `index` and `term` are those of the entry that carried the command out:
+/// for a repeated command of a session, the first one.
+@derive(Copy, Eq)
+pub struct Outcome {
+    pub verdict: Verdict
+    pub index: u64
+    pub term: u64
+    pub flag: bool = false
+    pub a: u64 = 0
+    pub b: u64 = 0
+}
+
+pub fn Outcome.encode(o: Outcome) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(34)
+    out.push(match o.verdict {
+        .Done => 0,
+        .NoSession => 1,
+        .Stale => 2,
+        .Invalid => 3,
+        .TooLarge => 4,
+        .Full => 5,
+    })
+    out.push_u64_be(o.index)
+    out.push_u64_be(o.term)
+    put_bool(mut out, o.flag)
+    out.push_u64_be(o.a)
+    out.push_u64_be(o.b)
+    out
+}
+
+pub fn Outcome.decode(data: [u8]) -> Outcome fails { Bad } {
+    let at: u64 = 0
+    let verdict: Verdict = match take_u8(data, mut at)? {
+        0 => Verdict.Done,
+        1 => Verdict.NoSession,
+        2 => Verdict.Stale,
+        3 => Verdict.Invalid,
+        4 => Verdict.TooLarge,
+        5 => Verdict.Full,
+        _ => fail Bad {},
+    }
+    let index: u64 = take_u64(data, mut at)?
+    let term: u64 = take_u64(data, mut at)?
+    let flag: bool = take_bool(data, mut at)?
+    let a: u64 = take_u64(data, mut at)?
+    let b: u64 = take_u64(data, mut at)?
+    if at != data.len() { fail Bad {} }
+    Outcome { verdict, index, term, flag, a, b }
+}
+
+/// A read of the state. Answered by [[Store.read]] as a [[Reading]].
+@derive(Eq)
+pub enum Question {
+    Get { key: Vec<u8> }
+    /// Keys from `start` (empty: the first) up to but not including `end`
+    /// (empty: no end) that begin with `prefix`, at most `limit`.
+    Range { start: Vec<u8>, end: Vec<u8>, prefix: Vec<u8>, limit: u64, keys_only: bool }
+    Members
+    /// Where member `id` serves clients.
+    ClientAddress { id: u64 }
+    /// How much the store holds.
+    Size
+    /// A checksum of the whole state.
+    Digest
+}
+
+priv const ASK_GET: u8 = 1
+priv const ASK_RANGE: u8 = 2
+priv const ASK_MEMBERS: u8 = 3
+priv const ASK_CLIENT_ADDRESS: u8 = 4
+priv const ASK_SIZE: u8 = 5
+priv const ASK_DIGEST: u8 = 6
+
+pub fn Question.encode(q: Question) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match q {
+        .Get { key } => {
+            out.push(ASK_GET)
+            put_bytes(mut out, key)
+        },
+        .Range { start, end, prefix, limit, keys_only } => {
+            out.push(ASK_RANGE)
+            put_bytes(mut out, start)
+            put_bytes(mut out, end)
+            put_bytes(mut out, prefix)
+            out.push_u64_be(limit)
+            put_bool(mut out, keys_only)
+        },
+        .Members => out.push(ASK_MEMBERS),
+        .ClientAddress { id } => {
+            out.push(ASK_CLIENT_ADDRESS)
+            out.push_u64_be(id)
+        },
+        .Size => out.push(ASK_SIZE),
+        .Digest => out.push(ASK_DIGEST),
+    }
+    out
+}
+
+pub fn Question.decode(data: [u8]) -> Question fails { Bad } {
+    let at: u64 = 0
+    let tag: u8 = take_u8(data, mut at)?
+    let q: Question = if tag == ASK_GET {
+        Question.Get { key: take_bytes(data, mut at)? }
+    } else if tag == ASK_RANGE {
+        let start: Vec<u8> = take_bytes(data, mut at)?
+        let end: Vec<u8> = take_bytes(data, mut at)?
+        let prefix: Vec<u8> = take_bytes(data, mut at)?
+        let limit: u64 = take_u64(data, mut at)?
+        let keys_only: bool = take_bool(data, mut at)?
+        Question.Range { start, end, prefix, limit, keys_only }
+    } else if tag == ASK_MEMBERS {
+        Question.Members
+    } else if tag == ASK_CLIENT_ADDRESS {
+        Question.ClientAddress { id: take_u64(data, mut at)? }
+    } else if tag == ASK_SIZE {
+        Question.Size
+    } else if tag == ASK_DIGEST {
+        Question.Digest
+    } else {
+        fail Bad {}
+    }
+    if at != data.len() { fail Bad {} }
+    q
+}
+
+/// One key as the store holds it.
+@derive(Eq)
+pub struct Pair {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+    pub version: u64
+    pub create_revision: u64
+    pub mod_revision: u64
+}
+
+/// One member as the store knows it.
+@derive(Eq)
+pub struct MemberInfo {
+    pub id: u64
+    /// Where its Raft transport listens.
+    pub peer: str
+    /// Where it serves clients; empty until someone has said.
+    pub client: str
+    pub learner: bool
+}
+
+/// What a [[Question]] was answered with.
+@derive(Eq)
+pub enum Found {
+    Get(Option<Pair>)
+    /// `more`: the range holds more than was returned, from key `next` on.
+    Range { pairs: Vec<Pair>, more: bool, next: Vec<u8> }
+    Members(Vec<MemberInfo>)
+    ClientAddress(str)
+    Size { keys: u64, bytes: u64, sessions: u64 }
+    Digest(u64)
+    /// The question was not one.
+    Invalid
+}
+
+/// The answer to a [[Question]]: what was found, and the entry the state
+/// that was read ends with.
+@derive(Eq)
+pub struct Reading {
+    pub index: u64
+    pub term: u64
+    pub found: Found
+}
+
+priv fn put_pair(mut out: Vec<u8>, p: Pair) {
+    put_bytes(mut out, p.key)
+    put_bytes(mut out, p.value)
+    out.push_u64_be(p.version)
+    out.push_u64_be(p.create_revision)
+    out.push_u64_be(p.mod_revision)
+}
+
+priv fn take_pair(data: [u8], mut at: u64) -> Pair fails { Bad } {
+    let key: Vec<u8> = take_bytes(data, mut at)?
+    let value: Vec<u8> = take_bytes(data, mut at)?
+    let version: u64 = take_u64(data, mut at)?
+    let create_revision: u64 = take_u64(data, mut at)?
+    let mod_revision: u64 = take_u64(data, mut at)?
+    Pair { key, value, version, create_revision, mod_revision }
+}
+
+priv fn put_member(mut out: Vec<u8>, m: MemberInfo) {
+    out.push_u64_be(m.id)
+    put_bytes(mut out, std.bytes.of_str(m.peer))
+    put_bytes(mut out, std.bytes.of_str(m.client))
+    put_bool(mut out, m.learner)
+}
+
+priv fn take_member(data: [u8], mut at: u64) -> MemberInfo fails { Bad } {
+    let id: u64 = take_u64(data, mut at)?
+    let peer: str = take_str(data, mut at)?
+    let client: str = take_str(data, mut at)?
+    let learner: bool = take_bool(data, mut at)?
+    MemberInfo { id, peer, client, learner }
+}
+
+pub fn Reading.encode(a: Reading) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(a.index)
+    out.push_u64_be(a.term)
+    match a.found {
+        .Get(got) => {
+            out.push(ASK_GET)
+            match got {
+                .Some(p) => {
+                    out.push(1)
+                    put_pair(mut out, p)
+                },
+                .None => out.push(0),
+            }
+        },
+        .Range { pairs, more, next } => {
+            out.push(ASK_RANGE)
+            put_bool(mut out, more)
+            put_bytes(mut out, next)
+            out.push_u32_be(pairs.len().to_u32())
+            for p in pairs { put_pair(mut out, p) }
+        },
+        .Members(members) => {
+            out.push(ASK_MEMBERS)
+            out.push_u32_be(members.len().to_u32())
+            for m in members { put_member(mut out, m) }
+        },
+        .ClientAddress(address) => {
+            out.push(ASK_CLIENT_ADDRESS)
+            put_bytes(mut out, std.bytes.of_str(address))
+        },
+        .Size { keys, bytes, sessions } => {
+            out.push(ASK_SIZE)
+            out.push_u64_be(keys)
+            out.push_u64_be(bytes)
+            out.push_u64_be(sessions)
+        },
+        .Digest(sum) => {
+            out.push(ASK_DIGEST)
+            out.push_u64_be(sum)
+        },
+        .Invalid => out.push(0),
+    }
+    out
+}
+
+pub fn Reading.decode(data: [u8]) -> Reading fails { Bad } {
+    let at: u64 = 0
+    let index: u64 = take_u64(data, mut at)?
+    let term: u64 = take_u64(data, mut at)?
+    let tag: u8 = take_u8(data, mut at)?
+    let found: Found = if tag == ASK_GET {
+        if take_bool(data, mut at)? { Found.Get(.Some(take_pair(data, mut at)?)) } else { Found.Get(.None) }
+    } else if tag == ASK_RANGE {
+        let more: bool = take_bool(data, mut at)?
+        let next: Vec<u8> = take_bytes(data, mut at)?
+        let n: u64 = take_u32(data, mut at)?
+        let pairs: Vec<Pair> = []
+        for _ in 0..n { pairs.push(take_pair(data, mut at)?) }
+        Found.Range { pairs, more, next }
+    } else if tag == ASK_MEMBERS {
+        let n: u64 = take_u32(data, mut at)?
+        let members: Vec<MemberInfo> = []
+        for _ in 0..n { members.push(take_member(data, mut at)?) }
+        Found.Members(members)
+    } else if tag == ASK_CLIENT_ADDRESS {
+        Found.ClientAddress(take_str(data, mut at)?)
+    } else if tag == ASK_SIZE {
+        let keys: u64 = take_u64(data, mut at)?
+        let bytes: u64 = take_u64(data, mut at)?
+        let sessions: u64 = take_u64(data, mut at)?
+        Found.Size { keys, bytes, sessions }
+    } else if tag == ASK_DIGEST {
+        Found.Digest(take_u64(data, mut at)?)
+    } else if tag == 0 {
+        Found.Invalid
+    } else {
+        fail Bad {}
+    }
+    if at != data.len() { fail Bad {} }
+    Reading { index, term, found }
+}

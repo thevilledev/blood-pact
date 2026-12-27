@@ -1,0 +1,70 @@
+namespace pact.pactd
+
+priv fn bad(args: [str]) -> str {
+    match (try parse(args)) {
+        .Ok(_) => "",
+        .Err(BadFlags { message }) => message,
+    }
+}
+
+test "flags: a first member: its addresses come from the list" {
+    let f = parse(["--id", "2", "--data-dir", "/var/lib/pactd", "--initial-cluster", "1=10.0.0.1:2380/10.0.0.1:2379, 2=10.0.0.2:2380/10.0.0.2:2379,3=10.0.0.3:2380/10.0.0.3:2379"])?
+    assert f.mode is .Run
+    assert f.id == 2 && f.data_dir == "/var/lib/pactd"
+    assert f.listen_peer == "10.0.0.2:2380" && f.listen_client == "10.0.0.2:2379" && f.advertise_client == "10.0.0.2:2379"
+    // Pre-vote and check-quorum are on unless turned off.
+    assert f.pre_vote && f.check_quorum
+    match f.start() {
+        .New { members } => {
+            assert members.len() == 3
+            assert members[0].id == 1 && members[0].address == "10.0.0.1:2380"
+            assert members[2].id == 3 && members[2].address == "10.0.0.3:2380"
+        },
+        _ => assert false,
+    }
+    // Every first member's client address is known to this node.
+    let c = f.clients()
+    assert c.len() == 3
+    assert c[0].id == 2 && c[0].address == "10.0.0.2:2379"
+    let cfg = f.config(7)
+    assert cfg.runtime.id == 2 && cfg.runtime.cluster_id == 1 && cfg.runtime.pre_vote && cfg.runtime.check_quorum
+    assert cfg.runtime.tick_ms == 100 && cfg.runtime.election_ticks == 10 && cfg.runtime.heartbeat_ticks == 1
+}
+
+test "flags: a joining node, a restarting node, and every option" {
+    let j = parse(["--id=4", "--data-dir=d4", "--join=1=h1:2380,2=h2:2380", "--listen-peer=0.0.0.0:2380", "--listen-client", "0.0.0.0:2379", "--advertise-client", "h4:2379",
+        "--cluster-id", "77", "--tick-ms", "50", "--election-ticks", "20", "--heartbeat-ticks", "2", "--snapshot-every", "500", "--keep-entries", "100",
+        "--no-pre-vote", "--no-check-quorum", "--max-connections", "9", "--request-timeout-ms", "1234", "--log-level", "warn"])?
+    assert j.start() is .Join { .. }
+    assert j.listen_peer == "0.0.0.0:2380" && j.listen_client == "0.0.0.0:2379" && j.advertise_client == "h4:2379"
+    assert j.cluster_id == 77 && j.tick_ms == 50 && j.election_ticks == 20 && j.heartbeat_ticks == 2
+    assert j.snapshot_every == 500 && j.keep_entries == 100 && !j.pre_vote && !j.check_quorum
+    assert j.max_connections == 9 && j.request_timeout_ms == 1234 && j.log_level == pact.LogLevel.Warn
+    assert j.clients().len() == 1
+    // Neither list: a restart on the data directory, on the loopback.
+    let r = parse(["--id", "1", "--data-dir", "d1"])?
+    assert r.start() is .Restart
+    assert r.listen_peer == "127.0.0.1:2380" && r.listen_client == "127.0.0.1:2379"
+    assert parse(["--version"])?.mode is .Version
+    assert parse(["--help"])?.mode is .Help
+}
+
+test "flags: what is refused, and why" {
+    assert bad([]) == "--id is needed, and not 0"
+    assert bad(["--id", "1"]) == "--data-dir is needed"
+    assert bad(["--id", "0", "--data-dir", "d"]) == "--id is needed, and not 0"
+    assert bad(["--id", "x", "--data-dir", "d"]) == "--id: 'x' is not a number"
+    assert bad(["--id", "1", "--data-dir"]) == "--data-dir needs a value"
+    assert bad(["--id", "1", "--data-dir", "d", "--frobnicate", "1"]) == "unknown option --frobnicate"
+    assert bad(["--id", "1", "--data-dir", "d", "--frobnicate"]) == "unknown option --frobnicate"
+    assert bad(["--id", "1", "--data-dir", "d", "--initial-cluster", "2=h:1/h:2"]) == "--initial-cluster does not list this node, 1"
+    assert bad(["--id", "1", "--data-dir", "d", "--initial-cluster", "1=h:1/h:2", "--join", "2=h:3"]) == "--initial-cluster and --join exclude each other"
+    assert bad(["--id", "1", "--data-dir", "d", "--join", "1=h:3"]) == "--join lists this node, 1: it names the members that exist already"
+    assert bad(["--id", "1", "--data-dir", "d", "--initial-cluster", "1=h:1,1=h:2"]) == "--initial-cluster: member 1 is listed twice"
+    assert bad(["--id", "1", "--data-dir", "d", "--initial-cluster", "1=nowhere"]) == "--initial-cluster: 'nowhere' is not host:port"
+    assert bad(["--id", "1", "--data-dir", "d", "--initial-cluster", "0=h:1"]) == "--initial-cluster: a member's id must not be 0"
+    assert bad(["--id", "1", "--data-dir", "d", "--election-ticks", "1"]) == "--election-ticks must be greater than --heartbeat-ticks"
+    assert bad(["--id", "1", "--data-dir", "d", "--tick-ms", "0"]) == "--tick-ms must be between 1 and 60000"
+    assert bad(["--id", "1", "--data-dir", "d", "--log-level", "loud"]) == "--log-level: 'loud' is not debug, info, warn or error"
+    assert bad(["--id", "1", "--data-dir", "d", "--listen-client", "nope"]) == "--listen-client: 'nope' is not host:port"
+}

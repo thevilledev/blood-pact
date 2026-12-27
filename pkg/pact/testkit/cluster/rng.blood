@@ -1,0 +1,32 @@
+/// The simulation's randomness: one seeded generator per run.
+namespace pact.testkit.cluster
+
+/// SplitMix64. Every choice of a run is drawn from one of these, so a seed
+/// names a run exactly.
+@derive(Copy)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(0x1234567) } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E3779B97F4A7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// A number in `0..n`; zero when `n` is zero.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    r.next() % n
+}
+
+/// A number in `lo..=hi`.
+pub fn Rng.span(mut r: Rng, lo: u64, hi: u64) -> u64 { lo + r.below(hi - lo + 1) }
+
+/// True `num` times in `den`.
+pub fn Rng.chance(mut r: Rng, num: u64, den: u64) -> bool { r.below(den) < num }

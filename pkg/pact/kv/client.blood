@@ -1,0 +1,270 @@
+/// The client's logic: sessions, retries and redirects, without any I/O.
+///
+/// A [[Client]] turns one operation into attempts: which member to send
+/// what, what to make of each reply or broken connection, when to try
+/// again and where, and what to tell the caller in the end. The caller
+/// carries the attempts: the gRPC client over a connection, the simulation
+/// by handing them to its nodes.
+///
+/// What the caller learns ([[Ending]]) is one of three things, and for a
+/// write they mean:
+///
+/// - `Done`: the write was carried out, exactly once, however many
+///   attempts it took. The reply is the state machine's answer to that
+///   one time.
+/// - `Failed`: the write was not carried out and no attempt of it is left
+///   that could be.
+/// - `Unknown`: the write may have been carried out once, or not at all,
+///   and if not it may still be until its session ends. Never twice.
+namespace pact.kv
+
+pub struct ClientOptions {
+    /// Where members serve clients, as `host:port`. Tried in turn.
+    pub endpoints: Vec<str>
+    /// The time one operation may take, all attempts together.
+    pub timeout_ms: u64 = 10_000
+    /// The time one attempt may take.
+    pub attempt_ms: u64 = 3_000
+    /// The pause before the second attempt at a member that could not
+    /// serve; doubled each time up to `max_backoff_ms`.
+    pub backoff_ms: u64 = 50
+    pub max_backoff_ms: u64 = 1_000
+    /// Writes go through a session, which is opened when the first one is
+    /// made. Without, a write is tried once and its outcome may be unknown.
+    pub sessions: bool = true
+}
+
+/// How an operation ended.
+pub enum Ending {
+    Done(Reply)
+    /// Not carried out. The fault is the last reason.
+    Failed(Fault)
+    /// A write whose outcome is not known. The fault is the last reason.
+    Unknown(Fault)
+}
+
+/// What the carrier reports of an attempt.
+pub enum Heard {
+    /// Nothing yet: the operation begins.
+    Nothing
+    Reply(Reply)
+    /// The member could not be reached at all: the request was not sent.
+    Unreached(str)
+    /// The request was sent, or may have been, and no reply came: the
+    /// connection broke or the attempt's time ran out.
+    Broken(str)
+}
+
+/// What the carrier does next.
+pub enum Move {
+    /// Wait `after_ms`, then send `call` to the member at `to` and wait for
+    /// the reply at most `timeout_ms`.
+    Send { to: str, call: Call, after_ms: u64, timeout_ms: u64 }
+    End(Ending)
+}
+
+/// Counters, for tests and for the curious.
+@derive(Copy, Eq)
+pub struct ClientStats {
+    pub operations: u64 = 0
+    pub attempts: u64 = 0
+    pub redirects: u64 = 0
+    /// Attempts made again after one that may have been carried out.
+    pub retries_after_maybe: u64 = 0
+    pub sessions_opened: u64 = 0
+}
+
+pub struct Client {
+    pub options: ClientOptions
+    /// The endpoint in turn.
+    priv at: u64 = 0
+    /// Where the last redirect pointed; tried before the endpoints.
+    priv leader: str = ""
+    priv session: u64 = 0
+    priv seq: u64 = 0
+    pub stats: ClientStats = ClientStats {}
+}
+
+/// One operation under way.
+pub struct Operation {
+    priv call: Call
+    /// When the operation gives up: a reading of the caller's clock, in
+    /// nanoseconds.
+    priv deadline: u64
+    /// A session is being opened for the write.
+    priv opening: bool = false
+    /// An attempt was made that may have been carried out.
+    priv maybe: bool = false
+    priv pause_ms: u64 = 0
+    /// Redirects followed in a row without a pause.
+    priv hops: u64 = 0
+    /// Sessions opened for this operation because the one before was gone.
+    priv reopened: u64 = 0
+    /// The client gave the write its session.
+    priv managed: bool = false
+    priv last: Option<Fault> = .None
+}
+
+pub fn Client.new(move options: ClientOptions) -> Client { Client { options: move options } }
+
+/// The session the client holds; zero if none.
+pub fn Client.session(c: Client) -> u64 { c.session }
+
+/// Forgets the session, for a caller that has closed it.
+pub fn Client.forget_session(mut c: Client) { c.session = 0 }
+
+/// The member the next attempt goes to.
+pub fn Client.target(c: Client) -> str {
+    if c.leader.len() > 0 { return c.leader.clone() }
+    if c.options.endpoints.len() == 0 { return "" }
+    c.options.endpoints[c.at % c.options.endpoints.len()].clone()
+}
+
+priv fn Client.rotate(mut c: Client) {
+    if c.leader.len() > 0 {
+        // The member a redirect named did not serve: back to the list.
+        c.leader = ""
+    } else {
+        c.at += 1
+    }
+}
+
+/// Whether the client makes a write of `call` exactly-once by itself.
+priv fn Client.sessioned(c: Client, call: Call) -> bool {
+    if !c.options.sessions { return false }
+    match call {
+        .Put { session, .. } | .Delete { session, .. } | .Cas { session, .. } => session == 0,
+        _ => false,
+    }
+}
+
+priv fn with_session(call: Call, session: u64, seq: u64) -> Call {
+    match call {
+        .Put { key, value, .. } => .Put { session, seq, key: key.clone(), value: value.clone() },
+        .Delete { key, .. } => .Delete { session, seq, key: key.clone() },
+        .Cas { key, compare, version, expect, revision, value, delete, .. } => .Cas { session, seq, key: key.clone(), compare, version, expect: expect.clone(), revision, value: value.clone(), delete },
+        _ => Call.OpenSession,
+    }
+}
+
+/// Begins an operation at time `now` (nanoseconds on the caller's clock).
+/// A write without a session gets one, if the options say so. The first
+/// move comes from [[Client.advance]] with `Heard.Nothing`.
+pub fn Client.begin(mut c: Client, move call: Call, now: u64) -> Operation {
+    c.stats.operations += 1
+    let deadline: u64 = now.saturating_add(c.options.timeout_ms.saturating_mul(1_000_000))
+    if !c.sessioned(call) { return Operation { call: move call, deadline } }
+    if c.session == 0 { return Operation { call: move call, deadline, opening: true, managed: true } }
+    c.seq += 1
+    Operation { call: with_session(call, c.session, c.seq), deadline, managed: true }
+}
+
+priv fn Client.send(mut c: Client, op: Operation, now: u64, after_ms: u64) -> Move {
+    let left_ms: u64 = if op.deadline > now { (op.deadline - now) / 1_000_000 } else { 0 }
+    c.stats.attempts += 1
+    if op.maybe { c.stats.retries_after_maybe += 1 }
+    let wait: u64 = if left_ms > after_ms { left_ms - after_ms } else { 1 }
+    .Send {
+        to: c.target(), call: if op.opening { Call.OpenSession } else { op.call.clone() },
+        after_ms, timeout_ms: if wait < c.options.attempt_ms { wait } else { c.options.attempt_ms },
+    }
+}
+
+priv fn Operation.end(op: Operation, fault: Fault) -> Move {
+    if op.maybe { return .End(.Unknown(fault.clone())) }
+    .End(.Failed(fault.clone()))
+}
+
+/// Tries again after a pause, at the next member, unless the time is up.
+priv fn Client.again(mut c: Client, mut op: Operation, now: u64, move why: Fault, rotate: bool) -> Move {
+    if rotate { c.rotate() }
+    op.hops = 0
+    op.pause_ms = if op.pause_ms == 0 { c.options.backoff_ms } else if op.pause_ms * 2 > c.options.max_backoff_ms { c.options.max_backoff_ms } else { op.pause_ms * 2 }
+    if now.saturating_add(op.pause_ms.saturating_mul(1_000_000)) >= op.deadline {
+        return op.end(Fault { code: if op.maybe { why.code } else if why.code.maybe() { Code.Unavailable } else { why.code }, message: "gave up at the deadline; the last attempt: ${why.message}" })
+    }
+    op.last = .Some(move why)
+    c.send(op, now, op.pause_ms)
+}
+
+/// The operation's next move, given what was heard of the last attempt.
+pub fn Client.advance(mut c: Client, mut op: Operation, now: u64, move heard: Heard) -> Move {
+    let write: bool = op.call.is_write()
+    // A write under a session can be sent again, whatever became of the
+    // attempt before. So can a read, and the opening of a session, of which
+    // one too many does no harm.
+    let repeatable: bool = !write || op.opening || op.call.session().0 != 0
+    match move heard {
+        .Nothing => {
+            if now >= op.deadline { return op.end(Fault { code: .Unavailable, message: "the deadline passed before the first attempt" }) }
+            c.send(op, now, 0)
+        },
+        .Unreached(why) => c.again(mut op, now, Fault { code: .Unavailable, message: "not reached: $why" }, true),
+        .Broken(why) => {
+            let fault = Fault { code: .UnknownOutcome, message: "no reply: $why" }
+            if !repeatable {
+                op.maybe = true
+                return op.end(fault)
+            }
+            if write && !op.opening { op.maybe = true }
+            c.again(mut op, now, move fault, true)
+        },
+        .Reply(reply) => {
+            let .Some(code) = reply.code() else {
+                if op.opening {
+                    // The session is open: now the write itself, at the
+                    // member that just answered.
+                    let .Session { id } = reply.body else { return op.end(Fault { code: .Unavailable, message: "a session was opened and the reply does not name it" }) }
+                    c.session = id
+                    c.seq = 1
+                    c.stats.sessions_opened += 1
+                    op.opening = false
+                    op.call = with_session(op.call, c.session, c.seq)
+                    return c.send(op, now, 0)
+                }
+                return .End(.Done(move reply))
+            }
+            let Reply { fault, .. } = move reply
+            let fault: Fault = fault ?? Fault { code, message: "" }
+            match code {
+                .NotLeader => {
+                    if fault.address.len() > 0 && op.hops < 3 && now < op.deadline {
+                        // Straight to the leader.
+                        c.leader = fault.address.clone()
+                        c.stats.redirects += 1
+                        op.hops += 1
+                        op.last = .Some(move fault)
+                        return c.send(op, now, 0)
+                    }
+                    c.again(mut op, now, move fault, true)
+                },
+                .Unavailable | .Removed => c.again(mut op, now, move fault, true),
+                .UnknownOutcome | .TimedOut => {
+                    if !repeatable {
+                        op.maybe = write
+                        return op.end(fault)
+                    }
+                    if write && !op.opening { op.maybe = true }
+                    c.again(mut op, now, move fault, true)
+                },
+                .SessionNotFound => {
+                    c.session = 0
+                    // If an earlier attempt may have been applied, it was
+                    // applied before the session went, and nobody is left
+                    // who remembers.
+                    if op.maybe || !op.managed || op.reopened >= 2 { return op.end(fault) }
+                    // Otherwise nothing has happened: once more, in a new
+                    // session.
+                    op.reopened += 1
+                    op.opening = true
+                    op.last = .Some(move fault)
+                    c.send(op, now, 0)
+                },
+                .StaleSequence => op.end(fault),
+                // The state machine's own answer, or a refusal every
+                // attempt gets alike: not carried out, whatever came before.
+                .Invalid | .TooLarge | .StoreFull | .NotReady => .End(.Failed(move fault)),
+            }
+        },
+    }
+}

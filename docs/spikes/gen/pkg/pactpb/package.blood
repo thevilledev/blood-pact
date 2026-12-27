@@ -1,0 +1,9 @@
+/// Generated protobuf codecs and gRPC stubs for proto/pact/v1 (do not edit pact/**).
+Package {
+    name: "pactpb"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "proto", source: .Blood, caps: [] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

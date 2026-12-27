@@ -1,7 +1,9 @@
 name: ci
 
 on:
+  # Pushes to a branch with a pull request run once, as the pull request.
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -62,8 +64,26 @@ jobs:
       - name: Lint
         run: blood lint
 
+      # The Blood code generated from proto/ must be what the generator writes.
+      - name: Generated code is current
+        run: scripts/gen_proto.sh check
+
+      # The large model-checking runs are tagged "slow" and run in the
+      # models job, in a release build.
+      # The longest tests take about 20 s on four cores; the default limit of
+      # 30 s per test is too tight for a two-core runner.
       - name: Test
-        run: blood test
+        run: blood test --skip-tag slow --timeout 300
+
+      # 256 seeds, one test each, and the sweep that requires every
+      # "sometimes" site to be reached (docs/node.md).
+      - name: Cluster simulation, seeds 0 to 255
+        run: blood test pkg/pact/testkit/ --seeds 0:256
+
+      # The node runtime on the in-process transport: every seeded test
+      # with 200 orders of turns and timings (docs/runtime.md).
+      - name: Node runtime, seeds 0 to 199
+        run: blood test pkg/pact/runtime/ -k "mem:" --seeds 0:200
 
   go:
     runs-on: ubuntu-24.04
@@ -82,3 +102,216 @@ jobs:
           git clone --depth 1 --branch v3.7.0 https://github.com/etcd-io/raft "$RUNNER_TEMP/etcd-raft"
           test "$(git -C "$RUNNER_TEMP/etcd-raft" rev-parse HEAD)" = b867cf13f6bc0dae21204302df97bc2355c3af55
           scripts/check_testdata.sh "$RUNNER_TEMP/etcd-raft"
+
+  # Differential test: random interaction scripts are run through the real
+  # etcd-io/raft, then replayed through the Blood port. Every output must
+  # match byte for byte.
+  diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      - name: 10,000 random scripts match etcd-io/raft
+        run: ./interop/diff.sh 10000
+
+  # Every test tagged "slow", in a release build: model checking at the
+  # larger bounds and the store's full power-cut sweeps. The smaller ones run
+  # in the blood job with everything else.
+  models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      # One group at a time: each stays under 5 GB, all at once would not
+      # fit on a standard runner.
+      - name: Membership-change model
+        run: blood test --release --tag slow pkg/pact/confmodel/
+
+      - name: Raft model, exploration
+        run: blood test --release --tag slow pkg/pact/model/ -k explore
+
+      - name: Raft model, the core refines it
+        run: blood test --release --tag slow pkg/pact/model/ -k refine
+
+      - name: Raft model, planted bugs are caught
+        run: blood test --release --tag slow pkg/pact/model/ -k mutant
+
+      - name: Durable store, the full power-cut sweeps
+        run: blood test --release --tag slow pkg/pact/store/
+
+      - name: Cluster simulation, 16,384 more seeds
+        run: blood test --release --tag slow pkg/pact/testkit/cluster/
+
+      # The key-value server under the nemesis, 20,000 more seeds: every
+      # client history must be linearizable and every write exactly-once
+      # (docs/kv.md). About five minutes on one core.
+      - name: KV server, 20,000 more seeds
+        run: blood test --release --tag slow --skip-tag planted pkg/pact/kv/
+
+      # Plants bugs in the server, one at a time: the sweep must fail.
+      - name: KV server, planted bugs are caught
+        run: scripts/planted_kv.sh
+
+      # Plants bugs in the core, one at a time: the refinement must fail.
+      - name: Core mutants are caught
+        run: scripts/mutants.sh
+
+  # Real processes: three pactd nodes on localhost, a workload through the
+  # real client, and nodes killed under it with SIGKILL. The recorded
+  # history must be linearizable and the nodes must end in the same state
+  # (docs/kv.md, scripts/kill_test.sh).
+  kill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      - name: Kill test, 5 rounds
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/kill_test.sh 5
+
+      # On failure the script leaves the nodes' logs, their data and the
+      # history in its work directory.
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kill-test
+          path: ${{ runner.temp }}/pact-kill.*
+          if-no-files-found: ignore
+
+  # Real processes of both implementations in one cluster: pactd (Blood) and
+  # gopactd (Go, on etcd-io/raft v3.7.0). Six scenarios, each with a
+  # workload: the members must end in the same state, and the recorded
+  # history must be linearizable (docs/interop.md, interop/mixed.sh).
+  mixed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      # The two transports against each other, without Raft.
+      - name: Blood's transport and grpc-go
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: ./interop/transport.sh
+
+      - name: Mixed clusters, six scenarios
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: ./interop/mixed.sh
+
+      # On failure the scripts leave the nodes' logs, their data and the
+      # histories in their work directories.
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixed
+          path: |
+            ${{ runner.temp }}/pact-mixed.*
+            ${{ runner.temp }}/pact-transport.*
+          if-no-files-found: ignore

@@ -1,0 +1,141 @@
+/// Port of etcd-io/raft v3.7.0 log_unstable.go.
+namespace pact
+
+/// The part of the log not yet known to be in stable storage: at most one
+/// snapshot, then entries starting at `offset`. Entries below
+/// `offset_in_progress` have been handed to storage and are being written.
+pub struct Unstable {
+    pub snapshot: Option<pact.pb.Snapshot> = .None
+    pub entries: Vec<pact.pb.Entry> = []
+    /// Index of `entries[0]`.
+    pub offset: u64 = 0
+    pub snapshot_in_progress: bool = false
+    pub offset_in_progress: u64 = 0
+}
+
+/// The first index, known only when there is a snapshot.
+pub fn Unstable.maybe_first_index(u: Unstable) -> Option<u64> {
+    if u.snapshot is .Some(s) { return .Some(s.index() + 1) }
+    .None
+}
+
+pub fn Unstable.maybe_last_index(u: Unstable) -> Option<u64> {
+    let n = u.entries.len()
+    if n != 0 { return .Some(u.offset + n - 1) }
+    if u.snapshot is .Some(s) { return .Some(s.index()) }
+    .None
+}
+
+pub fn Unstable.maybe_term(u: Unstable, i: u64) -> Option<u64> {
+    if i < u.offset {
+        if u.snapshot is .Some(s) {
+            if s.index() == i { return .Some(s.term()) }
+        }
+        return .None
+    }
+    let .Some(last) = u.maybe_last_index() else { return .None }
+    if i > last { return .None }
+    .Some(u.entries[i - u.offset].term())
+}
+
+/// Entries not yet handed to storage.
+pub fn Unstable.next_entries(u: Unstable) -> Vec<pact.pb.Entry> {
+    let in_progress = u.offset_in_progress - u.offset
+    ents_range(u.entries.view_of(), in_progress, u.entries.len())
+}
+
+/// The snapshot, unless it is already being written.
+pub fn Unstable.next_snapshot(u: Unstable) -> Option<pact.pb.Snapshot> {
+    if u.snapshot_in_progress { return .None }
+    u.snapshot.clone()
+}
+
+/// Marks everything currently unstable as being written.
+pub fn Unstable.accept_in_progress(mut u: Unstable) {
+    let n = u.entries.len()
+    if n > 0 { u.offset_in_progress = u.entries[n - 1].index() + 1 }
+    if u.snapshot is .Some(_) { u.snapshot_in_progress = true }
+}
+
+/// Entries up to `id` are in stable storage, provided `id` still names an
+/// entry of this log; a stale acknowledgement is ignored.
+pub fn Unstable.stable_to(mut u: Unstable, mut lg: Logger, id: EntryId) {
+    let .Some(gt) = u.maybe_term(id.index) else {
+        lg.info("entry at index ${id.index} missing from unstable log; ignoring")
+        return
+    }
+    if id.index < u.offset {
+        lg.info("entry at index ${id.index} matched unstable snapshot; ignoring")
+        return
+    }
+    if gt != id.term {
+        lg.info("entry at (index,term)=(${id.index},${id.term}) mismatched with entry at (${id.index},$gt) in unstable log; ignoring")
+        return
+    }
+    let num = id.index + 1 - u.offset
+    u.entries = ents_range(u.entries.view_of(), num, u.entries.len())
+    u.offset = id.index + 1
+    u.offset_in_progress = std.num.max(u.offset_in_progress, u.offset)
+}
+
+pub fn Unstable.stable_snap_to(mut u: Unstable, i: u64) {
+    if u.snapshot is .Some(s) {
+        if s.index() != i { return }
+    } else {
+        return
+    }
+    u.snapshot = .None
+    u.snapshot_in_progress = false
+}
+
+pub fn Unstable.restore(mut u: Unstable, s: pact.pb.Snapshot) {
+    u.offset = s.index() + 1
+    u.offset_in_progress = u.offset
+    u.entries = []
+    u.snapshot = .Some(s.clone())
+    u.snapshot_in_progress = false
+}
+
+pub fn Unstable.truncate_and_append(mut u: Unstable, mut lg: Logger, ents: [pact.pb.Entry]) {
+    let from_index = ents[0].index()
+    if from_index == u.offset + u.entries.len() {
+        // Directly after what is there: append.
+    } else if from_index <= u.offset {
+        lg.info("replace the unstable entries from index $from_index")
+        // The log is being truncated to before the current offset: replace
+        // everything.
+        u.entries = []
+        u.offset = from_index
+        u.offset_in_progress = u.offset
+    } else {
+        // Keep [offset, from_index) and append after it.
+        lg.info("truncate the unstable entries before index $from_index")
+        u.must_check_out_of_bounds(u.offset, from_index)
+        u.entries.truncate(from_index - u.offset)
+        // Only in-progress entries before from_index are still considered to
+        // be in progress.
+        u.offset_in_progress = std.num.min(u.offset_in_progress, from_index)
+    }
+    for e in ents { u.entries.push(e.clone()) }
+}
+
+/// Copies entries `[lo, hi)`.
+pub fn Unstable.slice(u: Unstable, lo: u64, hi: u64) -> Vec<pact.pb.Entry> {
+    u.must_check_out_of_bounds(lo, hi)
+    ents_range(u.entries.view_of(), lo - u.offset, hi - u.offset)
+}
+
+/// Copies entries `[lo, hi)` up to `max_size` encoded bytes, but always at
+/// least one. The same as `limit_size` over `slice`, in one copy.
+pub fn Unstable.slice_limited(u: Unstable, lo: u64, hi: u64, max_size: u64) -> Vec<pact.pb.Entry> {
+    u.must_check_out_of_bounds(lo, hi)
+    limit_size(u.entries[lo - u.offset..hi - u.offset], max_size)
+}
+
+priv fn Unstable.must_check_out_of_bounds(u: Unstable, lo: u64, hi: u64) {
+    if lo > hi { fatal("invalid unstable.slice $lo > $hi") }
+    let upper = u.offset + u.entries.len()
+    if lo < u.offset || hi > upper {
+        fatal("unstable.slice[$lo,$hi) out of bound [${u.offset},$upper]")
+    }
+}

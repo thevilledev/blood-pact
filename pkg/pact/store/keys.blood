@@ -1,0 +1,118 @@
+/// Key layout of the store's `kv` database, and the meta record.
+///
+/// | Key | Value |
+/// |---|---|
+/// | `e` + index, 8 bytes big-endian | `raftpb.Entry`, wire encoding |
+/// | `h` | `raftpb.HardState`, wire encoding |
+/// | `s` | `raftpb.Snapshot` without its `data`, wire encoding |
+/// | `m` | the meta record below |
+///
+/// Byte order of the entry keys is index order, so a prefix scan of `e`
+/// returns the log in order.
+namespace pact.store
+
+pub const ENTRY_PREFIX: [u8; 1] = b"e"
+pub const HARD_STATE_KEY: [u8; 1] = b"h"
+pub const SNAPSHOT_KEY: [u8; 1] = b"s"
+pub const META_KEY: [u8; 1] = b"m"
+
+/// The key of the entry at `index`.
+pub fn entry_key(index: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity(9)
+    k.push('e')
+    k.push_u64_be(index)
+    k
+}
+
+/// The index an entry key names, or `.None` for any other key.
+pub fn entry_index(key: [u8]) -> Option<u64> {
+    if key.len() != 9 || key[0] != 'e' { return .None }
+    .Some(std.bytes.load_u64_be(key, 1))
+}
+
+/// Whether the latest snapshot has data, and where it is.
+@derive(Copy, Eq)
+pub enum SnapData {
+    /// `Snapshot.data` is absent (Go's nil slice).
+    Absent
+    /// `Snapshot.data` is present and empty.
+    Empty
+    /// `Snapshot.data` is the content of snapshot file `seq`: `len` bytes
+    /// whose CRC-32C is `crc`.
+    File { seq: u64, len: u64, crc: u32 }
+}
+
+/// The shape of the log, written in the same batch as every change to it.
+/// Recovery checks the entries it finds against this record, so a lost or
+/// stray entry key cannot pass for a log.
+@derive(Copy, Eq)
+pub struct Meta {
+    /// Index and term of the last compacted entry; the log starts after it.
+    pub offset: u64 = 0
+    pub offset_term: u64 = 0
+    pub last: u64 = 0
+    pub snap_data: SnapData = .Absent
+    /// The highest snapshot file number ever used.
+    pub snap_seq: u64 = 0
+}
+
+priv const META_MAGIC: [u8; 4] = b"PSM1"
+priv const META_LEN: u64 = 57
+
+/// `PSM1`, then big-endian: offset, offset term, last index, snapshot file
+/// counter, one byte for the kind of snapshot data (0 absent, 1 empty, 2 in
+/// a file), file number, file length, file CRC-32C.
+pub fn Meta.encode(m: Meta) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(META_LEN)
+    out.push_bytes(META_MAGIC)
+    out.push_u64_be(m.offset)
+    out.push_u64_be(m.offset_term)
+    out.push_u64_be(m.last)
+    out.push_u64_be(m.snap_seq)
+    match m.snap_data {
+        .Absent => {
+            out.push(0)
+            out.push_u64_be(0)
+            out.push_u64_be(0)
+            out.push_u32_be(0)
+        },
+        .Empty => {
+            out.push(1)
+            out.push_u64_be(0)
+            out.push_u64_be(0)
+            out.push_u32_be(0)
+        },
+        .File { seq, len, crc } => {
+            out.push(2)
+            out.push_u64_be(seq)
+            out.push_u64_be(len)
+            out.push_u32_be(crc)
+        },
+    }
+    out
+}
+
+/// The record `bytes` holds, or `.None` when they are not one.
+pub fn Meta.decode(bytes: [u8]) -> Option<Meta> {
+    if bytes.len() != META_LEN { return .None }
+    for i in 0..4 {
+        if bytes[i] != META_MAGIC[i] { return .None }
+    }
+    let offset = std.bytes.load_u64_be(bytes, 4)
+    let offset_term = std.bytes.load_u64_be(bytes, 12)
+    let last = std.bytes.load_u64_be(bytes, 20)
+    let snap_seq = std.bytes.load_u64_be(bytes, 28)
+    let seq = std.bytes.load_u64_be(bytes, 37)
+    let len = std.bytes.load_u64_be(bytes, 45)
+    let crc = std.bytes.load_u32_be(bytes, 53)
+    if last < offset { return .None }
+    let snap_data: SnapData = match bytes[36] {
+        0 => .Absent,
+        1 => .Empty,
+        2 => .File { seq, len, crc },
+        _ => return .None,
+    }
+    if (snap_data is .Absent || snap_data is .Empty) && (seq != 0 || len != 0 || crc != 0) { return .None }
+    if snap_data is .File { seq: s, .. } && (s == 0 || s > snap_seq) { return .None }
+    .Some(Meta { offset, offset_term, last, snap_data, snap_seq })
+}

@@ -1,0 +1,79 @@
+/// Logging without I/O. The core has no capabilities, so it cannot write
+/// anywhere: it appends lines to a `Logger` it owns and the caller drains them.
+/// Stands in for etcd's `Logger` interface (logger.go).
+namespace pact
+
+/// Severity of a log line, in etcd's order.
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Debug
+    Info
+    Warn
+    Error
+    Fatal
+    /// Threshold only: a logger at this level records nothing.
+    Silent
+}
+
+pub fn LogLevel.rank(l: LogLevel) -> u64 {
+    match l {
+        .Debug => 0,
+        .Info => 1,
+        .Warn => 2,
+        .Error => 3,
+        .Fatal => 4,
+        .Silent => 5,
+    }
+}
+
+/// The name etcd's test logger prints before each line.
+pub fn LogLevel.name(l: LogLevel) -> str {
+    match l {
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+        .Fatal => "FATAL",
+        .Silent => "NONE",
+    }
+}
+
+pub struct LogLine {
+    pub level: LogLevel
+    pub text: str
+}
+
+/// Collects log lines at or above `level`. The default records nothing.
+pub struct Logger {
+    pub level: LogLevel = .Silent
+    pub lines: Vec<LogLine> = []
+}
+
+pub fn Logger.at(level: LogLevel) -> Logger { Logger { level } }
+
+/// Whether a line at `level` would be kept. Check this before building an
+/// expensive message.
+pub fn Logger.on(l: Logger, level: LogLevel) -> bool { l.level.rank() <= level.rank() }
+
+pub fn Logger.log(mut l: Logger, level: LogLevel, move text: str) {
+    if l.level.rank() <= level.rank() {
+        l.lines.push(LogLine { level, text: move text })
+    }
+}
+
+pub fn Logger.debug(mut l: Logger, move text: str) { l.log(.Debug, move text) }
+pub fn Logger.info(mut l: Logger, move text: str) { l.log(.Info, move text) }
+pub fn Logger.warning(mut l: Logger, move text: str) { l.log(.Warn, move text) }
+pub fn Logger.error(mut l: Logger, move text: str) { l.log(.Error, move text) }
+
+/// Removes and returns every line recorded so far.
+pub fn Logger.drain(mut l: Logger) -> Vec<LogLine> {
+    std.mem.take(mut l.lines)
+}
+
+/// An invariant of the algorithm was violated. etcd panics here; the port
+/// traps. Nothing in etcd's recorded test output depends on a panic.
+priv fn fatal(what: str) {
+    let _ = what
+    assert false
+}

@@ -1,0 +1,368 @@
+/// The receiving side of the network transport: the listener, the task that
+/// accepts connections, one task per connection, and the service that checks
+/// what arrives and hands it to the owner.
+namespace pact.net
+
+/// A bound listening socket, made before the transport runs so that the owner
+/// can learn the port.
+pub struct Listener {
+    priv fd: std.os.Fd
+    priv port: u16
+}
+
+/// Binds `address` (`ip:port`; port 0 picks a free one).
+pub fn listen(address: str) -> Listener needs { std.sys.Net } fails { ConfigError } {
+    let addr: std.sys.SocketAddr = try { std.sys.SocketAddr.parse(address)? } catch {
+        std.Malformed { .. } => fail ConfigError { message: "listen address '$address' is not ip:port" },
+    }
+    let fd: std.os.Fd = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 64 })? } catch {
+        e => fail ConfigError { message: "cannot listen on $address: ${e.kind}" },
+    }
+    let port: u16 = try { std.sys.Net.local_port(fd)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail ConfigError { message: "cannot read the port of $address: ${e.kind}" }
+        },
+    }
+    Listener { fd, port }
+}
+
+/// The port the listener is bound to.
+pub fn Listener.port(l: Listener) -> u16 { l.port }
+
+/// Closes a listener that was not given to a transport.
+pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
+    let Listener { fd, port: _ } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The count kept for one open message stream.
+@derive(Copy)
+priv struct StreamTally {
+    call: u32
+    accepted: u64 = 0
+    rejected: u64 = 0
+    dropped: u64 = 0
+}
+
+/// One snapshot transfer under way.
+priv struct SnapshotIn {
+    call: u32
+    parts: Assembler
+}
+
+/// The service behind one accepted connection. It holds views of the
+/// transport's shared state; the connection task keeps the transport borrowed
+/// for as long as the service lives.
+priv struct Service {
+    cluster_id: u64
+    id: u64
+    max_message: u64
+    max_snapshot: u64
+    inbox_capacity: u64
+    core: view std.sync.Mutex<Core>
+    inbox: view std.sync.Channel<Event>
+    /// This connection's entry in `Core.inbound`.
+    slot: u64
+    streams: Vec<StreamTally> = []
+    snapshots: Vec<SnapshotIn> = []
+}
+
+/// Notes that something arrived on this connection.
+priv fn Service.touch(h: Service) {
+    let slot: u64 = h.slot
+    h.core.with { mut c => c.inbound[slot].activity += 1 }
+}
+
+priv fn Service.count(h: Service, f: (mut Stats) -> ()) {
+    tally(h.core, f)
+}
+
+/// Hands a checked message to the owner unless the inbox is full.
+priv fn Service.deliver(h: Service, move msg: pact.pb.Message, snapshot: bool) -> bool {
+    let cap: u64 = h.inbox_capacity
+    let room: bool = h.core.with { mut c =>
+        if c.waiting >= cap {
+            c.stats.recv_dropped_full += 1
+            false
+        } else {
+            c.waiting += 1
+            c.stats.received += 1
+            if snapshot { c.stats.snapshots_received += 1 }
+            true
+        }
+    }
+    if room { let _ = h.inbox.try_send(.Received { msg }) }
+    room
+}
+
+/// A node of this cluster has connected and said where it listens. If the
+/// peer table has no entry for it, the owner is told: it may want to answer.
+priv fn Service.meet(h: Service, from: u64, address: str) {
+    if from == 0 || from == h.id || address.len() == 0 || address.len() > 255 { return }
+    if (try HostPort.parse(address)).is_err() { return }
+    let known: bool = h.core.with { mut c =>
+        let found: bool = false
+        for p in c.peers {
+            if p.id == from { found = true }
+        }
+        if !found { c.stats.introduced += 1 }
+        found
+    }
+    if !known { let _ = h.inbox.try_send(.Introduced { id: from, address: address.clone() }) }
+}
+
+/// Counts a refusal and answers the status that tells the sender why.
+priv fn Service.refuse(h: Service, why: Reject) -> grpc.Status {
+    match why {
+        .WrongCluster => {
+            h.count { mut s => s.recv_wrong_cluster += 1 }
+            grpc.Status.failed_precondition("cluster id mismatch")
+        },
+        .WrongDestination => {
+            h.count { mut s => s.recv_wrong_destination += 1 }
+            grpc.Status.failed_precondition("not the node this was sent to")
+        },
+        .Oversize => {
+            h.count { mut s => s.recv_oversize += 1 }
+            grpc.Status.resource_exhausted("message too large")
+        },
+        .Malformed => {
+            h.count { mut s => s.recv_malformed += 1 }
+            grpc.Status.invalid_argument("malformed message")
+        },
+    }
+}
+
+priv fn Service.stream_index(h: Service, call: u32) -> Option<u64> {
+    for i in 0..h.streams.len() {
+        if h.streams[i].call == call { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Service.snapshot_index(h: Service, call: u32) -> Option<u64> {
+    for i in 0..h.snapshots.len() {
+        if h.snapshots[i].call == call { return .Some(i) }
+    }
+    .None
+}
+
+impl pact.v1.RaftTransportServer for Service {
+    fn rpc_stream_open(mut h: Self, mut ctx: grpc.ServerContext) fails { grpc.Status } {
+        h.touch()
+        h.streams.push(StreamTally { call: ctx.id() })
+    }
+
+    /// One envelope. An envelope for another cluster or another node ends the
+    /// stream: the sender is misdirected and should find out. A payload that
+    /// is too large or does not decode is refused on its own and the stream
+    /// goes on.
+    fn rpc_stream_message(mut h: Self, mut ctx: grpc.ServerContext, msg: pact.v1.Envelope) fails { grpc.Status } {
+        h.touch()
+        let .Some(i) = h.stream_index(ctx.id()) else { fail grpc.Status.internal("unknown stream") }
+        match (try unseal(msg, h.cluster_id, h.id, h.max_message)) {
+            .Ok(m) => {
+                if h.deliver(m, false) { h.streams[i].accepted += 1 } else { h.streams[i].dropped += 1 }
+            },
+            .Err(why) => {
+                let st: grpc.Status = h.refuse(why)
+                if why is .WrongCluster || why is .WrongDestination { fail st }
+                h.streams[i].rejected += 1
+            },
+        }
+    }
+
+    fn rpc_stream_end(mut h: Self, mut ctx: grpc.ServerContext) -> std.Option<pact.v1.StreamAck> fails { grpc.Status } {
+        h.touch()
+        let .Some(i) = h.stream_index(ctx.id()) else { fail grpc.Status.internal("unknown stream") }
+        .Some(pact.v1.StreamAck {
+            accepted: h.streams[i].accepted,
+            rejected: h.streams[i].rejected,
+            dropped: h.streams[i].dropped,
+        })
+    }
+
+    fn rpc_stream_close(mut h: Self, ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        if h.stream_index(ctx.id()) is .Some(i) { let _ = try h.streams.swap_remove(i) }
+    }
+
+    fn rpc_snapshot_open(mut h: Self, mut ctx: grpc.ServerContext) fails { grpc.Status } {
+        h.touch()
+        h.snapshots.push(SnapshotIn { call: ctx.id(), parts: Assembler.new(h.cluster_id, h.id, h.max_message, h.max_snapshot) })
+    }
+
+    fn rpc_snapshot_message(mut h: Self, mut ctx: grpc.ServerContext, msg: pact.v1.SnapshotChunk) fails { grpc.Status } {
+        h.touch()
+        let .Some(i) = h.snapshot_index(ctx.id()) else { fail grpc.Status.internal("unknown snapshot") }
+        match (try h.snapshots[i].parts.push(msg)) {
+            .Ok(_) => (),
+            .Err(why) => fail h.refuse(why),
+        }
+    }
+
+    /// The sender has sent everything: check the whole and hand it over.
+    fn rpc_snapshot_end(mut h: Self, mut ctx: grpc.ServerContext) -> std.Option<pact.v1.SnapshotAck> fails { grpc.Status } {
+        h.touch()
+        let .Some(i) = h.snapshot_index(ctx.id()) else { fail grpc.Status.internal("unknown snapshot") }
+        if !h.snapshots[i].parts.is_done() { fail grpc.Status.invalid_argument("snapshot ended before its last chunk") }
+        let taken: SnapshotIn = try { h.snapshots.swap_remove(i)? } catch {
+            std.NotFound { .. } => fail grpc.Status.internal("unknown snapshot"),
+        }
+        let SnapshotIn { call: _, parts } = taken
+        let received: u64 = parts.received()
+        let whole: pact.pb.Message = try { parts.finish()? } catch {
+            _ => {
+                h.count { mut s => s.snapshots_rejected += 1 }
+                fail grpc.Status.invalid_argument("snapshot incomplete")
+            },
+        }
+        if !h.deliver(whole, true) {
+            h.count { mut s => s.snapshots_rejected += 1 }
+            fail grpc.Status.resource_exhausted("receiver inbox is full")
+        }
+        .Some(pact.v1.SnapshotAck { received })
+    }
+
+    /// A transfer that is still on the books when its call closes did not
+    /// complete.
+    fn rpc_snapshot_close(mut h: Self, ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        if h.snapshot_index(ctx.id()) is .Some(i) {
+            let _ = try h.snapshots.swap_remove(i)
+            h.count { mut s => s.snapshots_rejected += 1 }
+        }
+    }
+
+    fn rpc_probe(mut h: Self, mut ctx: grpc.ServerContext, req: pact.v1.ProbeRequest) -> std.Option<pact.v1.ProbeResponse> fails { grpc.Status } {
+        h.touch()
+        match (try check_route(req.cluster_id, if req.to == 0 { h.id } else { req.to }, h.cluster_id, h.id)) {
+            .Ok(_) => (),
+            .Err(why) => fail h.refuse(why),
+        }
+        h.count { mut s => s.probes_served += 1 }
+        h.meet(req.r#from, req.from_address)
+        .Some(pact.v1.ProbeResponse { cluster_id: h.cluster_id, id: h.id })
+    }
+
+    fn rpc_probe_close(mut h: Self, ctx: grpc.ServerContext, end: grpc.ServerEnd) {}
+}
+
+/// Serves one accepted connection until the peer closes it, it has been idle
+/// for too long, or the transport stops.
+priv fn serve(t: view GrpcTransport, handoff: std.sync.Channel<std.os.Fd>, slot: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    serve_socket(t, handoff, slot)
+    t.core.with { mut c => c.inbound[slot].busy = false }
+}
+
+priv fn serve_socket(t: view GrpcTransport, handoff: std.sync.Channel<std.os.Fd>, slot: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(peer) = (try handoff.recv()).ok() else { return }
+    // A socket that cannot be prepared is closed by `accept`; there is
+    // nothing to serve.
+    let .Some(socket) = (try http.H2Socket.accept(move peer, http.H2Config.streaming())).ok() else { return }
+    let service = Service {
+        cluster_id: t.cfg.cluster_id,
+        id: t.cfg.id,
+        max_message: t.cfg.max_message_bytes,
+        max_snapshot: t.cfg.max_snapshot_bytes,
+        inbox_capacity: t.cfg.inbox_capacity,
+        core: t.core,
+        inbox: t.inbox,
+        slot,
+    }
+    let conn = grpc.ServerConnection.new_with_limits(move socket, pact.v1.RaftTransportDispatcher.new(move service), grpc_limits(t.cfg))
+    let slice: u64 = t.cfg.poll_slice_ms * NS_PER_MS
+    let idle_limit: u64 = t.cfg.inbound_idle_ms * NS_PER_MS
+    let seen: u64 = 0
+    let seen_at: u64 = std.sys.Clock.now()
+    while !conn.is_closed() && !t.stopping() {
+        conn.poll(std.sys.Clock.now() + slice)
+        let now: u64 = std.sys.Clock.now()
+        let count: u64 = t.core.with { mut c => c.inbound[slot].activity }
+        if count != seen {
+            seen = count
+            seen_at = now
+        } else if now - seen_at >= idle_limit {
+            tally(t.core) { mut s => s.idle_closed += 1 }
+            break
+        }
+    }
+    conn.close()
+}
+
+/// Waits until the listener may have a connection, or `timeout_ns` passes.
+priv fn wait_readable(mut poller: Option<std.sys.Poller>, timeout_ns: u64) needs { std.sys.Poll, std.sys.Clock } {
+    let taken: Option<std.sys.Poller> = std.mem.replace(mut poller, .None)
+    match move taken {
+        .Some(p) => {
+            let q: std.sys.Poller = p
+            let events: Vec<std.sys.PollEvent> = []
+            let ok: bool = (try std.sys.Poll.wait(mut q, mut events, .Some(timeout_ns))).is_ok()
+            poller = .Some(q)
+            if !ok { std.sys.Clock.sleep(std.time.nanos(timeout_ns)) }
+        },
+        .None => std.sys.Clock.sleep(std.time.nanos(timeout_ns)),
+    }
+}
+
+/// A poller that wakes when the listener has a connection waiting.
+priv fn listener_poller(listener: Listener) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p: std.sys.Poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut p, listener.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    p
+}
+
+/// Accepts connections until the transport stops, each on a task of its own.
+priv fn accept_loop(t: GrpcTransport, listener: Listener)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let _ = try std.sys.Net.set_nonblocking(listener.fd, true)
+    // Without a poller the loop still works: it looks once per slice.
+    let poller: Option<std.sys.Poller> = (try listener_poller(listener)).ok()
+    // Accepted sockets reach their tasks through this channel: a task cannot
+    // be given a socket directly.
+    let handoff = std.sync.Channel.unbounded<std.os.Fd>()
+    let slice: u64 = t.cfg.poll_slice_ms * NS_PER_MS
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while !t.stopping() {
+            loop {
+                // Nothing waiting, or an accept that failed: look again later.
+                let .Some(peer) = (try std.sys.Net.accept_nonblocking(listener.fd)).ok() else { break }
+                let place: Option<u64> = t.core.with { mut c =>
+                    let free: Option<u64> = .None
+                    for i in 0..c.inbound.len() {
+                        if !c.inbound[i].busy && free is .None { free = .Some(i) }
+                    }
+                    match free {
+                        .Some(i) => {
+                            c.inbound[i] = Inbound { busy: true }
+                            c.stats.accepted += 1
+                        },
+                        .None => c.stats.refused += 1,
+                    }
+                    free
+                }
+                let .Some(slot) = place else {
+                    std.sys.Net.close_quiet(move peer)
+                    continue
+                }
+                match handoff.try_send(move peer) {
+                    .Ok => (),
+                    .Err(e) => match move e {
+                        .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item),
+                    },
+                }
+                let job = fork { serve(t, handoff, slot) }
+                jobs.push_linear(move job)
+            }
+            wait_readable(mut poller, slice)
+        }
+        for job in move jobs { std.tasks.Task.join_ok(move job) }
+    }
+    if std.mem.replace(mut poller, .None) is .Some(p) {
+        let q: std.sys.Poller = p
+        let _ = try std.sys.Poll.close(mut q)
+    }
+    handoff.close_drain({ move f => std.sys.Net.close_quiet(move f) })
+}

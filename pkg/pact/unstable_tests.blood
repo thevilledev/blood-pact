@@ -1,0 +1,272 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 log_unstable_test.go.
+//
+// Go's `(value, ok)` results are `Option`s here, so each `wok, windex` pair
+// is one `Option` in the tables. A nil snapshot is `.None`.
+
+/// The snapshot most rows use: index 4, term 1.
+priv fn snap41() -> Option<pact.pb.Snapshot> { .Some(snap_at(4, 1)) }
+
+priv struct UnstableIndexCase {
+    entries: Vec<pact.pb.Entry>
+    offset: u64
+    snap: Option<pact.pb.Snapshot>
+    want: Option<u64>
+}
+
+test "TestUnstableMaybeFirstIndex" {
+    let tests: Vec<UnstableIndexCase> = [
+        // no snapshot
+        UnstableIndexCase { entries: index_terms(5, [1]), offset: 5, snap: .None, want: .None },
+        UnstableIndexCase { entries: [], offset: 0, snap: .None, want: .None },
+        // has snapshot
+        UnstableIndexCase { entries: index_terms(5, [1]), offset: 5, snap: snap41(), want: .Some(5) },
+        UnstableIndexCase { entries: [], offset: 5, snap: snap41(), want: .Some(5) },
+    ]
+    for tt in tests {
+        let u = Unstable { entries: tt.entries.clone(), offset: tt.offset, snapshot: tt.snap.clone() }
+        assert u.maybe_first_index() == tt.want
+    }
+}
+
+test "TestMaybeLastIndex" {
+    let tests: Vec<UnstableIndexCase> = [
+        // last in entries
+        UnstableIndexCase { entries: index_terms(5, [1]), offset: 5, snap: .None, want: .Some(5) },
+        UnstableIndexCase { entries: index_terms(5, [1]), offset: 5, snap: snap41(), want: .Some(5) },
+        // last in snapshot
+        UnstableIndexCase { entries: [], offset: 5, snap: snap41(), want: .Some(4) },
+        // empty unstable
+        UnstableIndexCase { entries: [], offset: 0, snap: .None, want: .None },
+    ]
+    for tt in tests {
+        let u = Unstable { entries: tt.entries.clone(), offset: tt.offset, snapshot: tt.snap.clone() }
+        assert u.maybe_last_index() == tt.want
+    }
+}
+
+priv struct UnstableTermCase {
+    entries: Vec<pact.pb.Entry>
+    offset: u64
+    snap: Option<pact.pb.Snapshot>
+    index: u64
+    want: Option<u64>
+}
+
+test "TestUnstableMaybeTerm" {
+    let tests: Vec<UnstableTermCase> = [
+        // term from entries
+        UnstableTermCase { entries: index_terms(5, [1]), offset: 5, snap: .None, index: 5, want: .Some(1) },
+        UnstableTermCase { entries: index_terms(5, [1]), offset: 5, snap: .None, index: 6, want: .None },
+        UnstableTermCase { entries: index_terms(5, [1]), offset: 5, snap: .None, index: 4, want: .None },
+        UnstableTermCase { entries: index_terms(5, [1]), offset: 5, snap: snap41(), index: 5, want: .Some(1) },
+        UnstableTermCase { entries: index_terms(5, [1]), offset: 5, snap: snap41(), index: 6, want: .None },
+        // term from snapshot
+        UnstableTermCase { entries: index_terms(5, [1]), offset: 5, snap: snap41(), index: 4, want: .Some(1) },
+        UnstableTermCase { entries: index_terms(5, [1]), offset: 5, snap: snap41(), index: 3, want: .None },
+        UnstableTermCase { entries: [], offset: 5, snap: snap41(), index: 5, want: .None },
+        UnstableTermCase { entries: [], offset: 5, snap: snap41(), index: 4, want: .Some(1) },
+        UnstableTermCase { entries: [], offset: 0, snap: .None, index: 5, want: .None },
+    ]
+    for tt in tests {
+        let u = Unstable { entries: tt.entries.clone(), offset: tt.offset, snapshot: tt.snap.clone() }
+        assert u.maybe_term(tt.index) == tt.want
+    }
+}
+
+test "TestUnstableRestore" {
+    let u = Unstable {
+        entries: index_terms(5, [1])
+        offset: 5
+        offset_in_progress: 6
+        snapshot: snap41()
+        snapshot_in_progress: true
+    }
+    let s = snap_at(6, 2)
+    u.restore(s)
+
+    assert u.offset == s.index() + 1
+    assert u.offset_in_progress == s.index() + 1
+    assert u.entries.len() == 0
+    assert u.snapshot == .Some(s.clone())
+    assert !u.snapshot_in_progress
+}
+
+priv struct UnstableNextEntriesCase {
+    entries: Vec<pact.pb.Entry>
+    offset: u64
+    offset_in_progress: u64
+    wentries: Vec<pact.pb.Entry>
+}
+
+test "TestUnstableNextEntries" {
+    let tests: Vec<UnstableNextEntriesCase> = [
+        // nothing in progress
+        UnstableNextEntriesCase { entries: index_terms(5, [1, 1]), offset: 5, offset_in_progress: 5, wentries: index_terms(5, [1, 1]) },
+        // partially in progress
+        UnstableNextEntriesCase { entries: index_terms(5, [1, 1]), offset: 5, offset_in_progress: 6, wentries: index_terms(6, [1]) },
+        // everything in progress
+        UnstableNextEntriesCase { entries: index_terms(5, [1, 1]), offset: 5, offset_in_progress: 7, wentries: [] },
+    ]
+    for tt in tests {
+        let u = Unstable { entries: tt.entries.clone(), offset: tt.offset, offset_in_progress: tt.offset_in_progress }
+        assert u.next_entries() == tt.wentries
+    }
+}
+
+priv struct UnstableNextSnapshotCase {
+    snapshot: Option<pact.pb.Snapshot>
+    snapshot_in_progress: bool
+    wsnapshot: Option<pact.pb.Snapshot>
+}
+
+test "TestUnstableNextSnapshot" {
+    let tests: Vec<UnstableNextSnapshotCase> = [
+        // snapshot not unstable
+        UnstableNextSnapshotCase { snapshot: .None, snapshot_in_progress: false, wsnapshot: .None },
+        // snapshot not in progress
+        UnstableNextSnapshotCase { snapshot: snap41(), snapshot_in_progress: false, wsnapshot: snap41() },
+        // snapshot in progress
+        UnstableNextSnapshotCase { snapshot: snap41(), snapshot_in_progress: true, wsnapshot: .None },
+    ]
+    for tt in tests {
+        let u = Unstable { snapshot: tt.snapshot.clone(), snapshot_in_progress: tt.snapshot_in_progress }
+        assert u.next_snapshot() == tt.wsnapshot
+    }
+}
+
+priv struct UnstableAcceptCase {
+    entries: Vec<pact.pb.Entry>
+    snapshot: Option<pact.pb.Snapshot>
+    offset_in_progress: u64
+    snapshot_in_progress: bool
+    woffset_in_progress: u64
+    wsnapshot_in_progress: bool
+}
+
+test "TestUnstableAcceptInProgress" {
+    let tests: Vec<UnstableAcceptCase> = [
+        // no entries; snapshot not already in progress
+        UnstableAcceptCase { entries: [], snapshot: .None, offset_in_progress: 5, snapshot_in_progress: false, woffset_in_progress: 5, wsnapshot_in_progress: false },
+        // entries not in progress
+        UnstableAcceptCase { entries: index_terms(5, [1]), snapshot: .None, offset_in_progress: 5, snapshot_in_progress: false, woffset_in_progress: 6, wsnapshot_in_progress: false },
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: .None, offset_in_progress: 5, snapshot_in_progress: false, woffset_in_progress: 7, wsnapshot_in_progress: false },
+        // in-progress to the first entry
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: .None, offset_in_progress: 6, snapshot_in_progress: false, woffset_in_progress: 7, wsnapshot_in_progress: false },
+        // in-progress to the second entry
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: .None, offset_in_progress: 7, snapshot_in_progress: false, woffset_in_progress: 7, wsnapshot_in_progress: false },
+        // with snapshot, not already in progress
+        UnstableAcceptCase { entries: [], snapshot: snap41(), offset_in_progress: 5, snapshot_in_progress: false, woffset_in_progress: 5, wsnapshot_in_progress: true },
+        UnstableAcceptCase { entries: index_terms(5, [1]), snapshot: snap41(), offset_in_progress: 5, snapshot_in_progress: false, woffset_in_progress: 6, wsnapshot_in_progress: true },
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: snap41(), offset_in_progress: 5, snapshot_in_progress: false, woffset_in_progress: 7, wsnapshot_in_progress: true },
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: snap41(), offset_in_progress: 6, snapshot_in_progress: false, woffset_in_progress: 7, wsnapshot_in_progress: true },
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: snap41(), offset_in_progress: 7, snapshot_in_progress: false, woffset_in_progress: 7, wsnapshot_in_progress: true },
+        // with snapshot, already in progress
+        UnstableAcceptCase { entries: [], snapshot: snap41(), offset_in_progress: 5, snapshot_in_progress: true, woffset_in_progress: 5, wsnapshot_in_progress: true },
+        UnstableAcceptCase { entries: index_terms(5, [1]), snapshot: snap41(), offset_in_progress: 5, snapshot_in_progress: true, woffset_in_progress: 6, wsnapshot_in_progress: true },
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: snap41(), offset_in_progress: 5, snapshot_in_progress: true, woffset_in_progress: 7, wsnapshot_in_progress: true },
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: snap41(), offset_in_progress: 6, snapshot_in_progress: true, woffset_in_progress: 7, wsnapshot_in_progress: true },
+        UnstableAcceptCase { entries: index_terms(5, [1, 1]), snapshot: snap41(), offset_in_progress: 7, snapshot_in_progress: true, woffset_in_progress: 7, wsnapshot_in_progress: true },
+    ]
+    for tt in tests {
+        let u = Unstable {
+            entries: tt.entries.clone()
+            snapshot: tt.snapshot.clone()
+            offset_in_progress: tt.offset_in_progress
+            snapshot_in_progress: tt.snapshot_in_progress
+        }
+        u.accept_in_progress()
+        assert u.offset_in_progress == tt.woffset_in_progress
+        assert u.snapshot_in_progress == tt.wsnapshot_in_progress
+    }
+}
+
+priv struct UnstableStableToCase {
+    entries: Vec<pact.pb.Entry>
+    offset: u64
+    offset_in_progress: u64
+    snap: Option<pact.pb.Snapshot>
+    index: u64
+    term: u64
+    woffset: u64
+    woffset_in_progress: u64
+    wlen: u64
+}
+
+test "TestUnstableStableTo" {
+    let tests: Vec<UnstableStableToCase> = [
+        UnstableStableToCase { entries: [], offset: 0, offset_in_progress: 0, snap: .None, index: 5, term: 1, woffset: 0, woffset_in_progress: 0, wlen: 0 },
+        // stable to the first entry
+        UnstableStableToCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 6, snap: .None, index: 5, term: 1, woffset: 6, woffset_in_progress: 6, wlen: 0 },
+        UnstableStableToCase { entries: index_terms(5, [1, 1]), offset: 5, offset_in_progress: 6, snap: .None, index: 5, term: 1, woffset: 6, woffset_in_progress: 6, wlen: 1 },
+        // stable to the first entry and in-progress ahead
+        UnstableStableToCase { entries: index_terms(5, [1, 1]), offset: 5, offset_in_progress: 7, snap: .None, index: 5, term: 1, woffset: 6, woffset_in_progress: 7, wlen: 1 },
+        // stable to the first entry and term mismatch
+        UnstableStableToCase { entries: index_terms(6, [2]), offset: 6, offset_in_progress: 7, snap: .None, index: 6, term: 1, woffset: 6, woffset_in_progress: 7, wlen: 1 },
+        // stable to old entry
+        UnstableStableToCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 6, snap: .None, index: 4, term: 1, woffset: 5, woffset_in_progress: 6, wlen: 1 },
+        UnstableStableToCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 6, snap: .None, index: 4, term: 2, woffset: 5, woffset_in_progress: 6, wlen: 1 },
+        // with snapshot
+        // stable to the first entry
+        UnstableStableToCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 6, snap: snap41(), index: 5, term: 1, woffset: 6, woffset_in_progress: 6, wlen: 0 },
+        UnstableStableToCase { entries: index_terms(5, [1, 1]), offset: 5, offset_in_progress: 6, snap: snap41(), index: 5, term: 1, woffset: 6, woffset_in_progress: 6, wlen: 1 },
+        // stable to the first entry and in-progress ahead
+        UnstableStableToCase { entries: index_terms(5, [1, 1]), offset: 5, offset_in_progress: 7, snap: snap41(), index: 5, term: 1, woffset: 6, woffset_in_progress: 7, wlen: 1 },
+        // stable to the first entry and term mismatch
+        UnstableStableToCase { entries: index_terms(6, [2]), offset: 6, offset_in_progress: 7, snap: .Some(snap_at(5, 1)), index: 6, term: 1, woffset: 6, woffset_in_progress: 7, wlen: 1 },
+        // stable to snapshot
+        UnstableStableToCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 6, snap: snap41(), index: 4, term: 1, woffset: 5, woffset_in_progress: 6, wlen: 1 },
+        // stable to old entry
+        UnstableStableToCase { entries: index_terms(5, [2]), offset: 5, offset_in_progress: 6, snap: .Some(snap_at(4, 2)), index: 4, term: 1, woffset: 5, woffset_in_progress: 6, wlen: 1 },
+    ]
+    for tt in tests {
+        let lg = Logger {}
+        let u = Unstable {
+            entries: tt.entries.clone()
+            offset: tt.offset
+            offset_in_progress: tt.offset_in_progress
+            snapshot: tt.snap.clone()
+        }
+        u.stable_to(mut lg, EntryId { term: tt.term, index: tt.index })
+        assert u.offset == tt.woffset
+        assert u.offset_in_progress == tt.woffset_in_progress
+        assert u.entries.len() == tt.wlen
+    }
+}
+
+priv struct UnstableTruncateCase {
+    entries: Vec<pact.pb.Entry>
+    offset: u64
+    offset_in_progress: u64
+    toappend: Vec<pact.pb.Entry>
+    woffset: u64
+    woffset_in_progress: u64
+    wentries: Vec<pact.pb.Entry>
+}
+
+test "TestUnstableTruncateAndAppend" {
+    // Go's `snap` column is nil in every row.
+    let tests: Vec<UnstableTruncateCase> = [
+        // append to the end
+        UnstableTruncateCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 5, toappend: index_terms(6, [1, 1]), woffset: 5, woffset_in_progress: 5, wentries: index_terms(5, [1, 1, 1]) },
+        UnstableTruncateCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 6, toappend: index_terms(6, [1, 1]), woffset: 5, woffset_in_progress: 6, wentries: index_terms(5, [1, 1, 1]) },
+        // replace the unstable entries
+        UnstableTruncateCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 5, toappend: index_terms(5, [2, 2]), woffset: 5, woffset_in_progress: 5, wentries: index_terms(5, [2, 2]) },
+        UnstableTruncateCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 5, toappend: index_terms(4, [2, 2, 2]), woffset: 4, woffset_in_progress: 4, wentries: index_terms(4, [2, 2, 2]) },
+        UnstableTruncateCase { entries: index_terms(5, [1]), offset: 5, offset_in_progress: 6, toappend: index_terms(5, [2, 2]), woffset: 5, woffset_in_progress: 5, wentries: index_terms(5, [2, 2]) },
+        // truncate the existing entries and append
+        UnstableTruncateCase { entries: index_terms(5, [1, 1, 1]), offset: 5, offset_in_progress: 5, toappend: index_terms(6, [2]), woffset: 5, woffset_in_progress: 5, wentries: index_terms(5, [1, 2]) },
+        UnstableTruncateCase { entries: index_terms(5, [1, 1, 1]), offset: 5, offset_in_progress: 5, toappend: index_terms(7, [2, 2]), woffset: 5, woffset_in_progress: 5, wentries: index_terms(5, [1, 1, 2, 2]) },
+        UnstableTruncateCase { entries: index_terms(5, [1, 1, 1]), offset: 5, offset_in_progress: 6, toappend: index_terms(6, [2]), woffset: 5, woffset_in_progress: 6, wentries: index_terms(5, [1, 2]) },
+        UnstableTruncateCase { entries: index_terms(5, [1, 1, 1]), offset: 5, offset_in_progress: 7, toappend: index_terms(6, [2]), woffset: 5, woffset_in_progress: 6, wentries: index_terms(5, [1, 2]) },
+    ]
+    for tt in tests {
+        let lg = Logger {}
+        let u = Unstable { entries: tt.entries.clone(), offset: tt.offset, offset_in_progress: tt.offset_in_progress }
+        u.truncate_and_append(mut lg, tt.toappend)
+        assert u.offset == tt.woffset
+        assert u.offset_in_progress == tt.woffset_in_progress
+        assert u.entries == tt.wentries
+    }
+}

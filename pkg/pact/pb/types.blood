@@ -84,6 +84,17 @@ pub fn Snapshot.term(s: Snapshot) -> u64 {
     if s.metadata is .Some(m) { m.term() } else { 0 }
 }
 
+/// `GetMetadata().GetConfState()`, or an empty one when absent.
+pub fn Snapshot.conf_state(s: Snapshot) -> ConfState {
+    if s.metadata is .Some(m) {
+        if m.conf_state is .Some(cs) { return cs.clone() }
+    }
+    ConfState {}
+}
+
+/// etcd's `IsEmptySnap`: a snapshot at index zero carries nothing.
+pub fn Snapshot.is_empty(s: Snapshot) -> bool { s.index() == 0 }
+
 /// A Raft message. See etcd's `raft.proto` for what each field means for each
 /// message type.
 @derive(Eq)

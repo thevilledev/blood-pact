@@ -1,0 +1,38 @@
+namespace pact.confmodel
+
+// A fault of the storage, not of Raft's rules. etcd asks the application to
+// write the entries of a `Ready` first and the `HardState` second, and to
+// write them together only "if persistent storage supports atomic writes".
+// `Params.torn_appends` lets a follower crash between the two writes: it
+// keeps the entries and forgets the commit index that came with them.
+//
+// The rule that a node does not campaign with committed, unapplied conf
+// changes looks only below the commit index. After a torn append a node holds
+// a second conf change without knowing that the first is committed, campaigns
+// with a configuration two changes old, and wins. realcode_tests.blood
+// replays the first counterexample below on `pact.RawNode`.
+
+test "torn append: a joint change from three voters to one splits the cluster" {
+    let o = run("torn shrink", Params { torn_appends: true, ..shrink_params() }, shrink())
+    let v = verify.breaks("torn shrink", o.proof, op: .Some("confchange"), kind: .Some(verify.FailureKind.Custom("election-safety")))
+    verify.assert_all_break([v])
+    assert o.steps == 12
+}
+
+@timeout(ms: 120000)
+test "torn append: growing from three voters to five splits the cluster" {
+    let o = run_to_depth("torn grow", Params { torn_appends: true, ..grow_params() }, grow(), .Some(14))
+    let v = verify.breaks("torn grow", o.proof, op: .Some("confchange"), kind: .Some(verify.FailureKind.Custom("election-safety")))
+    verify.assert_all_break([v])
+    assert o.steps == 13
+}
+
+/// Not every bound shows it. Here the node that tears is one whose
+/// acknowledgement the second removal needs, and the append that gets
+/// through later brings the commit index with it.
+@timeout(ms: 120000)
+test "torn append: two simple removals from three voters stay safe" {
+    let o = run("torn removes", Params { torn_appends: true, ..removes_params() }, removes())
+    assert o.proved
+    assert o.states == 1493685 && o.edges == 6530210
+}

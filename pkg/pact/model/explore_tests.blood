@@ -1,0 +1,143 @@
+namespace pact.model
+
+// The model as `verify` sees it, and the exploration tests: every reachable
+// state within the bounds satisfies the four safety invariants.
+
+impl verify.Model<State, Action> for Config {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(init()) }
+    fn actions(m: Self, s: State, mut out: Vec<Action>) { actions(m, s, mut out) }
+    fn step(m: Self, s: State, a: Action) -> Option<State> { step(m, s, a) }
+    fn check(_m: Self, s: State, mut out: Vec<verify.FailureId>) {
+        let b: u8 = broken(s)
+        if b == 0 { return }
+        let bit: u8 = 1
+        while bit <= BROKEN_OUTSIDE_MODEL {
+            if (b & bit) != 0 { out.push(verify.FailureId.invariant("raft", verify.FailureKind.Custom(broken_name(bit)))) }
+            bit = bit * 2
+        }
+    }
+}
+
+/// Kind-only names: they become the operation of a failure id, so a payload
+/// here would make every message its own failure.
+impl verify.Named<Action> for Config {
+    fn action_name(_m: Self, a: Action) -> str {
+        match a {
+            Action.Timeout(_) => "timeout",
+            Action.Deliver(_) => "deliver",
+            Action.Propose { .. } => "propose",
+            Action.Drop(_) => "drop",
+            Action.Duplicate(_) => "duplicate",
+        }
+    }
+}
+
+/// Prints one line of a test's result. `dbg` is stripped from a release
+/// build, and the numbers of a proof are worth reading there too: run with
+/// `--show-output`.
+priv fn report(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// What an exhaustive exploration found.
+pub struct Explored {
+    pub proved: bool
+    pub states: u64
+    pub edges: u64
+    pub depth: u64
+    pub ms: u64
+    pub text: str
+}
+
+/// Explores `c` exhaustively, with no bound on states or depth.
+priv fn explore_stats(label: str, c: Config) -> Explored {
+    let t0: u64 = std.perf.now_ns()
+    let found = verify.spec<Config, State, Action>(c).try_explore(.{ name: "raft" })
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            Explored { proved: true, states, edges, depth: depth.to_u64(), ms, text: "explore ${label}: proved states=${states} edges=${edges} depth=${depth} ms=${ms}" }
+        },
+        verify.Proof.Violated { id, witness, .. } => {
+            let trace: str = ""
+            if witness is verify.Witness.Trace { steps, .. } { trace = describe_trace(steps) }
+            Explored { proved: false, states: 0, edges: 0, depth: 0, ms, text: "explore ${label}: VIOLATED ${id.text()} ms=${ms}\n${trace}" }
+        },
+        verify.Proof.Bounded { states, edges, depth, .. } => {
+            Explored { proved: false, states, edges, depth: depth.to_u64(), ms, text: "explore ${label}: bounded, not a proof: states=${states} edges=${edges} depth=${depth}" }
+        },
+        verify.Proof.Unknown { detail, .. } => Explored { proved: false, states: 0, edges: 0, depth: 0, ms, text: "explore ${label}: unknown: ${detail}" },
+        _ => Explored { proved: false, states: 0, edges: 0, depth: 0, ms, text: "explore ${label}: unexpected verdict" },
+    }
+}
+
+/// Explores `c` and requires the verdict `Proved` over exactly `states`
+/// states and `edges` edges: the numbers in `docs/verification.md`.
+priv fn expect_explored(label: str, c: Config, states: u64, edges: u64) needs { std.test.Asserts, std.sys.Stdio } {
+    let r = explore_stats(label, c)
+    report(r.text)
+    assert r.proved
+    assert r.states == states
+    assert r.edges == edges
+}
+
+test "explore: one timeout, no proposals" {
+    provide { std.sys.Host } { expect_explored("one_timeout", one_timeout(), 628, 1419) }
+}
+
+test "explore: two timeouts, logs of one entry" {
+    provide { std.sys.Host } { expect_explored("two_timeouts_short_log", two_timeouts_short_log(), 27406, 99813) }
+}
+
+@timeout(ms: 120000)
+test "explore: two elections, logs of two entries, one value" {
+    provide { std.sys.Host } { expect_explored("two_elections", two_elections(), 2001862, 10246707) }
+}
+
+test "explore: one entry per append" {
+    provide { std.sys.Host } { expect_explored("one_entry_appends_with_value", one_entry_appends_with_value(), 380247, 1908205) }
+}
+
+test "explore: one election, a message lost and a message duplicated" {
+    provide { std.sys.Host } { expect_explored("lossy_election", lossy_election(), 14311, 55293) }
+}
+
+test "explore: one leader and one value, a message lost and a message duplicated" {
+    provide { std.sys.Host } { expect_explored("lossy_replication", lossy_replication(), 392288, 2492927) }
+}
+
+test "explore: one election, duplicates without limit" {
+    provide { std.sys.Host } { expect_explored("duplicates_forever", duplicates_forever(), 26690, 318769) }
+}
+
+test "explore: three timeouts, logs of one entry" {
+    provide { std.sys.Host } { expect_explored("three_timeouts(1)", three_timeouts(1), 407710, 2003496) }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore: three timeouts, logs of two entries" {
+    provide { std.sys.Host } { expect_explored("three_timeouts(2)", three_timeouts(2), 4296001, 23290800) }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore: three elections, nodes 1, 2, 3" {
+    provide { std.sys.Host } { expect_explored("three_elections_by(1, 2, 3)", three_elections_by(1, 2, 3), 2548121, 14160599) }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore: three elections, nodes 1, 2, 1" {
+    provide { std.sys.Host } { expect_explored("three_elections_by(1, 2, 1)", three_elections_by(1, 2, 1), 2049264, 11687989) }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "explore: two elections, one entry per append" {
+    provide { std.sys.Host } { expect_explored("two_elections_one_entry", two_elections_one_entry(), 2279998, 11566875) }
+}
+
+@tag("slow")
+@timeout(ms: 900000)
+test "explore: two elections, a message lost" {
+    provide { std.sys.Host } { expect_explored("two_elections_lossy", two_elections_lossy(), 6502474, 41249637) }
+}

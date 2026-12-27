@@ -1,0 +1,150 @@
+/// How `pkg/kv` is used as a Raft log: one atomic `WriteBatch` per Ready, `Stable` sync,
+/// ordered scans by big-endian index, key-by-key range delete, snapshot reads, reopen.
+namespace kvspike
+
+priv fn payload(index: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 { v.push(((index * 31 + i) & 255).to_u8()) }
+    v
+}
+
+/// Deletes every entry with index in `[from, to)`. kv has no range delete: scan the keys, then
+/// put one tombstone per key into the same atomic batch.
+priv fn delete_entries(mut db: kv.KvDb, from: u64, to: u64, mut batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+    let lo: Vec<u8> = entry_key(from)
+    let hi: Vec<u8> = entry_key(to)
+    let _ = db.scan_each(.Some(lo.view_of()), .Some(hi.view_of())) { k, _v => batch.delete(k) }?
+}
+
+/// First and last entry index in the log (`.None` when empty). kv scans forward only: the first
+/// key stops a `_while` scan at once; the last key needs a full pass (or a meta key kept in the batch).
+priv fn first_last(db: kv.KvDb) -> Option<(u64, u64)> needs { std.sys.Fs } fails { kv.Error } {
+    let first: Option<u64> = .None
+    let _ = db.scan_prefix_each_while(ENTRY_PREFIX) { k, _v =>
+        first = entry_index(k)
+        false
+    }?
+    let last: Option<u64> = .None
+    let _ = db.scan_prefix_each(ENTRY_PREFIX) { k, _v => last = entry_index(k) }?
+    match (first, last) {
+        (.Some(a), .Some(b)) => .Some((a, b)),
+        _ => .None,
+    }
+}
+
+/// `release_snapshot` hands a foreign snapshot back as `.Err(snap)`, and `Snapshot` is linear, so
+/// the `.Err` arm must consume it too. For a snapshot taken from `db` that arm never runs.
+priv fn release(mut db: kv.KvDb, move snap: kv.Snapshot) {
+    match db.release_snapshot(move snap) {
+        .Ok(_) => (),
+        .Err(back) => release(mut db, move back),
+    }
+}
+
+test "kv as a Raft log: atomic synced batch, get, ordered scan, range delete, snapshot, reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("kvspike")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.join("raft")?
+        let cfg = kv.Config { durability: .Stable }
+        {
+            let db = kv.KvDb.open_with(dir, cfg)?
+            defer kv.KvDb.close_quiet(move db)
+
+            // One Ready: entries 1..=10 and the hard state, in a single WAL frame + one fsync.
+            let b = kv.WriteBatch.new()
+            // Insert out of order on purpose: scan order comes from the key bytes.
+            for i in [7u64, 3, 10, 1, 2, 9, 4, 8, 6, 5, 300] { b.put(entry_key(i), payload(i)) }
+            b.put(HARD_STATE_KEY, u64_be(42))
+            b.put(b"m/tmp", b"x")
+            b.delete(b"m/tmp")
+            assert b.len() == 14 && b.fault() is .None
+            db.write_batch_with(b, .Stable)?
+
+            assert db.get(entry_key(3))? == .Some(payload(3))
+            assert db.get(HARD_STATE_KEY)? == .Some(u64_be(42))
+            assert db.get(b"m/tmp")? is .None
+            assert db.get(entry_key(11))? is .None
+            assert db.contains(entry_key(300))? && !db.contains(entry_key(299))?
+
+            // Prefix scan: ascending by index (256 < 300 proves big-endian, not little-endian).
+            let all: Vec<kv.Entry> = db.scan_prefix(ENTRY_PREFIX)?
+            assert all.len() == 11
+            for i in 0..10 { assert entry_index(all[i].key) == .Some(i + 1) }
+            assert entry_index(all[10].key) == .Some(300)
+            assert all[4].value == payload(5)
+
+            // Half-open range [4, 8): from inclusive, to exclusive.
+            let mid: Vec<kv.Entry> = db.scan(.Some(entry_key(4).view_of()), .Some(entry_key(8).view_of()))?
+            assert mid.len() == 4 && entry_index(mid[0].key) == .Some(4) && entry_index(mid[3].key) == .Some(7)
+            assert first_last(db)? == .Some((1, 300))
+
+            {
+                // A snapshot pins a view; later writes do not show through it. It is linear, so
+                // release it with `defer`: every `?` below is an exit path that must consume it.
+                let snap: kv.Snapshot = db.snapshot()
+                defer release(mut db, move snap)
+
+                // Compaction of the log prefix [1, 6) and a conflicting-suffix truncate [9, MAX),
+                // atomically with the new hard state.
+                let b2 = kv.WriteBatch.new()
+                delete_entries(mut db, 1, 6, mut b2)?
+                delete_entries(mut db, 9, std.u64.MAX, mut b2)?
+                b2.put(HARD_STATE_KEY, u64_be(43))
+                assert b2.len() == 5 + 3 + 1
+                db.write_batch_with(b2, .Stable)?
+                assert first_last(db)? == .Some((6, 8))
+                assert db.count()? == 4
+
+                assert db.get_at(entry_key(1), snap)? == .Some(payload(1))
+                assert db.scan_at(.None, .None, snap)?.len() == 12
+                assert db.stats().active_snapshots == 1
+            }
+            assert db.stats().active_snapshots == 0
+
+            // with_tx: read-your-writes transaction committed as one batch.
+            db.with_tx { tx =>
+                try {
+                    tx.put(entry_key(9), payload(9))?
+                    assert tx.get(entry_key(9))? == .Some(payload(9))
+                    .Ok(())
+                } catch { e => .Err(e) }
+            }?
+            assert !db.is_poisoned()
+            let st: kv.Stats = db.stats()
+            assert st.mem_entries > 0 && st.level_counts[0] == 0
+        }
+        // One writer per directory: a second open while the first is live fails Locked.
+        {
+            let db = kv.KvDb.open_with(dir, cfg)?
+            defer kv.KvDb.close_quiet(move db)
+            let second: Result<(), kv.Error> = try {
+                let other = kv.KvDb.open_with(dir, cfg)?
+                kv.KvDb.close_quiet(move other)
+            }
+            assert second == .Err(kv.Error.Locked)
+
+            // Reopened: everything acknowledged is there, in order.
+            assert first_last(db)? == .Some((6, 9))
+            assert db.get(HARD_STATE_KEY)? == .Some(u64_be(43))
+            assert db.get(entry_key(7))? == .Some(payload(7))
+            assert db.get(entry_key(1))? is .None
+            db.fsck()?
+
+            // A 2 MiB value (a snapshot chunk) replaced atomically: goes to a blob file past 1 KiB.
+            let big: Vec<u8> = Vec.filled(2 * 1024 * 1024, 7)
+            db.put(b"m/snap", big)?
+            let big2: Vec<u8> = Vec.filled(2 * 1024 * 1024 + 1, 9)
+            db.put(b"m/snap", big2)?
+            db.flush()?
+            let got: Vec<u8> = db.get(b"m/snap")? ?? []
+            assert got.len() == big2.len() && got[0] == 9
+            let st: kv.Stats = db.stats()
+            assert st.level_counts[0] == 1 && st.blob_files >= 1 && st.mem_entries == 0
+        }
+        let db = kv.KvDb.open_with(dir, cfg)?
+        defer kv.KvDb.close_quiet(move db)
+        assert (db.get(b"m/snap")? ?? []).len() == 2 * 1024 * 1024 + 1
+        assert first_last(db)? == .Some((6, 9))
+    }
+}

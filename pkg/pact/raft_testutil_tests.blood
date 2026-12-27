@@ -1,0 +1,700 @@
+namespace pact
+
+// Test support ported from etcd-io/raft v3.7.0 raft_test.go (and `ltoa` /
+// `diffu` from diff_test.go): the helpers and the `network` harness that the
+// ported raft tests share. Names are Go's, in snake_case.
+//
+// Where the Blood form differs from Go:
+//
+// - Storage is owned by the log. Go hands the same `*MemoryStorage` to the
+//   node and keeps using it; here a test reaches it as `r.raft_log.storage`,
+//   so the helpers that took `(r, s)` take only `r`, and `network.storage[id]`
+//   is `nw.peers[id].raft.raft_log.storage`.
+// - A node handed to `new_network` moves into the network. Go keeps using its
+//   own pointer to the node; here the test goes on with `nw.peers[id].raft`.
+// - Go's `requireEqualEntries` / `assertEqualMessages` exist to compare with
+//   `proto.Equal`. `==` on `pb.Entry` and `pb.Message` already compares field
+//   by field, presence included, so they are not ported.
+// - `Raft.new` fails `ConfigError` where `newRaft` panics, so the helpers
+//   that build a node fail too and tests write `?`.
+// - A private method is visible only in its own file. The helpers Go writes
+//   as test-only methods of `*raft` are public methods here, and the types of
+//   the network harness are public, so that every test file can use them.
+
+// ---- helpers on *raft --------------------------------------------------
+
+/// Go's `(*raft).readMessages`.
+pub fn Raft.read_messages<S: Storage>(mut r: Raft<S>) -> Vec<pb.Message> {
+    r.advance_messages_after_append()
+    std.mem.take(mut r.msgs)
+}
+
+/// Go's `(*raft).advanceMessagesAfterAppend`: delivers the messages that
+/// wait for the unstable state to be persisted, as if it had been.
+pub fn Raft.advance_messages_after_append<S: Storage>(mut r: Raft<S>) {
+    let msgs = r.take_messages_after_append()
+    while msgs.len() > 0 {
+        // Go drops the error too.
+        let _ = try r.step_or_send(move msgs)
+        msgs = r.take_messages_after_append()
+    }
+}
+
+/// Go's `(*raft).takeMessagesAfterAppend`.
+pub fn Raft.take_messages_after_append<S: Storage>(mut r: Raft<S>) -> Vec<pb.Message> {
+    std.mem.take(mut r.msgs_after_append)
+}
+
+/// Go's `(*raft).stepOrSend`.
+pub fn Raft.step_or_send<S: Storage>(mut r: Raft<S>, move msgs: Vec<pb.Message>) fails { StepError } {
+    for m in move msgs {
+        if m.to() == r.id {
+            r.step(move m)?
+        } else {
+            r.msgs.push(move m)
+        }
+    }
+}
+
+/// Go's `nextEnts(r, s)`: persists the unstable entries, runs the post-append
+/// steps, and returns the entries to apply, marking them applied.
+priv fn next_ents(mut r: Raft<MemoryStorage>) -> Vec<pb.Entry> {
+    // Append unstable entries.
+    let unstable = r.raft_log.next_unstable_ents()
+    r.raft_log.storage.append(unstable.view_of())
+    let last = r.raft_log.last_entry_id()
+    r.raft_log.stable_to(mut r.logger, last)
+
+    // Run post-append steps.
+    r.advance_messages_after_append()
+
+    // Return committed entries.
+    let ents = r.raft_log.next_committed_ents(true)
+    let committed = r.raft_log.committed
+    r.raft_log.applied_to(committed, 0)
+    ents
+}
+
+/// Go's `mustAppendEntry`.
+priv fn must_append_entry<S: Storage>(mut r: Raft<S>, move ents: Vec<pb.Entry>) {
+    if !r.append_entry(move ents) { fatal("entry unexpectedly dropped") }
+}
+
+/// Go's `(*raft).loadState` (raft.go), in the free-function form the ported
+/// tests call.
+priv fn load_state<S: Storage>(mut r: Raft<S>, state: pb.HardState) { r.load_state(state) }
+
+/// Go's `setRandomizedElectionTimeout`: fixes the timeout where a test needs
+/// a certain value.
+priv fn set_randomized_election_timeout<S: Storage>(mut r: Raft<S>, v: u64) {
+    r.randomized_election_timeout = v
+}
+
+/// Go's `expectOneMessage`.
+priv fn expect_one_message<S: Storage>(mut r: Raft<S>) -> pb.Message {
+    let msgs = r.read_messages()
+    if msgs.len() != 1 { fatal("expect one message, got ${msgs.len()}") }
+    msgs[0].clone()
+}
+
+/// Where node `id` sits in `r.trk.progress`: Go's `r.trk.Progress[id]` is
+/// `r.trk.progress.vals[progress_index(r, id)]`. Traps if there is none.
+priv fn progress_index<S: Storage>(r: Raft<S>, id: u64) -> u64 {
+    let .Some(pi) = r.trk.progress.position(id) else {
+        fatal("no progress for ${hex(id)}")
+        return 0
+    }
+    pi
+}
+
+// ---- configuration and storage ------------------------------------------
+
+/// Go's `idsBySize`: `[1, size]`.
+priv fn ids_by_size(size: u64) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(size)
+    for i in 0..size { ids.push(1 + i) }
+    ids
+}
+
+/// Go's `newTestConfig`. The storage is passed to `Raft.new` instead of being
+/// a field of the config.
+priv fn new_test_config(id: u64, election: u64, heartbeat: u64) -> Config {
+    Config {
+        id
+        election_tick: election
+        heartbeat_tick: heartbeat
+        max_size_per_msg: NO_LIMIT
+        max_inflight_msgs: 256
+    }
+}
+
+/// Go's `preVoteConfig`.
+priv fn pre_vote_config(mut c: Config) {
+    c.pre_vote = true
+}
+
+/// Go's `testMemoryStorageOptions`. Go uses closures; a stored closure cannot
+/// capture here, so the options are data.
+priv enum TestMemoryStorageOptions {
+    WithPeers(Vec<u64>)
+    WithLearners(Vec<u64>)
+}
+
+/// Go's `withPeers`.
+priv fn with_peers(peers: [u64]) -> TestMemoryStorageOptions { .WithPeers(peers.to_vec()) }
+
+/// Go's `withLearners`.
+priv fn with_learners(learners: [u64]) -> TestMemoryStorageOptions { .WithLearners(learners.to_vec()) }
+
+/// Go's `newTestMemoryStorage`. The options write the membership straight
+/// into the storage's snapshot, as in Go.
+priv fn new_test_memory_storage(opts: [TestMemoryStorageOptions]) -> MemoryStorage {
+    let ms = MemoryStorage.new()
+    for o in opts {
+        let meta = ms.snapshot.metadata.clone() ?? pb.SnapshotMetadata {}
+        let cs = meta.conf_state.clone() ?? pb.ConfState {}
+        match o {
+            .WithPeers(peers) => cs.voters = peers.clone(),
+            .WithLearners(learners) => cs.learners = learners.clone(),
+        }
+        meta.conf_state = .Some(move cs)
+        ms.snapshot.metadata = .Some(move meta)
+    }
+    ms
+}
+
+/// Go's `newTestRaft`.
+priv fn new_test_raft(id: u64, election: u64, heartbeat: u64, move storage: MemoryStorage) -> Raft<MemoryStorage> fails { ConfigError } {
+    Raft.new(new_test_config(id, election, heartbeat), move storage)?
+}
+
+/// Go's `newTestLearnerRaft`.
+priv fn new_test_learner_raft(id: u64, election: u64, heartbeat: u64, move storage: MemoryStorage) -> Raft<MemoryStorage> fails { ConfigError } {
+    let cfg = new_test_config(id, election, heartbeat)
+    Raft.new(cfg, move storage)?
+}
+
+/// Go's `entsWithConfig`: a node whose log holds one entry per term given.
+priv fn ents_with_config(config_func: Option<fn(mut Config)>, terms: [u64]) -> Raft<MemoryStorage> fails { ConfigError } {
+    let storage = MemoryStorage.new()
+    for i in 0..terms.len() {
+        storage.append([pb.Entry { index: .Some(i + 1), term: .Some(terms[i]) }])
+    }
+    let cfg = new_test_config(1, 5, 1)
+    if config_func is .Some(f) { f(mut cfg) }
+    let sm = Raft.new(cfg, move storage)?
+    sm.reset(terms[terms.len() - 1])
+    sm
+}
+
+/// Go's `votedWithConfig`: a node with `vote` and `term` set but no log
+/// entries, as if it had voted in the term and received nothing since.
+priv fn voted_with_config(config_func: Option<fn(mut Config)>, vote: u64, term: u64) -> Raft<MemoryStorage> fails { ConfigError } {
+    let storage = MemoryStorage.new()
+    storage.set_hard_state(pb.HardState { vote: .Some(vote), term: .Some(term) })
+    let cfg = new_test_config(1, 5, 1)
+    if config_func is .Some(f) { f(mut cfg) }
+    let sm = Raft.new(cfg, move storage)?
+    sm.reset(term)
+    sm
+}
+
+// ---- network -------------------------------------------------------------
+
+/// Go's `stateMachine` interface value as it is handed to `newNetwork`.
+pub enum StateMachine {
+    /// Go's nil: the network builds a fresh node for this slot.
+    Nil
+    /// Go's `*raft`. The network takes the node over and gives it the slot's
+    /// id and the network's membership.
+    Raft(Raft<MemoryStorage>)
+    /// Go's `nopStepper`, a `*blackHole`: swallows every message.
+    BlackHole
+}
+
+/// One peer of a `Network`: what Go keeps as a `stateMachine` in
+/// `network.peers`, with the interface's three methods.
+///
+/// Blood cannot edit an enum's payload in place, and tests work on
+/// `nw.peers[id].(*raft)` all the time, so a peer is kept flat: `raft` is
+/// Go's `nw.peers[id].(*raft)`. For a black hole it is an idle placeholder
+/// that no message ever reaches.
+pub struct NetworkPeer {
+    pub black_hole: bool
+    pub raft: Raft<MemoryStorage>
+}
+
+/// Go's `stateMachine.Step`.
+pub fn NetworkPeer.step(mut p: NetworkPeer, move m: pb.Message) fails { StepError } {
+    if p.black_hole { return }
+    p.raft.step(move m)?
+}
+
+/// Go's `stateMachine.readMessages`.
+pub fn NetworkPeer.read_messages(mut p: NetworkPeer) -> Vec<pb.Message> {
+    if p.black_hole { return [] }
+    p.raft.read_messages()
+}
+
+/// Go's `stateMachine.advanceMessagesAfterAppend`.
+pub fn NetworkPeer.advance_messages_after_append(mut p: NetworkPeer) {
+    if p.black_hole { return }
+    p.raft.advance_messages_after_append()
+}
+
+/// Go's `connem`: a directed connection.
+@derive(Copy, Eq, Hash)
+pub struct Connem {
+    pub from: u64
+    pub to: u64
+}
+
+/// Go's `network`: delivers messages between peers until none are left,
+/// dropping some on request.
+pub struct Network {
+    /// Go's optional `t`: when set, every delivered message is described.
+    /// Go writes the line to the test log; here it is kept in `log`.
+    pub t: bool = false
+    pub log: Vec<str> = []
+    /// Go's `peers map[uint64]stateMachine`, indexed by id: `peers[id]`, as
+    /// in Go. Ids are `[1, n]`, so `peers[0]` is an unused black hole.
+    pub peers: Vec<NetworkPeer>
+    pub dropm: Map<Connem, f64> = Map.new()
+    pub ignorem: Map<pb.MessageType, bool> = Map.new()
+    /// Called for each message sent. Returns true to send the message and
+    /// false to drop it. A stored function cannot capture, so where Go's
+    /// hooks keep the dropped messages in a captured variable, the network
+    /// keeps them in `hooked`.
+    pub msg_hook: Option<fn(pb.Message) -> bool> = .None
+    /// The messages `msg_hook` dropped, oldest first.
+    pub hooked: Vec<pb.Message> = []
+    /// Go draws drop decisions from the global `rand.Float64()`. The core
+    /// and its tests have no global randomness, so the network carries a
+    /// small seeded generator (SplitMix64) instead.
+    pub rng: u64 = 0x243F6A8885A308D3
+}
+
+/// The next value in `[0, 1)`: stands in for Go's `rand.Float64()`.
+pub fn Network.rand_float64(mut nw: Network) -> f64 {
+    nw.rng = nw.rng.wrapping_add(0x9E3779B97F4A7C15)
+    let z = nw.rng
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z = z ^ (z >> 31)
+    // 53 random bits, as many as an f64 holds exactly.
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Go's `newNetwork`: a network of `peers`, with ids `[1, n]` in order.
+priv fn new_network(move peers: Vec<StateMachine>) -> Network fails { ConfigError } {
+    new_network_with_config(.None, move peers)?
+}
+
+/// Go's `newNetworkWithConfig`: like `new_network`, but `config_func` edits
+/// the configuration of every node the network creates.
+priv fn new_network_with_config(config_func: Option<fn(mut Config)>, move peers: Vec<StateMachine>) -> Network fails { ConfigError } {
+    let size = peers.len()
+    let peer_addrs = ids_by_size(size)
+
+    let npeers: Vec<NetworkPeer> = Vec.with_capacity(size + 1)
+    npeers.push(NetworkPeer { black_hole: true, raft: black_hole_raft(1)? })
+
+    let j: u64 = 0
+    for p in move peers {
+        let id = peer_addrs[j]
+        j += 1
+        match move p {
+            .Nil => {
+                let storage = new_test_memory_storage([with_peers(peer_addrs)])
+                let cfg = new_test_config(id, 10, 1)
+                if config_func is .Some(f) { f(mut cfg) }
+                let sm = Raft.new(cfg, move storage)?
+                npeers.push(NetworkPeer { black_hole: false, raft: move sm })
+            },
+            .Raft(node) => {
+                let v = move node
+                let learners = v.trk.config.learners.ids().to_vec()
+                v.id = id
+                v.trk = tracker.ProgressTracker.new(v.trk.max_inflight, v.trk.max_inflight_bytes)
+                for i in 0..size {
+                    let pr = tracker.Progress {}
+                    if learners.contains(peer_addrs[i]) {
+                        pr.is_learner = true
+                        v.trk.config.learners.insert(peer_addrs[i])
+                    } else {
+                        v.trk.config.voters.incoming.insert(peer_addrs[i])
+                    }
+                    v.trk.progress.insert(peer_addrs[i], move pr)
+                }
+                v.reset(v.term)
+                npeers.push(NetworkPeer { black_hole: false, raft: move v })
+            },
+            .BlackHole => npeers.push(NetworkPeer { black_hole: true, raft: black_hole_raft(id)? }),
+        }
+    }
+    Network { peers: move npeers }
+}
+
+/// The placeholder node of a black hole.
+priv fn black_hole_raft(id: u64) -> Raft<MemoryStorage> fails { ConfigError } {
+    Raft.new(new_test_config(id, 10, 1), MemoryStorage.new())?
+}
+
+/// Go's `(*network).send`: delivers `msgs` and everything the peers send in
+/// answer, until the network is quiet.
+pub fn Network.send(mut nw: Network, move msgs: Vec<pb.Message>) {
+    let queue = move msgs
+    let head: u64 = 0
+    while head < queue.len() {
+        let m = std.mem.replace(mut queue[head], pb.Message {})
+        head += 1
+        let to = m.to()
+        // Go's map lookup of an unknown id gives a nil peer and panics.
+        if to == 0 || to >= nw.peers.len() { fatal("no peer ${hex(to)}") }
+        if nw.t { nw.log.push(describe_message(m) { d => quote(d) }) }
+        // Go drops the error too.
+        let _ = try nw.peers[to].step(move m)
+        nw.peers[to].advance_messages_after_append()
+        let out = nw.peers[to].read_messages()
+        for f in move nw.filter(move out) { queue.push(move f) }
+    }
+}
+
+/// Go's `(*network).drop`: drops messages from `from` to `to` with
+/// probability `perc`.
+pub fn Network.drop(mut nw: Network, from: u64, to: u64, perc: f64) {
+    nw.dropm.insert(Connem { from, to }, perc)
+}
+
+/// Go's `(*network).cut`: no messages between `one` and `other`.
+pub fn Network.cut(mut nw: Network, one: u64, other: u64) {
+    // always drop
+    nw.drop(one, other, 2.0)
+    // always drop
+    nw.drop(other, one, 2.0)
+}
+
+/// Go's `(*network).isolate`: no messages to or from `id`.
+pub fn Network.isolate(mut nw: Network, id: u64) {
+    // `peers[0]` is the unused slot, so `peers.len() - 1` peers exist.
+    for i in 0..nw.peers.len() - 1 {
+        let nid = i + 1
+        if nid != id {
+            // always drop
+            nw.drop(id, nid, 1.0)
+            // always drop
+            nw.drop(nid, id, 1.0)
+        }
+    }
+}
+
+/// Go's `(*network).ignore`: drops every message of type `t`.
+pub fn Network.ignore(mut nw: Network, t: pb.MessageType) {
+    nw.ignorem.insert(t, true)
+}
+
+/// Go's `(*network).recover`: forgets every drop and ignore rule.
+pub fn Network.recover(mut nw: Network) {
+    nw.dropm = Map.new()
+    nw.ignorem = Map.new()
+}
+
+/// Go's `(*network).filter`: the messages of `msgs` that the network lets
+/// through.
+pub fn Network.filter(mut nw: Network, move msgs: Vec<pb.Message>) -> Vec<pb.Message> {
+    let mm: Vec<pb.Message> = []
+    for m in move msgs {
+        if nw.ignorem.lookup(m.kind()) ?? false { continue }
+        if m.kind() is .MsgHup {
+            // hups never go over the network, so don't drop them but panic
+            fatal("unexpected msgHup")
+        } else {
+            let perc = nw.dropm.lookup(Connem { from: m.from(), to: m.to() }) ?? 0.0
+            let n = nw.rand_float64()
+            if n < perc { continue }
+        }
+        if nw.msg_hook is .Some(hook) {
+            if !hook(m) {
+                nw.hooked.push(move m)
+                continue
+            }
+        }
+        mm.push(move m)
+    }
+    mm
+}
+
+// ---- diff_test.go ----------------------------------------------------------
+
+/// Go's `ltoa`: a log as text, one entry per line. Go prints each entry with
+/// `e.String()`; here an entry is described the way etcd describes it,
+/// followed by its encoding so that field presence shows too.
+priv fn ltoa<S: Storage>(l: RaftLog<S>) -> str {
+    let s = "lastIndex: ${l.last_index()}\n"
+    s.push("applied:  ${l.applied}\n")
+    s.push("applying:  ${l.applying}\n")
+    let all = l.all_entries()
+    for i in 0..all.len() {
+        s.push("#$i: ${describe_entry(all[i]) { d => quote(d) }} [${std.enc.hex_str(all[i].encode())}]\n")
+    }
+    s
+}
+
+/// Go's `diffu`: empty when `a` and `b` are equal. Go shells out to
+/// `diff -u`; tests have no process to run, so this lists, line by line, what
+/// differs: `-` from `a`, `+` from `b`.
+priv fn diffu(a: str, b: str) -> str {
+    if a == b { return "" }
+    let la = a.lines()
+    let lb = b.lines()
+    let out = "--- base\n+++ other\n"
+    let n = std.num.max(la.len(), lb.len())
+    for i in 0..n {
+        let same = i < la.len() && i < lb.len() && la[i] == lb[i]
+        if same { continue }
+        if i < la.len() { out.push("-${la[i]}\n") }
+        if i < lb.len() { out.push("+${lb[i]}\n") }
+    }
+    out
+}
+
+// ---- the harness itself ----------------------------------------------------
+//
+// Not in raft_test.go: Go's harness has no tests of its own. These pin down
+// the parts of the port that the tests ported so far do not reach.
+
+/// A local message from node `id` to itself.
+priv fn local_msg(id: u64, kind: pb.MessageType) -> pb.Message {
+    pb.Message { from: .Some(id), to: .Some(id), kind: .Some(kind) }
+}
+
+/// A proposal of one entry, stepped at node `id`.
+priv fn local_prop(id: u64, data: str) -> pb.Message {
+    pb.Message {
+        from: .Some(id)
+        to: .Some(id)
+        kind: .Some(.MsgProp)
+        entries: [pb.Entry { data: .Some(std.bytes.of_str(data)) }]
+    }
+}
+
+test "network harness: fresh nodes elect a leader and replicate" {
+    let nt = new_network([.Nil, .Nil, .Nil])?
+    nt.t = true
+    nt.send([local_msg(1, .MsgHup)])
+
+    assert nt.peers.len() == 4
+    assert nt.peers[0].black_hole
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[3].raft.state is .Follower
+    for id in 1..4u64 {
+        assert nt.peers[id].raft.id == id
+        assert nt.peers[id].raft.term == 1
+        assert nt.peers[id].raft.lead == 1
+        assert nt.peers[id].raft.raft_log.committed == 1
+        assert nt.peers[id].raft.trk.voter_nodes() == [1, 2, 3]
+    }
+    // Every delivered message was described, the hup first.
+    assert nt.log.len() > 1
+    assert nt.log[0].contains("MsgHup")
+
+    nt.send([local_prop(1, "somedata")])
+    for id in 1..4u64 {
+        assert nt.peers[id].raft.raft_log.committed == 2
+    }
+    assert diffu(ltoa(nt.peers[1].raft.raft_log), ltoa(nt.peers[2].raft.raft_log)) == ""
+    assert diffu(ltoa(nt.peers[1].raft.raft_log), ltoa(nt.peers[3].raft.raft_log)) == ""
+}
+
+test "network harness: isolate, cut, ignore and recover" {
+    let nt = new_network([.Nil, .Nil, .Nil])?
+    nt.send([local_msg(1, .MsgHup)])
+
+    // Nothing leaves or reaches an isolated node.
+    nt.isolate(1)
+    assert nt.dropm.len() == 4
+    nt.send([local_prop(1, "a")])
+    assert nt.peers[1].raft.raft_log.last_index() == 2
+    assert nt.peers[1].raft.raft_log.committed == 1
+    assert nt.peers[2].raft.raft_log.last_index() == 1
+    assert nt.peers[3].raft.raft_log.last_index() == 1
+
+    // After recovery a heartbeat round brings the followers up to date.
+    nt.recover()
+    assert nt.dropm.len() == 0
+    nt.send([local_msg(1, .MsgBeat)])
+    for id in 1..4u64 {
+        assert nt.peers[id].raft.raft_log.committed == 2
+    }
+
+    // A cut link drops both directions; the other follower still commits.
+    nt.cut(1, 3)
+    assert nt.dropm.len() == 2
+    nt.send([local_prop(1, "b")])
+    assert nt.peers[1].raft.raft_log.committed == 3
+    assert nt.peers[2].raft.raft_log.committed == 3
+    assert nt.peers[3].raft.raft_log.last_index() == 2
+
+    // An ignored message type is dropped everywhere.
+    nt.recover()
+    nt.ignore(.MsgApp)
+    nt.send([local_prop(1, "c")])
+    assert nt.peers[1].raft.raft_log.last_index() == 4
+    assert nt.peers[1].raft.raft_log.committed == 3
+    assert nt.peers[2].raft.raft_log.last_index() == 3
+
+    nt.recover()
+    assert nt.ignorem.len() == 0
+    nt.send([local_msg(1, .MsgBeat)])
+    for id in 1..4u64 {
+        assert nt.peers[id].raft.raft_log.committed == 4
+    }
+    assert diffu(ltoa(nt.peers[1].raft.raft_log), ltoa(nt.peers[3].raft.raft_log)) == ""
+}
+
+test "network harness: drop takes a probability" {
+    let nt = new_network([.Nil, .Nil])?
+    let msgs: Vec<pb.Message> = []
+    for _ in 0..1000u64 {
+        msgs.push(pb.Message { from: .Some(1), to: .Some(2), kind: .Some(.MsgHeartbeat) })
+    }
+
+    // No rule: everything passes.
+    assert nt.filter(msgs.clone()).len() == 1000
+
+    nt.drop(1, 2, 0.5)
+    let passed = nt.filter(msgs.clone()).len()
+    assert passed > 400 && passed < 600
+
+    // The rule is directed.
+    nt.drop(1, 2, 1.0)
+    assert nt.filter(msgs.clone()).len() == 0
+    let back: Vec<pb.Message> = [pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgHeartbeatResp) }]
+    assert nt.filter(move back).len() == 1
+
+    // The generator is seeded: a second network, asked the same things in
+    // the same order, decides the same way.
+    let other = new_network([.Nil, .Nil])?
+    assert other.filter(msgs.clone()).len() == 1000
+    other.drop(1, 2, 0.5)
+    assert other.filter(msgs.clone()).len() == passed
+}
+
+/// A message hook that holds back every MsgAppResp.
+priv fn hold_app_resps(m: pb.Message) -> bool { !(m.kind() is .MsgAppResp) }
+
+test "network harness: msg_hook holds messages back" {
+    let nt = new_network([.Nil, .Nil, .Nil])?
+    nt.send([local_msg(1, .MsgHup)])
+
+    nt.msg_hook = .Some(hold_app_resps)
+    nt.send([local_prop(1, "somedata")])
+    // Both followers appended and answered; the answers were held.
+    assert nt.peers[2].raft.raft_log.last_index() == 2
+    assert nt.peers[3].raft.raft_log.last_index() == 2
+    assert nt.peers[1].raft.raft_log.committed == 1
+    assert nt.hooked.len() == 2
+    for m in nt.hooked {
+        assert m.kind() is .MsgAppResp
+        assert m.to() == 1
+    }
+
+    // stop holding, and deliver what was held
+    nt.msg_hook = .None
+    let held = std.mem.take(mut nt.hooked)
+    nt.send(move held)
+    for id in 1..4u64 {
+        assert nt.peers[id].raft.raft_log.committed == 2
+    }
+}
+
+test "network harness: config func and black holes" {
+    let nt = new_network_with_config(.Some(pre_vote_config), [.Nil, .BlackHole, .BlackHole])?
+    assert nt.peers[1].raft.pre_vote
+    assert !nt.peers[1].black_hole
+    assert nt.peers[2].black_hole
+    assert nt.peers[3].black_hole
+
+    // The pre-vote requests vanish, so the campaign goes nowhere.
+    nt.send([local_msg(1, .MsgHup)])
+    assert nt.peers[1].raft.state is .PreCandidate
+    assert nt.peers[1].raft.term == 0
+
+    // Without the config func the node campaigns outright.
+    let plain = new_network([.Nil, .BlackHole, .BlackHole])?
+    plain.send([local_msg(1, .MsgHup)])
+    assert plain.peers[1].raft.state is .Candidate
+    assert plain.peers[1].raft.term == 1
+}
+
+test "network harness: a given node takes the slot's id and keeps its learners" {
+    let n1 = new_test_learner_raft(1, 10, 1, new_test_memory_storage([with_peers([1]), with_learners([2])]))?
+    let n2 = new_test_learner_raft(2, 10, 1, new_test_memory_storage([with_peers([1]), with_learners([2])]))?
+    assert !n1.is_learner
+    assert n2.is_learner
+    // Built as node 7, it becomes node 3 in the network.
+    let n3 = new_test_raft(7, 10, 1, new_test_memory_storage([with_peers([7])]))?
+
+    let nt = new_network([.Raft(move n1), .Raft(move n2), .Raft(move n3)])?
+    assert nt.peers[3].raft.id == 3
+    for id in 1..3u64 {
+        assert nt.peers[id].raft.trk.voter_nodes() == [1, 3]
+        assert nt.peers[id].raft.trk.learner_nodes() == [2]
+        let pr2 = progress_index(nt.peers[id].raft, 2)
+        assert nt.peers[id].raft.trk.progress.vals[pr2].is_learner
+    }
+    // The third node knew no learners, so it sees three voters.
+    assert nt.peers[3].raft.trk.voter_nodes() == [1, 2, 3]
+}
+
+test "raft test helpers" {
+    // ents_with_config and voted_with_config
+    let e = ents_with_config(.None, [1, 2, 3])?
+    assert e.term == 3
+    assert e.raft_log.last_entry_id() == EntryId { term: 3, index: 3 }
+    assert !e.pre_vote
+    let ep = ents_with_config(.Some(pre_vote_config), [1])?
+    assert ep.pre_vote
+    let v = voted_with_config(.None, 2, 5)?
+    assert v.term == 5
+    assert v.vote == 2
+    assert v.raft_log.last_index() == 0
+
+    // set_randomized_election_timeout
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    set_randomized_election_timeout(mut r, 12)
+    for _ in 0..11u64 { r.tick() }
+    assert r.state is .Follower
+    r.tick()
+    assert r.state is .Candidate
+
+    // expect_one_message
+    let l = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    l.become_candidate()
+    l.become_leader()
+    l.bcast_append()
+    let m = expect_one_message(mut l)
+    assert m.kind() is .MsgApp
+    assert m.to() == 2
+
+    // next_ents persists, runs the post-append steps and hands out what to
+    // apply.
+    let s = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1])]))?
+    s.step(local_msg(1, .MsgHup))?
+    let ents = next_ents(mut s)
+    assert s.state is .Leader
+    assert ents == [pb.Entry { term: .Some(1), index: .Some(1) }]
+    assert s.raft_log.applied == 1
+    assert s.raft_log.storage.last_index() == 0
+    assert next_ents(mut s).len() == 0
+    assert s.raft_log.storage.last_index() == 1
+
+    // must_append_entry and load_state
+    must_append_entry(mut s, [pb.Entry { data: .Some(std.bytes.of_str("x")) }])
+    assert s.raft_log.last_index() == 2
+    load_state(mut s, pb.HardState { term: .Some(4), vote: .Some(1), commit: .Some(2) })
+    assert s.term == 4
+    assert s.vote == 1
+    assert s.raft_log.committed == 2
+}

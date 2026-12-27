@@ -1,0 +1,634 @@
+namespace pact.model
+
+// The harness around the real core: three `pact.RawNode`s over
+// `pact.MemoryStorage` and a set of in-flight messages, driven by the model's
+// actions. After every input the node's Ready loop runs to quiescence, as an
+// application with synchronous storage would run it.
+//
+// The harness observes the real nodes as a model `State`, so the projection
+// used by `Spec.refine` is the identity. It never calls the model's `step`:
+// the only model code it shares is the bounds (`timeout_allowed` and
+// friends), the message set (`bag_add`, `bag_remove`), the packing, and
+// `note_history`, which derives the history variables from observed states.
+
+/// The real index the model's index 0 stands for: the index of the snapshot
+/// every node starts from.
+priv const BASE_INDEX: u64 = 2
+
+/// A node over a store that holds a snapshot at `BASE_INDEX`, `BASE_TERM`
+/// naming voters 1, 2, 3, and nothing else: no hard state, so term 0.
+priv fn new_node(c: Config, id: u64) -> pact.RawNode<pact.MemoryStorage> fails { pact.ConfigError, pact.StorageError } {
+    let s = pact.MemoryStorage.new()
+    s.apply_snapshot(pact.pb.Snapshot {
+        metadata: .Some(pact.pb.SnapshotMetadata {
+            conf_state: .Some(pact.pb.ConfState { voters: [1, 2, 3] })
+            index: .Some(BASE_INDEX)
+            term: .Some(BASE_TERM.to_u64())
+        })
+    })?
+    // One entry per append: a size limit below the size of any entry. The
+    // limit on entries handed out per Ready defaults to the same number, so
+    // it is lifted explicitly.
+    let per_msg: u64 = if c.entries_per_msg == 0 { pact.NO_LIMIT } else { 1 }
+    pact.RawNode.new(pact.Config {
+        id
+        election_tick: 10
+        heartbeat_tick: 1
+        max_size_per_msg: per_msg
+        max_committed_size_per_ready: pact.NO_LIMIT
+        max_inflight_msgs: 256
+    }, move s)?
+}
+
+/// Handles every pending Ready as an application with synchronous storage
+/// does: persist the hard state and the entries, send the messages, advance.
+priv fn settle(mut rn: pact.RawNode<pact.MemoryStorage>, mut out: Vec<pact.pb.Message>) {
+    while rn.has_ready() {
+        let rd = rn.ready()
+        if rd.hard_state is .Some(hs) { rn.raft.raft_log.storage.set_hard_state(hs.clone()) }
+        rn.raft.raft_log.storage.append(rd.entries.view_of())
+        for m in rd.messages { out.push(m.clone()) }
+        rn.advance()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages: model to raftpb and back
+// ---------------------------------------------------------------------------
+
+/// The raftpb message the core sends for `m`, field for field, including
+/// which optional fields are present.
+priv fn to_pb(m: Msg) -> pact.pb.Message {
+    let out = pact.pb.Message { from: .Some(m.from.to_u64()), to: .Some(m.to.to_u64()), term: .Some(m.term.to_u64()) }
+    if m.kind == VOTE {
+        out.kind = .Some(.MsgVote)
+        out.index = .Some(BASE_INDEX + m.index.to_u64())
+        out.log_term = .Some(m.log_term.to_u64())
+    } else if m.kind == VOTE_RESP {
+        out.kind = .Some(.MsgVoteResp)
+        if m.reject { out.reject = .Some(true) }
+    } else if m.kind == APP {
+        out.kind = .Some(.MsgApp)
+        out.index = .Some(BASE_INDEX + m.index.to_u64())
+        out.log_term = .Some(m.log_term.to_u64())
+        out.commit = .Some(BASE_INDEX + m.commit.to_u64())
+        let n: u8 = log_len(m.entries)
+        let k: u8 = 1
+        while k <= n {
+            let e: u32 = log_at(m.entries, k)
+            let v: u8 = entry_val(e)
+            let data: Option<Vec<u8>> = if v == 0 { .None } else { .Some([v]) }
+            out.entries.push(pact.pb.Entry {
+                term: .Some(entry_term(e).to_u64())
+                index: .Some(BASE_INDEX + (m.index + k).to_u64())
+                data: move data
+            })
+            k += 1
+        }
+    } else {
+        out.kind = .Some(.MsgAppResp)
+        out.index = .Some(BASE_INDEX + m.index.to_u64())
+        if m.reject {
+            out.reject = .Some(true)
+            out.reject_hint = .Some(BASE_INDEX + m.hint.to_u64())
+            out.log_term = .Some(m.log_term.to_u64())
+        }
+    }
+    out
+}
+
+/// A real index relative to the base, if the packing can hold it.
+priv fn rel(index: u64) -> Option<u8> {
+    if index < BASE_INDEX || index - BASE_INDEX > 7 { return .None }
+    .Some((index - BASE_INDEX).to_u8())
+}
+
+/// One real entry as a packed model entry, if the packing can hold it.
+priv fn pack_entry(e: pact.pb.Entry) -> Option<u32> {
+    let t: u64 = e.term()
+    let d = e.data()
+    if t < 1 || t > TERM_CAP.to_u64() || d.len() > 1 { return .None }
+    let v: u8 = if d.len() == 1 { d[0] } else { 0 }
+    if v > VALUE_CAP { return .None }
+    .Some(entry(t.to_u8(), v))
+}
+
+/// The model message for a message the core sent, or `.None` if the model
+/// has no such message. The caller checks that `to_pb` gives the original
+/// back, so nothing the core sent is lost in the translation.
+priv fn from_pb(pm: pact.pb.Message) -> Option<Msg> {
+    if pm.from() < 1 || pm.from() > 3 || pm.to() < 1 || pm.to() > 3 || pm.term() > TERM_CAP.to_u64() { return .None }
+    let m = Msg { kind: VOTE, from: pm.from().to_u8(), to: pm.to().to_u8(), term: pm.term().to_u8() }
+    if pm.log_term() > TERM_CAP.to_u64() { return .None }
+    m.log_term = pm.log_term().to_u8()
+    m.reject = pm.reject()
+    match pm.kind() {
+        .MsgVote => {
+            m.kind = VOTE
+            m.index = rel(pm.index())?
+        },
+        .MsgVoteResp => {
+            m.kind = VOTE_RESP
+        },
+        .MsgApp => {
+            m.kind = APP
+            m.index = rel(pm.index())?
+            m.commit = rel(pm.commit())?
+            if pm.entries.len() > LOG_CAP.to_u64() { return .None }
+            let k: u8 = 0
+            for e in pm.entries {
+                m.entries = log_splice(m.entries, k, pack_entry(e)?)
+                k += 1
+            }
+        },
+        .MsgAppResp => {
+            m.kind = APP_RESP
+            m.index = rel(pm.index())?
+            if m.reject { m.hint = rel(pm.reject_hint())? }
+        },
+        _ => return .None,
+    }
+    .Some(m)
+}
+
+// ---------------------------------------------------------------------------
+// Observation
+// ---------------------------------------------------------------------------
+
+/// Writes what node `i` is into `s`, in the model's terms. Sets
+/// `FAULT_HARNESS` if the node is in a state the model cannot express, or is
+/// not quiescent.
+priv fn observe_node(mut s: State, i: u64, rn: pact.RawNode<pact.MemoryStorage>) {
+    let r = rn.raft
+    let ok: bool = true
+    let id: u64 = i + 1
+    if r.id != id || r.term > TERM_CAP.to_u64() || r.vote > 3 || r.lead > 3 { ok = false }
+    s.term[i] = (r.term & 7).to_u8()
+    s.vote[i] = (r.vote & 3).to_u8()
+    s.lead[i] = (r.lead & 3).to_u8()
+    s.role[i] = match r.state {
+        .Follower => FOLLOWER,
+        .Candidate => CANDIDATE,
+        .Leader => LEADER,
+        .PreCandidate => {
+            ok = false
+            FOLLOWER
+        },
+    }
+    if rel(r.raft_log.committed) is .Some(c) { s.commit[i] = c } else { ok = false }
+
+    // The log. Everything is in stable storage once the node is quiescent.
+    let log: u32 = 0
+    let ents = r.raft_log.all_entries()
+    if ents.len() > LOG_CAP.to_u64() { ok = false }
+    let k: u8 = 0
+    for e in ents {
+        if k < LOG_CAP {
+            if e.index() != BASE_INDEX + k.to_u64() + 1 || !(e.kind() is .EntryNormal) { ok = false }
+            if pack_entry(e) is .Some(p) { log = log_splice(log, k, p) } else { ok = false }
+        }
+        k += 1
+    }
+    s.log[i] = log
+
+    // The votes a candidate has recorded.
+    let votes: u8 = 0
+    for j in 0..r.trk.votes.ids.len() {
+        let voter: u64 = r.trk.votes.ids[j]
+        if voter < 1 || voter > 3 {
+            ok = false
+        } else {
+            let bits: u8 = if r.trk.votes.vals[j] { 1 } else { 2 }
+            votes = votes | (bits << ((voter - 1).to_u8() * 2))
+        }
+    }
+    s.votes[i] = votes
+
+    // A leader's progress for the two followers. A node that is not a leader
+    // never reads its progress before `reset` rebuilds it, so it is not part
+    // of the observation.
+    for p in 0..NODES { s.prog[i * 3 + p] = 0 }
+    if r.trk.progress.ids.len() != 3 { ok = false }
+    if r.state is .Leader && r.trk.progress.ids.len() == 3 {
+        let last: u64 = r.raft_log.last_index()
+        for p in 0..NODES {
+            let pr = r.trk.progress.vals[p]
+            if r.trk.progress.ids[p] != p + 1 || pr.is_learner || pr.pending_snapshot != 0 { ok = false }
+            if p == i {
+                // Its own progress follows from its log.
+                if pr.matched != last || pr.next != last + 1 || !(pr.state is .StateReplicate) { ok = false }
+            } else {
+                let out = Prog { paused: pr.msg_app_flow_paused }
+                // `matched` is 0 until the follower answers; that and the
+                // base are the same to the model: nothing known beyond it.
+                if pr.matched > BASE_INDEX {
+                    if rel(pr.matched) is .Some(x) { out.matched = x } else { ok = false }
+                }
+                if pr.sent_commit > BASE_INDEX {
+                    if rel(pr.sent_commit) is .Some(x) { out.sent_commit = x } else { ok = false }
+                }
+                if rel(pr.next) is .Some(x) { out.next = x } else { ok = false }
+                match pr.state {
+                    .StateProbe => out.replicate = false,
+                    .StateReplicate => out.replicate = true,
+                    .StateSnapshot => ok = false,
+                }
+                s.prog[i * 3 + p] = out.pack()
+            }
+        }
+    }
+
+    // Quiescence: nothing left to persist, send or apply, and the store
+    // agrees with the node.
+    if rn.has_ready() || r.msgs.len() != 0 || r.msgs_after_append.len() != 0 { ok = false }
+    if r.raft_log.has_next_or_in_progress_unstable_ents() || r.raft_log.has_next_or_in_progress_snapshot() { ok = false }
+    if r.raft_log.applied != r.raft_log.committed || r.raft_log.applying != r.raft_log.committed { ok = false }
+    let hs = r.raft_log.storage.hard_state()
+    let fresh: bool = r.term == 0 && r.vote == 0 && r.raft_log.committed == BASE_INDEX
+    if !fresh && (hs.term() != r.term || hs.vote() != r.vote || hs.commit() != r.raft_log.committed) { ok = false }
+    if r.lead_transferee != 0 || r.is_learner || r.read_states.len() != 0 || r.pending_read_index_messages.len() != 0 { ok = false }
+    if r.heartbeat_elapsed != 0 || r.raft_log.applying_ents_paused { ok = false }
+    if !ok { s.fault = s.fault | FAULT_HARNESS }
+}
+
+/// The appends in flight to one follower, as the leader's window has them:
+/// four bits for each index from the base on, counting the appends that end
+/// there. The window is a ring buffer whose raw fields differ between equal
+/// queues, so it is read by freeing a copy step by step.
+priv fn inflight_digest(pr: pact.tracker.Progress) -> u32 {
+    if pr.inflights.count() == 0 { return 0 }
+    let probe = pr.inflights.clone()
+    let left: u64 = probe.count()
+    let out: u32 = 0
+    for k in 0..7u32 {
+        probe.free_le(BASE_INDEX + k.to_u64())
+        let now: u64 = probe.count()
+        let freed: u64 = left - now
+        left = now
+        out = out | ((if freed > 15 { 15u32 } else { freed.to_u32() }) << (k * 4))
+    }
+    // Anything still in flight is past every index the model can hold.
+    if left != 0 { out = out | 0xf000_0000 }
+    out
+}
+
+/// State of node `i` that the model does not have and that is not provably
+/// dead: whether the leader has heard from each follower, the size of the
+/// uncommitted tail, the index up to which a configuration change may be
+/// pending, and the election clock. With `inflight_digest` for each
+/// follower it is part of a node's key: two implementation states that
+/// differ here are kept apart and both explored, although they look the same
+/// to the model.
+priv fn hidden_of(i: u64, rn: pact.RawNode<pact.MemoryStorage>) -> u64 {
+    let r = rn.raft
+    let h: u64 = (r.uncommitted_size & 0xffff) | ((r.pending_conf_index & 0xff) << 16u64) | ((r.election_elapsed & 0xff) << 24u64)
+    if r.state is .Leader {
+        for p in 0..r.trk.progress.ids.len() {
+            if p != i && p < 3 {
+                if r.trk.progress.vals[p].recent_active { h = h | (1u64 << (32 + p)) }
+            }
+        }
+    }
+    h
+}
+
+/// The in-flight windows of a leader, by follower; zero for other nodes,
+/// whose progress `reset` replaces before it is next used.
+priv fn inflight_of(i: u64, rn: pact.RawNode<pact.MemoryStorage>) -> [u32; 3] {
+    let out: [u32; 3] = [0u32; 3]
+    let r = rn.raft
+    if r.state is .Leader {
+        for p in 0..r.trk.progress.ids.len() {
+            if p != i && p < 3 { out[p] = inflight_digest(r.trk.progress.vals[p]) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The system under test
+// ---------------------------------------------------------------------------
+
+/// What identifies the state of one real node: what the model sees of it,
+/// and its hidden state.
+@derive(Copy, Eq, Hash)
+pub struct NodeKey {
+    pub id: u8
+    pub term: u8
+    pub vote: u8
+    pub role: u8
+    pub lead: u8
+    pub commit: u8
+    pub votes: u8
+    pub log: u32
+    pub prog: [u16; 3]
+    pub hidden: u64
+    pub inflight: [u32; 3]
+}
+
+/// What identifies an implementation state: the observation (which holds
+/// the messages in flight, the budgets and the history) and the three node
+/// states, as indexes into the harness's pool of nodes.
+@derive(Copy, Eq, Hash)
+pub struct Fingerprint {
+    pub obs: State
+    pub nodes: [u32; 3]
+}
+
+/// Three real nodes and the messages in flight.
+///
+/// The harness keeps every node state it has met once, in `pool`, and every
+/// cluster state once, in `states`; a snapshot is an index into `states`.
+/// `apply` copies one node out of the pool, gives it its input, runs it to
+/// quiescence and files the result. An action that is not legal is refused
+/// before any node is touched.
+pub struct Harness {
+    pub cfg: Config
+    pub pool: Vec<pact.RawNode<pact.MemoryStorage>> = []
+    pub pool_ids: Map<NodeKey, u32> = Map.new()
+    pub states: Vec<Fingerprint> = []
+    pub ids: Map<Fingerprint, u64> = Map.new()
+    /// The state the harness is in: an index into `states`.
+    pub at: u64 = 0
+    /// Before every input, observe all three nodes again and compare them
+    /// with the observation the state was filed under.
+    pub thorough: bool = false
+    pub resets: u64 = 0
+    pub applies: u64 = 0
+    pub accepted: u64 = 0
+    /// Messages the core sent, and how many of them were already in flight.
+    pub sent: u64 = 0
+    pub resent: u64 = 0
+}
+
+pub fn Harness.new(cfg: Config) -> Harness { Harness { cfg } }
+
+priv fn node_key(s: State, i: u64, rn: pact.RawNode<pact.MemoryStorage>) -> NodeKey {
+    NodeKey {
+        id: i.to_u8() + 1
+        term: s.term[i]
+        vote: s.vote[i]
+        role: s.role[i]
+        lead: s.lead[i]
+        commit: s.commit[i]
+        votes: s.votes[i]
+        log: s.log[i]
+        prog: [s.prog[i * 3], s.prog[i * 3 + 1], s.prog[i * 3 + 2]]
+        hidden: hidden_of(i, rn)
+        inflight: inflight_of(i, rn)
+    }
+}
+
+/// Whether two nodes filed under one key agree in state the key does not
+/// hold: the votes and the configuration as the tracker has them, and the
+/// counters around applying entries. What is left out of both is state that
+/// no input of this harness can read: the random election timeout and its
+/// generator, which only a tick consults; the log lines; the progress of a
+/// node that is not leader, which `reset` replaces before it is next used;
+/// and the raw layout of an in-flight window, of which only the queue
+/// matters. The byte counts of a window matter only with a byte limit, and
+/// the harness sets none.
+priv fn same_node(a: pact.RawNode<pact.MemoryStorage>, b: pact.RawNode<pact.MemoryStorage>) -> bool {
+    let x = a.raft
+    let y = b.raft
+    if x.trk.votes != y.trk.votes || x.trk.config != y.trk.config { return false }
+    x.heartbeat_elapsed == y.heartbeat_elapsed && x.raft_log.applying_ents_size == y.raft_log.applying_ents_size && x.raft_log.applying_ents_paused == y.raft_log.applying_ents_paused
+}
+
+/// Files a node under its key and returns its place in the pool. A node
+/// that has the key of a pooled one but is not the same sets
+/// `FAULT_HARNESS` in `s`: the key would be too coarse.
+priv fn file_node(mut sut: Harness, mut s: State, i: u64, move rn: pact.RawNode<pact.MemoryStorage>) -> u32 {
+    let key: NodeKey = node_key(s, i, rn)
+    if sut.pool_ids.lookup(key) is .Some(at) {
+        if !same_node(sut.pool[at.to_u64()], rn) { s.fault = s.fault | FAULT_HARNESS }
+        return at
+    }
+    let at: u32 = sut.pool.len().to_u32()
+    sut.pool.push(move rn)
+    sut.pool_ids.insert(key, at)
+    at
+}
+
+/// Files a cluster state and makes it the current one.
+priv fn file_state(mut sut: Harness, fp: Fingerprint) {
+    if sut.ids.lookup(fp) is .Some(id) {
+        sut.at = id
+        return
+    }
+    let id: u64 = sut.states.len()
+    sut.states.push(fp)
+    sut.ids.insert(fp, id)
+    sut.at = id
+}
+
+impl verify.Sut<State, Action> for Harness {
+    fn reset(mut sut: Self) {
+        sut.resets += 1
+        sut.pool = []
+        sut.pool_ids = Map.new()
+        sut.states = []
+        sut.ids = Map.new()
+        let obs: State = init()
+        let nodes: [u32; 3] = [0u32; 3]
+        for i in 0..NODES {
+            let made: Option<pact.RawNode<pact.MemoryStorage>> = try new_node(sut.cfg, i + 1)
+            match move made {
+                .Some(rn) => {
+                    observe_node(mut obs, i, rn)
+                    nodes[i] = file_node(mut sut, mut obs, i, move rn)
+                },
+                .None => obs.fault = obs.fault | FAULT_HARNESS,
+            }
+        }
+        file_state(mut sut, Fingerprint { obs, nodes })
+    }
+
+    fn apply(mut sut: Self, a: Action) fails { verify.Refused } {
+        sut.applies += 1
+        let c: Config = sut.cfg
+        let fp: Fingerprint = sut.states[sut.at]
+        let was: State = fp.obs
+        // A state the model cannot express is the end of the road.
+        if (was.fault & FAULT_HARNESS) != 0 { fail verify.Refused {} }
+        let next: State = was
+
+        // Which node takes the input, and whether the bounds allow it. The
+        // facts come from the observation of the real nodes.
+        let target: u8 = 0
+        let deliver: u64 = 0
+        let value: u8 = 0
+        match a {
+            Action.Timeout(id) => {
+                if id < 1 || id > 3 { fail verify.Refused {} }
+                let i: u64 = (id - 1).to_u64()
+                if !timeout_allowed(c, was.timeouts, id, was.role[i], was.term[i], log_len(was.log[i])) { fail verify.Refused {} }
+                next.timeouts += 1
+                target = id
+            },
+            Action.Deliver(w) => {
+                if !bag_has(was, w) { fail verify.Refused {} }
+                bag_remove(mut next, w)
+                target = unpack(w).to
+                deliver = w
+            },
+            Action.Propose { n, v } => {
+                if n < 1 || n > 3 { fail verify.Refused {} }
+                let i: u64 = (n - 1).to_u64()
+                if !propose_allowed(c, was.proposed, v, was.role[i], log_len(was.log[i])) { fail verify.Refused {} }
+                next.proposed += 1
+                target = n
+                value = v
+            },
+            Action.Drop(w) => {
+                if !drop_allowed(c, was.drops) || !bag_has(was, w) { fail verify.Refused {} }
+                next.drops += 1
+                bag_remove(mut next, w)
+            },
+            Action.Duplicate(w) => {
+                if !duplicate_allowed(c, was.dups) || !bag_has(was, w) { fail verify.Refused {} }
+                next.dups = duplicates_after(c, was.dups)
+                target = unpack(w).to
+                deliver = w
+            },
+        }
+        sut.accepted += 1
+
+        if sut.thorough {
+            // The pooled nodes must be the state they were filed as.
+            let again: State = was
+            for i in 0..NODES { observe_node(mut again, i, sut.pool[fp.nodes[i].to_u64()]) }
+            if again != was { next.fault = next.fault | FAULT_HARNESS }
+        }
+        let nodes: [u32; 3] = fp.nodes
+        if target >= 1 && target <= 3 {
+            let i: u64 = (target - 1).to_u64()
+            let rn = sut.pool[fp.nodes[i].to_u64()].clone()
+            let stepped: bool = if deliver != 0 {
+                (try rn.step(to_pb(unpack(deliver)))) is .Ok(_)
+            } else if value != 0 {
+                let data: Option<Vec<u8>> = .Some([value])
+                (try rn.propose(data)) is .Ok(_)
+            } else {
+                (try rn.campaign()) is .Ok(_)
+            }
+            if !stepped { next.fault = next.fault | FAULT_HARNESS }
+            let out: Vec<pact.pb.Message> = []
+            settle(mut rn, mut out)
+            for pm in out {
+                sut.sent += 1
+                // The message must be one the model can say, exactly.
+                match from_pb(pm) {
+                    .Some(m) => {
+                        if to_pb(m) != pm { next.fault = next.fault | FAULT_HARNESS }
+                        if bag_has(next, m.pack()) { sut.resent += 1 }
+                        bag_add(mut next, m.pack())
+                    },
+                    .None => next.fault = next.fault | FAULT_HARNESS,
+                }
+            }
+            observe_node(mut next, i, rn)
+            nodes[i] = file_node(mut sut, mut next, i, move rn)
+        }
+        note_history(was, mut next)
+        file_state(mut sut, Fingerprint { obs: next, nodes })
+    }
+
+    fn observe(sut: Self) -> State { sut.states[sut.at].obs }
+}
+
+impl verify.Snapshot<u64> for Harness {
+    fn save(sut: Self) -> u64 { sut.at }
+    fn restore(mut sut: Self, move snap: u64) { sut.at = snap }
+}
+
+/// What a refinement run found.
+pub struct Refined {
+    pub proved: bool
+    /// States and edges of the model.
+    pub states: u64
+    pub edges: u64
+    /// Distinct states of the three real nodes and the network.
+    pub impl_states: u64
+    pub text: str
+}
+
+/// Explores `c`, then checks that the real core refines it: from every
+/// reachable implementation state, every action the model allows is accepted
+/// and leads to the state the model says, and every other action the model
+/// ever offers is refused and changes nothing.
+priv fn refine_stats(label: str, c: Config, thorough: bool) -> Refined {
+    let sp = verify.spec<Config, State, Action>(c)
+    let t0: u64 = std.perf.now_ns()
+    let found = sp.try_explore(.{ name: "raft" })
+    let explore_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    if !(found.verdict is verify.Proof.Proved { .. }) {
+        return Refined { proved: false, states: 0, edges: 0, impl_states: 0, text: "refine ${label}: the model itself is not proved" }
+    }
+    let sut = Harness.new(c)
+    sut.thorough = thorough
+    let t1: u64 = std.perf.now_ns()
+    let proof: verify.Proof<Action> = sp.try_refine(found.space, mut sut, .{ name: "raft" }) { s: State => s }
+    let ms: u64 = (std.perf.now_ns() - t1) / 1_000_000
+    let cost: str = "impl_states=${sut.states.len()} node_states=${sut.pool.len()} applies=${sut.applies} accepted=${sut.accepted} sent=${sut.sent} explore_ms=${explore_ms} refine_ms=${ms}"
+    match proof {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            Refined {
+                proved: true
+                states: found.space.states_len()
+                edges
+                impl_states: sut.states.len()
+                text: "refine ${label}: proved model_states=${found.space.states_len()} concrete=${states} edges=${edges} depth=${depth} ${cost}"
+            }
+        },
+        verify.Proof.Violated { id, detail, witness, .. } => {
+            let text: str = "refine ${label}: VIOLATED ${id.text()}: ${detail}\n"
+            if witness is verify.Witness.Edge { steps, .. } {
+                text.push(describe_trace(steps))
+                text.push(disagreement(c, steps))
+            }
+            Refined { proved: false, states: 0, edges: 0, impl_states: 0, text }
+        },
+        verify.Proof.Unknown { detail, .. } => Refined { proved: false, states: 0, edges: 0, impl_states: 0, text: "refine ${label}: unknown: ${detail} ${cost}" },
+        _ => Refined { proved: false, states: 0, edges: 0, impl_states: 0, text: "refine ${label}: unexpected verdict" },
+    }
+}
+
+/// Replays a witness on a fresh harness and on the model, and describes
+/// both sides at the first step where they differ.
+priv fn disagreement(c: Config, steps: Vec<Action>) -> str {
+    let sut = Harness.new(c)
+    verify.Sut.reset(mut sut)
+    let s: State = init()
+    let k: u64 = 1
+    for a in steps {
+        let want: Option<State> = step(c, s, a)
+        let took: bool = (try verify.Sut.apply(mut sut, a)) is .Ok(_)
+        let got: State = verify.Sut.observe(sut)
+        match want {
+            .Some(w) => {
+                if !took { return "step ${k} (${describe_action(a)}): the model allows it, the harness refused it\n" }
+                if got != w {
+                    return "step ${k} (${describe_action(a)}): states differ\nmodel:\n${describe_state(w)}core:\n${describe_state(got)}"
+                }
+                s = w
+            },
+            .None => {
+                if took { return "step ${k} (${describe_action(a)}): the model forbids it, the harness accepted it\ncore:\n${describe_state(got)}" }
+                return "step ${k} (${describe_action(a)}): refused by both\n"
+            },
+        }
+        k += 1
+    }
+    "the witness replays without a difference\n"
+}
+
+/// Refines `c` and requires the verdict `Proved`, with one implementation
+/// state for each of the model's `states` states.
+priv fn expect_refined(label: str, c: Config, states: u64) needs { std.test.Asserts, std.sys.Stdio } {
+    let r = refine_stats(label, c, false)
+    report(r.text)
+    assert r.proved
+    assert r.states == states
+    assert r.impl_states == states
+}

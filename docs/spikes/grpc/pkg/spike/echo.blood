@@ -1,0 +1,163 @@
+/// Shared gRPC test service + client helpers used by the simulator and live-socket tests.
+/// Raw `bytes` payloads, no generated code: `grpc.ServerHandler` on the server side and the raw
+/// `grpc.Channel` call primitives on the client side.
+namespace spike
+
+/// Unary: reply = request bytes.
+pub const ECHO_PATH: str = "/spike.Transport/Echo"
+/// Client streaming: N request messages, one reply `"<count>:<total bytes>"` at half-close.
+pub const COLLECT_PATH: str = "/spike.Transport/Collect"
+/// Bidi streaming: every request message is answered at once with `"ack:" + payload`.
+pub const CHAT_PATH: str = "/spike.Transport/Chat"
+
+@derive(Copy)
+priv struct StreamTally {
+    count: u64
+    bytes: u64
+}
+
+/// One handler value per connection; per-call state is keyed by the HTTP/2 stream id.
+pub struct SpikeService {
+    priv tallies: Map<u32, StreamTally> = []
+}
+
+pub fn SpikeService.new() -> SpikeService { SpikeService {} }
+
+impl grpc.ServerHandler for SpikeService {
+    fn start(mut h: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
+        if call.path_eq(ECHO_PATH) || call.path_eq(CHAT_PATH) { return }
+        if call.path_eq(COLLECT_PATH) {
+            h.tallies.insert(call.id(), StreamTally { count: 0, bytes: 0 })
+            return
+        }
+        fail grpc.Status.unimplemented("unknown method: ${call.path()}")
+    }
+
+    fn message(mut h: Self, mut call: grpc.ServerCall, payload: Vec<u8>) fails { grpc.Status } {
+        if call.path_eq(ECHO_PATH) {
+            call.send_message(payload.clone())?
+            call.finish(grpc.Status.ok())
+            return
+        }
+        if call.path_eq(COLLECT_PATH) {
+            let t: StreamTally = h.tallies.lookup(call.id()) ?? StreamTally { count: 0, bytes: 0 }
+            h.tallies.insert(call.id(), StreamTally { count: t.count + 1, bytes: t.bytes + payload.len() })
+            return
+        }
+        // Chat: answer each frame immediately; the reply is flushed before half-close.
+        let reply: Vec<u8> = std.bytes.of_str("ack:")
+        reply.push_bytes(payload.view_of())
+        call.send_message(move reply)?
+    }
+
+    fn half_close(mut h: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
+        if call.path_eq(COLLECT_PATH) {
+            let t: StreamTally = h.tallies.remove(call.id()) ?? StreamTally { count: 0, bytes: 0 }
+            call.send_message(std.bytes.of_str("${t.count}:${t.bytes}"))?
+            call.finish(grpc.Status.ok())
+            return
+        }
+        if call.path_eq(CHAT_PATH) { call.finish(grpc.Status.ok()) }
+    }
+
+    fn cancel(mut h: Self, mut call: grpc.ServerCall, cause: grpc.CancelCause) {
+        let _ = h.tallies.remove(call.id())
+    }
+}
+
+/// Accept one connection and serve it until the peer closes it or `budget_ns` passes.
+/// `pause` runs between empty `accept` attempts: the simulator's `accept` never blocks (it
+/// answers `WouldBlock`), so a simulated caller parks its fiber there; a live caller passes a
+/// no-op because the live `accept` blocks. Returns whether the peer closed cleanly in time.
+pub fn serve_one(listener: std.os.Fd, budget_ns: u64, pause: () -> ()) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started: u64 = std.sys.Clock.now()
+    let peer: std.os.Fd = loop {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+        match move got {
+            .Some(fd) => break fd,
+            .None => (),
+        }
+        if std.sys.Clock.now() - started > budget_ns { return false }
+        pause()
+    }
+    let socket: http.H2Socket = try { http.H2Socket.accept(move peer, http.H2Config.streaming())? } catch { _ => return false }
+    let conn = grpc.ServerConnection.new(move socket, SpikeService.new())
+    while !conn.is_closed() && std.sys.Clock.now() - started < budget_ns {
+        conn.poll(std.sys.Clock.now() + 1_000_000_000)
+    }
+    let clean: bool = conn.is_closed()
+    conn.close()
+    clean
+}
+
+/// One cleartext (h2c prior-knowledge) channel to `127.0.0.1:port`. `call_timeout_ms == 0` means
+/// calls have no default deadline (what a long-lived raft stream wants).
+pub fn open_channel(port: u16, call_timeout_ms: u64) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status } {
+    let base = grpc.ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(2_000)
+    let cfg = if call_timeout_ms == 0 { base.without_default_timeout() } else { base.with_default_timeout_ms(call_timeout_ms) }
+    grpc.Channel.open(move cfg)?
+}
+
+/// Open a channel, make one unary echo call, close the channel.
+pub fn unary_once(port: u16, payload: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status } {
+    let ch = open_channel(port, 5_000)?
+    let res = try grpc.Channel.unary(mut ch, ECHO_PATH, payload, grpc.CallOptions.default())
+    grpc.Channel.close(move ch)
+    match res {
+        .Ok(reply) => reply.payload,
+        .Err(e) => fail e,
+    }
+}
+
+/// Accept loop for many connections on one task: accepts whatever is pending, gives each live
+/// connection one bounded `poll` turn, drops closed ones, until `stop` is set. The listener is
+/// switched to non-blocking so the same loop runs on live sockets and on the simulator.
+/// `idle` runs when there is no connection to poll (park the fiber / sleep a little).
+/// Returns how many connections were accepted.
+pub fn serve_many(listener: std.os.Fd, stop: std.sync.WaitFlag, idle: () -> ()) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let conns: Vec<grpc.ServerConnection<SpikeService>> = []
+    let accepted: u64 = 0
+    while !stop.is_set() {
+        loop {
+            let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { _ => .None }
+            let .Some(peer) = move got else { break }
+            match (try http.H2Socket.accept(move peer, http.H2Config.streaming())) {
+                .Ok(socket) => {
+                    conns.push(grpc.ServerConnection.new(move socket, SpikeService.new()))
+                    accepted += 1
+                },
+                .Err(_) => (),
+            }
+        }
+        if conns.is_empty() {
+            idle()
+            continue
+        }
+        let i: u64 = 0
+        while i < conns.len() {
+            conns[i].poll(std.sys.Clock.now() + 1_000_000)
+            if conns[i].is_closed() {
+                match (try conns.swap_remove(i)) {
+                    .Ok(dead) => dead.close(),
+                    .Err(_) => (),
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+    for conn in move conns { conn.close() }
+    accepted
+}
+
+/// `"<Code>: <message>"` for assertions and logs.
+pub fn status_text(s: grpc.Status) -> str { "${s.code}: ${s.message}" }

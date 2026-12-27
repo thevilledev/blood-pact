@@ -1,0 +1,136 @@
+namespace toy
+
+/// The hand-written "implementation" of the toy election protocol: one `Node` per member, driven
+/// by `timeout`, `step(msg)` and `try_promote`. It knows nothing about `pkg/verify`.
+@derive(Eq, Copy)
+pub enum Role { Follower, Candidate, Leader }
+
+@derive(Eq, Ord, Copy)
+pub enum MsgKind { RequestVote, Grant }
+
+@derive(Eq, Ord, Copy)
+pub struct Msg {
+    pub kind: MsgKind,
+    pub from: u8,
+    pub to: u8,
+    pub term: u8,
+}
+
+@derive(Eq, Copy)
+pub struct Node {
+    pub id: u8,
+    pub term: u8,
+    pub role: Role,
+    pub voted_for: Option<u8>,
+    /// Bitmask of members that granted this node a vote in `term`.
+    pub granted: u8,
+    /// Planted bug: grant a vote even when already voted for someone else this term.
+    pub bug_double_vote: bool,
+}
+
+pub fn Node.new(id: u8) -> Node {
+    Node { id, term: 0, role: Role.Follower, voted_for: .None, granted: 0, bug_double_vote: false }
+}
+
+/// Election timeout: start a new term as candidate and ask both peers for a vote.
+pub fn Node.timeout(mut n: Node, members: u8, mut out: Vec<Msg>) {
+    n.term += 1
+    n.role = Role.Candidate
+    n.voted_for = .Some(n.id)
+    n.granted = 1u8 << n.id
+    for p in 0..members.to_u64() {
+        let peer: u8 = p.to_u8()
+        if peer != n.id {
+            out.push(Msg { kind: MsgKind.RequestVote, from: n.id, to: peer, term: n.term })
+        }
+    }
+}
+
+/// Handles one delivered message, appending any replies to `out`.
+pub fn Node.step(mut n: Node, m: Msg, mut out: Vec<Msg>) {
+    match m.kind {
+        MsgKind.RequestVote => {
+            if m.term > n.term {
+                n.term = m.term
+                n.role = Role.Follower
+                n.voted_for = .None
+                n.granted = 0
+            }
+            if m.term == n.term {
+                let free: bool = match n.voted_for {
+                    .None => true,
+                    .Some(v) => v == m.from || n.bug_double_vote,
+                }
+                if free {
+                    n.voted_for = .Some(m.from)
+                    out.push(Msg { kind: MsgKind.Grant, from: n.id, to: m.from, term: m.term })
+                }
+            }
+        },
+        MsgKind.Grant => {
+            if n.role == Role.Candidate && n.term == m.term {
+                n.granted = n.granted | (1u8 << m.from)
+            }
+        },
+    }
+}
+
+/// Candidate with a majority becomes leader. Answers whether it did.
+pub fn Node.try_promote(mut n: Node, members: u8) -> bool {
+    if n.role == Role.Candidate && n.granted.popcount() * 2 > members {
+        n.role = Role.Leader
+        true
+    } else {
+        false
+    }
+}
+
+/// Three nodes plus the bag of in-flight messages: the "real system" a test harness drives.
+/// `sorted` keeps `net` in canonical order so two clusters holding the same messages compare equal.
+@derive(Eq)
+pub struct Cluster {
+    pub nodes: Vec<Node>,
+    pub net: Vec<Msg>,
+    pub sorted: bool,
+}
+
+pub fn Cluster.new(sorted: bool, bug_double_vote: bool) -> Cluster {
+    let nodes: Vec<Node> = []
+    for i in 0..3u64 {
+        let n: Node = Node.new(i.to_u8())
+        n.bug_double_vote = bug_double_vote
+        nodes.push(n)
+    }
+    Cluster { nodes, net: [], sorted }
+}
+
+priv fn Cluster.send(mut c: Cluster, out: Vec<Msg>) {
+    for m in out { c.net.push(m) }
+    if c.sorted { c.net.sort() }
+}
+
+pub fn Cluster.timeout(mut c: Cluster, who: u8) {
+    let out: Vec<Msg> = []
+    c.nodes[who.to_u64()].timeout(3, mut out)
+    c.send(out)
+}
+
+/// Delivers `m` if it is in flight; answers whether it was.
+pub fn Cluster.deliver(mut c: Cluster, m: Msg) -> bool {
+    let at: u64 = for i in 0..c.net.len() {
+        if c.net[i] == m { break i }
+    } else {
+        return false
+    }
+    let _gone = try c.net.remove(at)
+    let out: Vec<Msg> = []
+    c.nodes[m.to_u64_index()].step(m, mut out)
+    c.send(out)
+    true
+}
+
+priv fn Msg.to_u64_index(m: Msg) -> u64 { m.to.to_u64() }
+
+pub fn Cluster.promote(mut c: Cluster, who: u8) -> bool {
+    c.nodes[who.to_u64()].try_promote(3)
+}

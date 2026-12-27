@@ -1,0 +1,41 @@
+namespace pact.pb
+
+// A port of etcd-io/raft v3.7.0 raftpb/confstate.go.
+
+priv fn sorted(ids: Vec<u64>) -> Vec<u64> {
+    let out = ids.clone()
+    out.sort()
+    out
+}
+
+/// Whether the two describe the same config: the same members in each list,
+/// in any order, and the same `auto_leave`, where absent means false.
+pub fn ConfState.equivalent(a: ConfState, b: ConfState) -> bool {
+    sorted(a.voters) == sorted(b.voters)
+        && sorted(a.learners) == sorted(b.learners)
+        && sorted(a.voters_outgoing) == sorted(b.voters_outgoing)
+        && sorted(a.learners_next) == sorted(b.learners_next)
+        && a.auto_leave() == b.auto_leave()
+        && a.unknown == b.unknown
+}
+
+/// The conf state in protobuf's single-line text format, which is what Go's
+/// `%v` prints for it: fields in number order, repeated fields one item at a
+/// time, absent fields left out (`voters:1 voters:2 auto_leave:false`).
+/// etcd's `raft.restore` logs a conf state this way. Go's text format may
+/// print two spaces instead of one between fields, depending on the build;
+/// this always prints one.
+pub fn ConfState.text(cs: ConfState) -> str {
+    let out = ""
+    for id in cs.voters { text_field(mut out, "voters:$id") }
+    for id in cs.learners { text_field(mut out, "learners:$id") }
+    for id in cs.voters_outgoing { text_field(mut out, "voters_outgoing:$id") }
+    for id in cs.learners_next { text_field(mut out, "learners_next:$id") }
+    if cs.auto_leave is .Some(v) { text_field(mut out, "auto_leave:$v") }
+    out
+}
+
+priv fn text_field(mut out: str, field: str) {
+    if !out.is_empty() { out.push(" ") }
+    out.push(field)
+}

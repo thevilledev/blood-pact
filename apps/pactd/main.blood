@@ -1,0 +1,136 @@
+/// `pactd`: see [[USAGE]] and `docs/operations.md`.
+namespace pact.pactd
+
+/// Exit codes: what a supervisor is to make of the end.
+pub const EXIT_STOPPED: u8 = 0
+/// Could not start, or stopped, for a reason that may have passed by the
+/// next start: an address in use, an error nobody expected.
+pub const EXIT_RETRY: u8 = 1
+/// The command line is wrong. The same one will be wrong again.
+pub const EXIT_USAGE: u8 = 2
+/// The store failed, or the data directory belongs to another node,
+/// another cluster or another running process. A restart does not help;
+/// someone must look.
+pub const EXIT_STORE: u8 = 3
+
+priv fn say(log: pact.kv.Log, msg: str, rest: str) needs { std.sys.Clock, std.sys.Stdio } { log.error(msg, rest) }
+
+/// Runs the node until a signal or a failure. The exit code.
+priv fn serve(f: Flags) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio, std.sys.Signals } {
+    let log = pact.kv.Log { node: f.id, level: f.log_level }
+    // The watcher comes first, so that every task started later leaves
+    // the two signals to it.
+    let watcher: std.sys.SignalWatcher = match (try std.sys.Signals.open([.Term, .Int])) {
+        .Ok(w) => w,
+        .Err(e) => {
+            say(log, "cannot watch for signals", " error=${e.kind}")
+            return EXIT_RETRY
+        },
+    }
+    let peers: pact.net.Listener = match (try pact.net.listen(f.listen_peer)) {
+        .Ok(l) => l,
+        .Err(e) => {
+            say(log, "cannot listen for peers", " address=${f.listen_peer} error=${pact.kv.quoted(e.message)}")
+            let _ = try std.sys.Signals.close(move watcher)
+            return EXIT_RETRY
+        },
+    }
+    let clients: pact.kv.ApiListener = match (try pact.kv.api_listen(f.listen_client)) {
+        .Ok(l) => l,
+        .Err(e) => {
+            say(log, "cannot listen for clients", " address=${f.listen_client} error=${pact.kv.quoted(e.message)}")
+            peers.close()
+            let _ = try std.sys.Signals.close(move watcher)
+            return EXIT_RETRY
+        },
+    }
+    let seed: u64 = f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std.sys.Clock.wall().ns.to_u64()
+    let cfg: pact.kv.NodeConfig = f.config(seed)
+    let control = pact.kv.Control.new()
+    let code: u8 = scope {
+        let node = fork { life(f, cfg, peers, clients, control, log) }
+        let signals: u64 = 0
+        while !control.ended() {
+            match (try std.sys.Signals.wait(watcher, .Some(100_000_000))) {
+                .Ok(.Some(got)) => {
+                    let s: str = if got == std.sys.Signal.Term { "SIGTERM" } else { "SIGINT" }
+                    signals += 1
+                    if signals == 1 {
+                        log.info("signal: stopping", " signal=$s")
+                        control.stop()
+                    } else {
+                        log.warn("signal: already stopping", " signal=$s")
+                    }
+                },
+                .Ok(.None) => (),
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(100)),
+            }
+        }
+        std.tasks.Task.join_ok(move node)
+    }
+    clients.close()
+    peers.close()
+    let _ = try std.sys.Signals.close(move watcher)
+    code
+}
+
+/// The node's life on a task of its own, and what its end means.
+priv fn life(f: Flags, cfg: pact.kv.NodeConfig, peers: pact.net.Listener, clients: pact.kv.ApiListener, control: pact.kv.Control, log: pact.kv.Log) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio } {
+    match (try pact.kv.run_node(f.data_dir, cfg, f.start(), peers, clients, control)) {
+        .Ok(.Stopped) => EXIT_STOPPED,
+        // The line that says why is in the log already.
+        .Ok(.Failed(_)) => EXIT_STORE,
+        .Err(.Config { what }) => {
+            say(log, "cannot start: the settings make no sense", " what=${pact.kv.quoted(what)}")
+            EXIT_USAGE
+        },
+        .Err(.NoData) => {
+            say(log, "cannot start: the data directory holds no node; a new node needs --initial-cluster or --join", " data_dir=${pact.kv.quoted(f.data_dir)}")
+            EXIT_USAGE
+        },
+        .Err(.WrongIdentity { cluster_id, id }) => {
+            say(log, "cannot start: the data directory belongs to another node", " data_dir=${pact.kv.quoted(f.data_dir)} holds_cluster=$cluster_id holds_node=$id")
+            EXIT_STORE
+        },
+        .Err(.Identity { what }) => {
+            say(log, "cannot start: the identity file in the data directory cannot be used", " what=${pact.kv.quoted(what)}")
+            EXIT_STORE
+        },
+        .Err(.Node(_)) => {
+            say(log, "cannot start: the store did not open; it is damaged, unreadable or held by another process", " data_dir=${pact.kv.quoted(f.data_dir)}")
+            EXIT_STORE
+        },
+    }
+}
+
+priv fn out(text: str) needs { std.sys.Stdio } {
+    let line: str = "$text\n"
+    let bytes: [u8] = line
+    std.sys.Stdio.write_out(bytes) ?? ()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        match (try parse(args)) {
+            .Ok(f) => match f.mode {
+                .Help => {
+                    out(USAGE)
+                    EXIT_STOPPED
+                },
+                .Version => {
+                    out("pactd ${pact.kv.VERSION}")
+                    EXIT_STOPPED
+                },
+                .Run => serve(f),
+            },
+            .Err(BadFlags { message }) => {
+                std.sys.Stdio.eprintln("pactd: $message")
+                std.sys.Stdio.eprintln("try: pactd --help")
+                EXIT_USAGE
+            },
+        }
+    }
+}

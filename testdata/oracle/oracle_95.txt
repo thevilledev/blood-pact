@@ -1,0 +1,362 @@
+add-nodes 2 voters=(1,2) index=10 checkquorum=true prevote=true disable-conf-change-validation=false
+----
+INFO 1 switched to configuration voters=(1 2)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [1,2], term: 0, commit: 10, applied: 10, lastindex: 10, lastterm: 1]
+INFO 2 switched to configuration voters=(1 2)
+INFO 2 became follower at term 0
+INFO newRaft 2 [peers: [1,2], term: 0, commit: 10, applied: 10, lastindex: 10, lastterm: 1]
+
+campaign 1
+----
+INFO 1 is starting a new election at term 0
+INFO 1 became pre-candidate at term 0
+INFO 1 [logterm: 1, index: 10] sent MsgPreVote request to 2 at term 0
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StatePreCandidate
+  Messages:
+  1->2 MsgPreVote Term:1 Log:1/10
+  INFO 1 received MsgPreVoteResp from 1 at term 0
+  INFO 1 has received 1 MsgPreVoteResp votes and 0 vote rejections
+> 2 receiving messages
+  1->2 MsgPreVote Term:1 Log:1/10
+  INFO 2 [logterm: 1, index: 10, vote: 0] cast MsgPreVote for 1 [logterm: 1, index: 10] at term 0
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgPreVoteResp Term:1 Log:0/0
+> 1 receiving messages
+  2->1 MsgPreVoteResp Term:1 Log:0/0
+  INFO 1 received MsgPreVoteResp from 2 at term 0
+  INFO 1 has received 2 MsgPreVoteResp votes and 0 vote rejections
+  INFO 1 became candidate at term 1
+  INFO 1 [logterm: 1, index: 10] sent MsgVote request to 2 at term 1
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:1 Vote:1 Commit:10
+  Messages:
+  1->2 MsgVote Term:1 Log:1/10
+  INFO 1 received MsgVoteResp from 1 at term 1
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+> 2 receiving messages
+  1->2 MsgVote Term:1 Log:1/10
+  INFO 2 [term: 0] received a MsgVote message with higher term from 1 [term: 1]
+  INFO 2 became follower at term 1
+  INFO 2 [logterm: 1, index: 10, vote: 0] cast MsgVote for 1 [logterm: 1, index: 10] at term 1
+> 2 handling Ready
+  Ready MustSync=true:
+  HardState Term:1 Vote:1 Commit:10
+  Messages:
+  2->1 MsgVoteResp Term:1 Log:0/0
+> 1 receiving messages
+  2->1 MsgVoteResp Term:1 Log:0/0
+  INFO 1 received MsgVoteResp from 2 at term 1
+  INFO 1 has received 2 MsgVoteResp votes and 0 vote rejections
+  INFO 1 became leader at term 1
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateLeader
+  Entries:
+  1/11 EntryNormal ""
+  Messages:
+  1->2 MsgApp Term:1 Log:1/10 Commit:10 Entries:[1/11 EntryNormal ""]
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/10 Commit:10 Entries:[1/11 EntryNormal ""]
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateFollower
+  Entries:
+  1/11 EntryNormal ""
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/11
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/11
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:11
+  CommittedEntries:
+  1/11 EntryNormal ""
+  Messages:
+  1->2 MsgApp Term:1 Log:1/11 Commit:11
+> 2 receiving messages
+  1->2 MsgApp Term:1 Log:1/11 Commit:11
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:11
+  CommittedEntries:
+  1/11 EntryNormal ""
+  Messages:
+  2->1 MsgAppResp Term:1 Log:0/11
+> 1 receiving messages
+  2->1 MsgAppResp Term:1 Log:0/11
+
+transfer-leadership from=1 to=2
+----
+INFO 1 [term 1] starts to transfer leadership to 2
+INFO 1 sends MsgTimeoutNow to 2 immediately as 2 already has up-to-date log
+
+set-randomized-election-timeout 1 timeout=4
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+propose 1 prop_1_bcdefghijklmnopqrstuvwxyz0123456789abcde
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+propose 1 prop_2
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+propose 1 prop_3
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+set-randomized-election-timeout 2 timeout=4
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+propose 1 prop_4_efghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+propose 2 prop_5
+----
+ok
+
+propose 1 prop_6
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+propose 1 prop_7
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+propose 1 prop_8
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+propose 1 prop_9
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+raft-state
+----
+1: StateLeader (Voter) Term:1 Lead:1
+2: StateFollower (Voter) Term:1 Lead:1
+
+propose-conf-change 1 transition=auto
+r1
+----
+DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+raft proposal dropped
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgTimeoutNow Term:1 Log:0/0
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:11
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_5"]
+> 1 receiving messages
+  2->1 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_5"]
+  DEBUG 1 [term 1] transfer leadership to 2 is in progress; dropping proposal
+  raft proposal dropped
+> 2 receiving messages
+  1->2 MsgTimeoutNow Term:1 Log:0/0
+  INFO 2 [term 1] received MsgTimeoutNow from 1 and starts an election to get leadership.
+  INFO 2 is starting a new election at term 1
+  INFO 2 became candidate at term 2
+  INFO 2 [logterm: 1, index: 11] sent MsgVote request to 1 at term 2
+  1->2 MsgHeartbeat Term:1 Log:0/0 Commit:11
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:2 Vote:2 Commit:11
+  Messages:
+  2->1 MsgVote Term:2 Log:1/11
+  2->1 MsgAppResp Term:2 Log:0/0
+  INFO 2 received MsgVoteResp from 2 at term 2
+  INFO 2 has received 1 MsgVoteResp votes and 0 vote rejections
+> 1 receiving messages
+  2->1 MsgVote Term:2 Log:1/11
+  INFO 1 [term: 1] received a MsgVote message with higher term from 2 [term: 2]
+  INFO 1 became follower at term 2
+  INFO 1 [logterm: 1, index: 11, vote: 0] cast MsgVote for 2 [logterm: 1, index: 11] at term 2
+  2->1 MsgAppResp Term:2 Log:0/0
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:2 Vote:2 Commit:11
+  Messages:
+  1->2 MsgVoteResp Term:2 Log:0/0
+> 2 receiving messages
+  1->2 MsgVoteResp Term:2 Log:0/0
+  INFO 2 received MsgVoteResp from 1 at term 2
+  INFO 2 has received 2 MsgVoteResp votes and 0 vote rejections
+  INFO 2 became leader at term 2
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateLeader
+  Entries:
+  2/12 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:2 Log:1/11 Commit:11 Entries:[2/12 EntryNormal ""]
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:1/11 Commit:11 Entries:[2/12 EntryNormal ""]
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  Entries:
+  2/12 EntryNormal ""
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/12
+> 2 receiving messages
+  1->2 MsgAppResp Term:2 Log:0/12
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:2 Commit:12
+  CommittedEntries:
+  2/12 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:2 Log:2/12 Commit:12
+> 1 receiving messages
+  2->1 MsgApp Term:2 Log:2/12 Commit:12
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:2 Commit:12
+  CommittedEntries:
+  2/12 EntryNormal ""
+  Messages:
+  1->2 MsgAppResp Term:2 Log:0/12
+> 2 receiving messages
+  1->2 MsgAppResp Term:2 Log:0/12
+
+transfer-leadership from=2 to=1
+----
+INFO 2 [term 2] starts to transfer leadership to 1
+INFO 2 sends MsgTimeoutNow to 1 immediately as 1 already has up-to-date log
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+transfer-leadership from=1 to=1
+----
+ok
+
+stabilize
+----
+> 1 handling Ready
+  Ready MustSync=false:
+  Messages:
+  1->2 MsgTransferLeader Term:2 Log:0/0
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgTimeoutNow Term:2 Log:0/0
+  2->1 MsgHeartbeat Term:2 Log:0/0 Commit:12
+> 1 receiving messages
+  2->1 MsgTimeoutNow Term:2 Log:0/0
+  INFO 1 [term 2] received MsgTimeoutNow from 2 and starts an election to get leadership.
+  INFO 1 is starting a new election at term 2
+  INFO 1 became candidate at term 3
+  INFO 1 [logterm: 2, index: 12] sent MsgVote request to 2 at term 3
+  2->1 MsgHeartbeat Term:2 Log:0/0 Commit:12
+> 2 receiving messages
+  1->2 MsgTransferLeader Term:2 Log:0/0
+  INFO 2 [term 2] transfer leadership to 1 is in progress, ignores request to same node 1
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:3 Vote:1 Commit:12
+  Messages:
+  1->2 MsgVote Term:3 Log:2/12
+  1->2 MsgAppResp Term:3 Log:0/0
+  INFO 1 received MsgVoteResp from 1 at term 3
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+> 2 receiving messages
+  1->2 MsgVote Term:3 Log:2/12
+  INFO 2 [term: 2] received a MsgVote message with higher term from 1 [term: 3]
+  INFO 2 became follower at term 3
+  INFO 2 [logterm: 2, index: 12, vote: 0] cast MsgVote for 1 [logterm: 2, index: 12] at term 3
+  1->2 MsgAppResp Term:3 Log:0/0
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:3 Vote:1 Commit:12
+  Messages:
+  2->1 MsgVoteResp Term:3 Log:0/0
+> 1 receiving messages
+  2->1 MsgVoteResp Term:3 Log:0/0
+  INFO 1 received MsgVoteResp from 2 at term 3
+  INFO 1 has received 2 MsgVoteResp votes and 0 vote rejections
+  INFO 1 became leader at term 3
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateLeader
+  Entries:
+  3/13 EntryNormal ""
+  Messages:
+  1->2 MsgApp Term:3 Log:2/12 Commit:12 Entries:[3/13 EntryNormal ""]
+> 2 receiving messages
+  1->2 MsgApp Term:3 Log:2/12 Commit:12 Entries:[3/13 EntryNormal ""]
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:1 State:StateFollower
+  Entries:
+  3/13 EntryNormal ""
+  Messages:
+  2->1 MsgAppResp Term:3 Log:0/13
+> 1 receiving messages
+  2->1 MsgAppResp Term:3 Log:0/13
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:1 Commit:13
+  CommittedEntries:
+  3/13 EntryNormal ""
+  Messages:
+  1->2 MsgApp Term:3 Log:3/13 Commit:13
+> 2 receiving messages
+  1->2 MsgApp Term:3 Log:3/13 Commit:13
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:1 Commit:13
+  CommittedEntries:
+  3/13 EntryNormal ""
+  Messages:
+  2->1 MsgAppResp Term:3 Log:0/13
+> 1 receiving messages
+  2->1 MsgAppResp Term:3 Log:0/13
+
+compact 1 13
+----
+log is empty: first index=14, last index=13

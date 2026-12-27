@@ -1,0 +1,111 @@
+log-level none
+----
+ok
+
+add-nodes 1 voters=(1) index=3 checkquorum=true max-committed-size-per-ready=120 step-down-on-removal=true
+----
+ok
+
+campaign 1
+----
+ok
+
+stabilize
+----
+ok
+
+raft-state
+----
+ok
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+status 1
+----
+ok
+
+propose 1 prop_1
+----
+ok
+
+stabilize
+----
+ok
+
+propose-conf-change 1 transition=implicit
+u1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=5
+----
+ok
+
+tick-election 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+propose 1 prop_2_cdefghijklmnopqrstuvwxyz01234567
+----
+ok
+
+stabilize log-level=fatal
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/6 EntryConfChangeV2 u1
+  1/7 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz01234567"
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:7
+  CommittedEntries:
+  1/6 EntryConfChangeV2 u1
+  1/7 EntryNormal "prop_2_cdefghijklmnopqrstuvwxyz01234567"
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  1/8 EntryConfChangeV2
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:1 Vote:1 Commit:8
+  CommittedEntries:
+  1/8 EntryConfChangeV2
+
+stabilize log-level=info
+----
+ok
+
+propose 1 prop_3
+----
+ok
+
+stabilize
+----
+ok
+
+propose 1 prop_4
+----
+ok
+
+propose 1 prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123
+----
+ok
+
+propose 1 prop_6
+----
+ok

@@ -1,0 +1,578 @@
+/// The `Storage` contract, on both stores: the store's second gate.
+///
+/// The tables are etcd-io/raft v3.7.0 storage_test.go, as ported for
+/// `MemoryStorage` in `pkg/pact/storage_tests.blood`. There the store under
+/// test is built as Go's `&MemoryStorage{ents: ents}`; here it is reached
+/// through the write calls, so the same case runs on `MemoryStorage`, on the
+/// durable store, and on the durable store after a close and a fresh open.
+/// Every check that reads is a function generic over `S: pact.Storage`.
+namespace pact.store
+
+/// One write, as data, so that one case plays on either store.
+priv enum Write {
+    Append(Vec<pact.pb.Entry>)
+    HardState(pact.pb.HardState)
+    ApplySnapshot(pact.pb.Snapshot)
+    CreateSnapshot { i: u64, cs: Option<pact.pb.ConfState>, data: Option<Vec<u8>> }
+    Compact(u64)
+}
+
+/// What a write answered.
+@derive(Eq)
+priv enum Wrote {
+    Done
+    /// The error both stores must agree on.
+    Failed(pact.StorageError)
+    /// `create_snapshot`'s result.
+    Made(pact.pb.Snapshot)
+    /// Only the durable store: `OutOfBound`, where `MemoryStorage` panics.
+    OutOfBound
+    /// Only the durable store: anything else. No case expects it.
+    Broken
+}
+
+priv fn mem_write(mut m: pact.MemoryStorage, w: Write) -> Wrote {
+    match w {
+        .Append(ents) => {
+            m.append(ents)
+            .Done
+        },
+        .HardState(hs) => {
+            m.set_hard_state(hs.clone())
+            .Done
+        },
+        .ApplySnapshot(snap) => match (try m.apply_snapshot(snap)) {
+            .Ok(_) => .Done,
+            .Err(e) => .Failed(e),
+        },
+        .CreateSnapshot { i, cs, data } => match (try m.create_snapshot(i, cs, data)) {
+            .Ok(snap) => .Made(snap.clone()),
+            .Err(e) => .Failed(e),
+        },
+        .Compact(i) => match (try m.compact(i)) {
+            .Ok(_) => .Done,
+            .Err(e) => .Failed(e),
+        },
+    }
+}
+
+priv fn wrote_of(e: Error) -> Wrote {
+    match e {
+        .Storage(s) => .Failed(s),
+        .OutOfBound => .OutOfBound,
+        _ => .Broken,
+    }
+}
+
+priv fn durable_write(mut st: Store, mut log: Mirror, w: Write) -> Wrote needs { std.sys.Fs } {
+    match w {
+        .Append(ents) => match (try st.save(mut log, .None, ents, .None, true)) {
+            .Ok(_) => .Done,
+            .Err(e) => wrote_of(e),
+        },
+        .HardState(hs) => match (try st.save(mut log, .Some(hs.clone()), [], .None, true)) {
+            .Ok(_) => .Done,
+            .Err(e) => wrote_of(e),
+        },
+        .ApplySnapshot(snap) => match (try st.apply_snapshot(mut log, snap)) {
+            .Ok(_) => .Done,
+            .Err(e) => wrote_of(e),
+        },
+        .CreateSnapshot { i, cs, data } => match (try st.create_snapshot(mut log, i, cs, data)) {
+            .Ok(snap) => .Made(snap.clone()),
+            .Err(e) => wrote_of(e),
+        },
+        .Compact(i) => match (try st.compact(mut log, i)) {
+            .Ok(_) => .Done,
+            .Err(e) => wrote_of(e),
+        },
+    }
+}
+
+/// The three subjects of a case, after the same writes: `MemoryStorage`,
+/// the durable store's mirror, and the mirror of a fresh open of the same
+/// directory. `mem_wrote` and `wrote` are what the last write answered.
+priv struct Subjects {
+    mem: pact.MemoryStorage
+    mem_wrote: Wrote
+    live: Mirror
+    wrote: Wrote
+    reopened: Mirror
+}
+
+priv fn subjects(writes: [Write]) -> Subjects needs { std.sim.Disk, std.sys.Fs } fails { Error } {
+    let mem = pact.MemoryStorage.new()
+    let mem_wrote: Wrote = .Done
+    for w in writes { mem_wrote = mem_write(mut mem, w) }
+
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Reset)
+    let wrote: Wrote = .Done
+    let live: Mirror = {
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        for w in writes { wrote = durable_write(mut st, mut log, w) }
+        log
+    }
+    let reopened: Mirror = {
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        log
+    }
+    Subjects { mem, mem_wrote, live, wrote, reopened }
+}
+
+/// Entries at consecutive indices from `index` with the given terms. Go's
+/// `index(i).terms(...)`.
+priv fn index_terms(index: u64, terms: [u64]) -> Vec<pact.pb.Entry> {
+    let out: Vec<pact.pb.Entry> = []
+    let i = index
+    for t in terms {
+        out.push(pact.pb.Entry { term: .Some(t), index: .Some(i) })
+        i += 1
+    }
+    out
+}
+
+/// The writes that leave a store as Go's `&MemoryStorage{ents: ents}`:
+/// `ents[0]` is the placeholder, the rest are entries.
+priv fn with_ents(ents: [pact.pb.Entry]) -> Vec<Write> {
+    let rest: Vec<pact.pb.Entry> = []
+    for i in 1..ents.len() { rest.push(ents[i].clone()) }
+    [
+        Write.ApplySnapshot(pact.pb.Snapshot { metadata: .Some(pact.pb.SnapshotMetadata { index: .Some(ents[0].index()), term: .Some(ents[0].term()) }) }),
+        Write.Append(move rest),
+    ]
+}
+
+priv fn and_then(writes: Vec<Write>, w: Write) -> Vec<Write> {
+    let out = writes.clone()
+    out.push(w.clone())
+    out
+}
+
+/// Go's `ms.ents`: the placeholder and the entries after it.
+priv fn ents_of<S: pact.Storage>(s: S) -> Vec<pact.pb.Entry> {
+    let first = s.first_index()
+    let last = s.last_index()
+    let out: Vec<pact.pb.Entry> = [pact.pb.Entry { term: .Some((try s.term(first - 1)).ok() ?? 0), index: .Some(first - 1) }]
+    if last >= first {
+        for e in (try s.entries(first, last + 1, std.u64.MAX)).ok() ?? [] { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn err_of<T>(r: Result<T, pact.StorageError>) -> Option<pact.StorageError> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+// storage_test.go TestStorageTerm.
+priv fn storage_term<S: pact.Storage>(s: S) {
+    let tests: Vec<(u64, Option<pact.StorageError>, u64)> = [
+        (2, .Some(.Compacted), 0),
+        (3, .None, 3),
+        (4, .None, 4),
+        (5, .None, 5),
+        (6, .Some(.Unavailable), 0),
+    ]
+    for (i, werr, wterm) in tests {
+        let r = try s.term(i)
+        assert err_of(r) == werr
+        assert (r.ok() ?? 0) == wterm
+    }
+}
+
+test "contract: TestStorageTerm" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let x = subjects(with_ents(index_terms(3, [3, 4, 5])))?
+        storage_term(x.mem)
+        storage_term(x.live)
+        storage_term(x.reopened)
+    }
+}
+
+// storage_test.go TestStorageEntries.
+priv fn storage_entries<S: pact.Storage>(s: S) {
+    let ents = index_terms(3, [3, 4, 5, 6])
+    let s1 = ents[1].size()
+    let s2 = ents[2].size()
+    let s3 = ents[3].size()
+    let max = std.u64.MAX
+    let tests: Vec<(u64, u64, u64, Option<pact.StorageError>, Vec<pact.pb.Entry>)> = [
+        (2, 6, max, .Some(.Compacted), []),
+        (3, 4, max, .Some(.Compacted), []),
+        (4, 5, max, .None, index_terms(4, [4])),
+        (4, 6, max, .None, index_terms(4, [4, 5])),
+        (4, 7, max, .None, index_terms(4, [4, 5, 6])),
+        // even if maxsize is zero, the first entry should be returned
+        (4, 7, 0, .None, index_terms(4, [4])),
+        // limit to 2
+        (4, 7, s1 + s2, .None, index_terms(4, [4, 5])),
+        // limit to 2
+        (4, 7, s1 + s2 + s3 / 2, .None, index_terms(4, [4, 5])),
+        (4, 7, s1 + s2 + s3 - 1, .None, index_terms(4, [4, 5])),
+        // all
+        (4, 7, s1 + s2 + s3, .None, index_terms(4, [4, 5, 6])),
+    ]
+    for (lo, hi, maxsize, werr, wentries) in tests {
+        let r = try s.entries(lo, hi, maxsize)
+        assert err_of(r) == werr
+        assert (r.ok() ?? []) == wentries
+    }
+}
+
+test "contract: TestStorageEntries" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let x = subjects(with_ents(index_terms(3, [3, 4, 5, 6])))?
+        storage_entries(x.mem)
+        storage_entries(x.live)
+        storage_entries(x.reopened)
+    }
+}
+
+priv fn last_is<S: pact.Storage>(s: S, want: u64) { assert s.last_index() == want }
+
+priv fn first_is<S: pact.Storage>(s: S, want: u64) { assert s.first_index() == want }
+
+priv fn ents_are<S: pact.Storage>(s: S, want: [pact.pb.Entry]) { assert ents_of(s) == want.to_vec() }
+
+/// All three subjects hold `want`, in Go's `ms.ents` form.
+priv fn all_hold(x: Subjects, want: [pact.pb.Entry]) {
+    ents_are(x.mem, want)
+    ents_are(x.live, want)
+    ents_are(x.reopened, want)
+}
+
+test "contract: TestStorageLastIndex" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let base = with_ents(index_terms(3, [3, 4, 5]))
+        let x = subjects(base)?
+        last_is(x.mem, 5)
+        last_is(x.live, 5)
+        last_is(x.reopened, 5)
+
+        let y = subjects(and_then(base, .Append(index_terms(6, [5]))))?
+        last_is(y.mem, 6)
+        last_is(y.live, 6)
+        last_is(y.reopened, 6)
+    }
+}
+
+test "contract: TestStorageFirstIndex" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let base = with_ents(index_terms(3, [3, 4, 5]))
+        let x = subjects(base)?
+        first_is(x.mem, 4)
+        first_is(x.live, 4)
+        first_is(x.reopened, 4)
+
+        let y = subjects(and_then(base, .Compact(4)))?
+        assert y.mem_wrote == Wrote.Done && y.wrote == Wrote.Done
+        first_is(y.mem, 5)
+        first_is(y.live, 5)
+        first_is(y.reopened, 5)
+    }
+}
+
+// storage_test.go TestStorageCompact.
+test "contract: TestStorageCompact" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let base = with_ents(index_terms(3, [3, 4, 5]))
+        // i, werr, windex, wterm, wlen
+        let tests: Vec<(u64, Option<pact.StorageError>, u64, u64, u64)> = [
+            (2, .Some(.Compacted), 3, 3, 3),
+            (3, .Some(.Compacted), 3, 3, 3),
+            (4, .None, 4, 4, 2),
+            (5, .None, 5, 5, 1),
+        ]
+        for (i, werr, windex, wterm, wlen) in tests {
+            let x = subjects(and_then(base, .Compact(i)))?
+            let want: Wrote = match werr {
+                .Some(e) => .Failed(e),
+                .None => .Done,
+            }
+            assert x.mem_wrote == want && x.wrote == want
+            let ents = ents_of(x.mem)
+            assert ents[0].index() == windex && ents[0].term() == wterm && ents.len() == wlen
+            all_hold(x, ents)
+        }
+    }
+}
+
+// storage_test.go TestStorageCreateSnapshot.
+test "contract: TestStorageCreateSnapshot" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let base = with_ents(index_terms(3, [3, 4, 5]))
+        let cs = pact.pb.ConfState { voters: [1, 2, 3] }
+        let data: Vec<u8> = b"data"
+        let tests: Vec<u64> = [4, 5]
+        for i in tests {
+            let wsnap = pact.pb.Snapshot {
+                data: .Some(data.clone())
+                metadata: .Some(pact.pb.SnapshotMetadata { index: .Some(i), term: .Some(i), conf_state: .Some(cs.clone()) })
+            }
+            let x = subjects(and_then(base, .CreateSnapshot { i, cs: .Some(cs.clone()), data: .Some(data.clone()) }))?
+            assert x.mem_wrote == Wrote.Made(wsnap.clone())
+            assert x.wrote == Wrote.Made(wsnap.clone())
+            // And it is the snapshot each store now serves.
+            let served = x.mem.snapshot()?
+            assert x.live.snapshot()? == served
+            assert x.reopened.snapshot()? == served
+            assert served.data == wsnap.data && served.index() == i && served.term() == i
+        }
+    }
+}
+
+// storage_test.go TestStorageAppend.
+test "contract: TestStorageAppend" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let base = with_ents(index_terms(3, [3, 4, 5]))
+        let tests: Vec<(Vec<pact.pb.Entry>, Vec<pact.pb.Entry>)> = [
+            (index_terms(1, [1, 2]), index_terms(3, [3, 4, 5])),
+            (index_terms(3, [3, 4, 5]), index_terms(3, [3, 4, 5])),
+            (index_terms(3, [3, 6, 6]), index_terms(3, [3, 6, 6])),
+            (index_terms(3, [3, 4, 5, 5]), index_terms(3, [3, 4, 5, 5])),
+            // Truncate incoming entries, truncate the existing entries and append.
+            (index_terms(2, [3, 3, 5]), index_terms(3, [3, 5])),
+            // Truncate the existing entries and append.
+            (index_terms(4, [5]), index_terms(3, [3, 5])),
+            // Direct append.
+            (index_terms(6, [5]), index_terms(3, [3, 4, 5, 5])),
+        ]
+        for (entries, wentries) in tests {
+            let x = subjects(and_then(base, .Append(entries.clone())))?
+            assert x.mem_wrote == Wrote.Done && x.wrote == Wrote.Done
+            all_hold(x, wentries)
+        }
+    }
+}
+
+priv fn snap_with_conf(index: Option<u64>, term: Option<u64>) -> pact.pb.Snapshot {
+    let data: Vec<u8> = b"data"
+    pact.pb.Snapshot {
+        data: .Some(move data)
+        metadata: .Some(pact.pb.SnapshotMetadata { index, term, conf_state: .Some(pact.pb.ConfState { voters: [1, 2, 3] }) })
+    }
+}
+
+// storage_test.go TestStorageApplySnapshot.
+test "contract: TestStorageApplySnapshot" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // Normal case.
+        let x = subjects([Write.ApplySnapshot(snap_with_conf(.Some(4), .Some(4)))])?
+        assert x.mem_wrote == Wrote.Done && x.wrote == Wrote.Done
+        assert x.live.snapshot()? == x.mem.snapshot()? && x.reopened.snapshot()? == x.mem.snapshot()?
+        all_hold(x, index_terms(4, [4]))
+
+        // Snapshot out of date.
+        let y = subjects([Write.ApplySnapshot(snap_with_conf(.Some(4), .Some(4))), Write.ApplySnapshot(snap_with_conf(.Some(3), .Some(3)))])?
+        assert y.mem_wrote == Wrote.Failed(.SnapOutOfDate) && y.wrote == Wrote.Failed(.SnapOutOfDate)
+        assert y.live.snapshot()? == y.mem.snapshot()? && y.reopened.snapshot()? == y.mem.snapshot()?
+        all_hold(y, index_terms(4, [4]))
+
+        // Bootstrap with confState.
+        let z = subjects([Write.ApplySnapshot(snap_with_conf(.None, .None))])?
+        assert z.mem_wrote == Wrote.Done && z.wrote == Wrote.Done
+        assert z.live.snapshot()? == z.mem.snapshot()? && z.reopened.snapshot()? == z.mem.snapshot()?
+        assert z.live.initial_state() == z.mem.initial_state() && z.reopened.initial_state() == z.mem.initial_state()
+    }
+}
+
+priv fn snap_hex<S: pact.Storage>(s: S) -> str {
+    std.enc.hex_str(((try s.snapshot()).ok() ?? pact.pb.Snapshot {}).encode())
+}
+
+priv fn conf_hex<S: pact.Storage>(s: S) -> str { std.enc.hex_str(s.initial_state().1.encode()) }
+
+/// All three subjects serve a snapshot and a conf state with these bytes.
+priv fn all_encode(x: Subjects, snap: str, conf: str) {
+    assert snap_hex(x.mem) == snap && conf_hex(x.mem) == conf
+    assert snap_hex(x.live) == snap && conf_hex(x.live) == conf
+    assert snap_hex(x.reopened) == snap && conf_hex(x.reopened) == conf
+}
+
+// Not in storage_test.go: `pkg/pact/storage_tests.blood`, "MemoryStorage
+// snapshots encode as Go's EnsureSnapshot leaves them". The expected bytes
+// are what `proto.Marshal` gives for the same calls on etcd-io/raft v3.7.0's
+// MemoryStorage; the durable store must serve the same, before and after a
+// reopen, so field presence survives the disk.
+test "contract: snapshots encode as Go's EnsureSnapshot leaves them" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // A new store.
+        all_encode(subjects([])?, "12080a02280010001800", "2800")
+        // ApplySnapshot of a snapshot that sets only the index.
+        let only_index = pact.pb.Snapshot { metadata: .Some(pact.pb.SnapshotMetadata { index: .Some(5) }) }
+        all_encode(subjects([Write.ApplySnapshot(move only_index)])?, "12080a02280010051800", "2800")
+        // ApplySnapshot of a snapshot without metadata.
+        let d: Vec<u8> = b"d"
+        all_encode(subjects([Write.ApplySnapshot(pact.pb.Snapshot { data: .Some(move d) })])?, "0a016412080a02280010001800", "2800")
+        // CreateSnapshot without a conf state keeps the stored, ensured one.
+        let appended: Vec<Write> = [Write.Append(index_terms(1, [1, 2, 3]))]
+        let x = subjects(and_then(appended, .CreateSnapshot { i: 2, cs: .None, data: .None }))?
+        assert x.mem_wrote == x.wrote
+        let .Made(made) = x.wrote else { return }
+        assert std.enc.hex_str(made.encode()) == "12080a02280010021802"
+        all_encode(x, "12080a02280010021802", "2800")
+        // With one, it returns the caller's conf state as given, and empty
+        // data is present. Reading it back ensures it.
+        let y = subjects(and_then(appended, .CreateSnapshot { i: 3, cs: .Some(pact.pb.ConfState { voters: [1] }), data: .Some([]) }))?
+        assert y.mem_wrote == y.wrote
+        let .Made(made) = y.wrote else { return }
+        assert std.enc.hex_str(made.encode()) == "0a0012080a02080110031803"
+        all_encode(y, "0a00120a0a040801280010031803", "08012800")
+    }
+}
+
+/// Everything the trait answers around the log's bounds, as bytes: every
+/// `term`, every `entries` range under several size limits, the bounds, the
+/// snapshot and the initial state.
+priv fn transcript<S: pact.Storage>(s: S) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (hs, cs) = s.initial_state()
+    out.push_bytes(hs.encode())
+    out.push_bytes(cs.encode())
+    let first = s.first_index()
+    let last = s.last_index()
+    out.push_u64_be(first)
+    out.push_u64_be(last)
+    match (try s.snapshot()) {
+        .Ok(snap) => out.push_bytes(snap.encode()),
+        .Err(e) => out.push_bytes(e.message()),
+    }
+    let from: u64 = if first > 2 { first - 2 } else { 0 }
+    for i in from..=last + 2 {
+        match (try s.term(i)) {
+            .Ok(t) => out.push_u64_be(t),
+            .Err(e) => out.push_bytes(e.message()),
+        }
+    }
+    for lo in from..=last + 1 {
+        for hi in lo..=last + 1 {
+            for max in [0u64, 1, 9, 30, 100, std.u64.MAX] {
+                match (try s.entries(lo, hi, max)) {
+                    .Ok(ents) => {
+                        out.push_u64_be(ents.len())
+                        for e in ents { out.push_bytes(e.encode()) }
+                    },
+                    .Err(e) => out.push_bytes(e.message()),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A write `MemoryStorage` answers without panicking, some of them with an
+/// error: stale snapshots, compactions and appends below the first index.
+priv fn random_write(mut r: Rng, m: pact.MemoryStorage, mut term: u64) -> Write {
+    let first = m.first_index()
+    let last = m.last_index()
+    let offset = first - 1
+    let snap_index = ((try m.snapshot()).ok() ?? pact.pb.Snapshot {}).index()
+    let pick = below(mut r, 12)
+    if pick < 5 {
+        if below(mut r, 4) == 0 { term += 1 }
+        let low: u64 = if first > 2 { first - 2 } else { 1 }
+        let start = low + below(mut r, last + 2 - low)
+        let out: Vec<pact.pb.Entry> = []
+        for k in 0..1 + below(mut r, 4) {
+            let e = entry(start + k, term, below(mut r, 40))
+            if below(mut r, 5) == 0 { e.data = .None }
+            out.push(move e)
+        }
+        return .Append(move out)
+    }
+    if pick < 7 { return .HardState(hard_state(term, below(mut r, 4), offset + below(mut r, last + 1 - offset))) }
+    if pick < 9 {
+        let low: u64 = if offset > 0 { offset - 1 } else { 0 }
+        return .Compact(low + below(mut r, last + 1 - low))
+    }
+    if pick < 11 {
+        let i = below(mut r, last + 1)
+        // Between the snapshot and the placeholder Go indexes out of range.
+        if i > snap_index && i < offset { i = offset }
+        let data: Option<Vec<u8>> = match below(mut r, 3) {
+            0 => .None,
+            1 => .Some([]),
+            _ => .Some(blob(i, 1 + below(mut r, 900))),
+        }
+        return .CreateSnapshot { i, cs: if below(mut r, 2) == 0 { .None } else { .Some(conf_state([1, 2, 1 + below(mut r, 5)])) }, data }
+    }
+    let low: u64 = if snap_index > 0 { snap_index - 1 } else { 0 }
+    let index = low + below(mut r, std.num.max(last, snap_index) + 4 - low)
+    term += 1
+    let data: Option<Vec<u8>> = if below(mut r, 3) == 0 { .None } else { .Some(blob(index, below(mut r, 700))) }
+    .ApplySnapshot(snapshot_at(index, term, [1, 2, 3], data))
+}
+
+test "contract: random writes read back the same from both stores" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let writes: u64 = 0
+        let errors: u64 = 0
+        for seed in 1u64..=12 {
+            let r = Rng { state: seed }
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            let mem = pact.MemoryStorage.new()
+            let term: u64 = 1
+            let done: u64 = 0
+            while done < 60 {
+                // One life of the durable store: a few writes, then a close.
+                let (st, log) = Store.open(DIR, Options {})?
+                defer Store.close_quiet(move st)
+                assert transcript(log) == transcript(mem)
+                for _ in 0..1 + below(mut r, 9) {
+                    let w = random_write(mut r, mem, mut term)
+                    let want = mem_write(mut mem, w)
+                    let got = durable_write(mut st, mut log, w)
+                    assert got == want
+                    assert transcript(log) == transcript(mem)
+                    if want is .Failed(_) { errors += 1 }
+                    done += 1
+                }
+            }
+            writes += done
+        }
+        // The generator reaches the error answers too.
+        assert writes >= 720 && errors > 20
+    }
+}
+
+// Where Go's MemoryStorage panics, the durable store answers `OutOfBound`
+// and changes nothing, in memory or on disk: an application bug must not
+// take the store down with it.
+test "contract: what MemoryStorage panics on, the durable store refuses" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let base = with_ents(index_terms(3, [3, 4, 5]))
+        let gap: Vec<pact.pb.Entry> = [index_terms(4, [5])[0].clone(), index_terms(6, [5])[0].clone()]
+        let refused: Vec<Write> = [
+            // "missing log entry": an append that would leave a gap.
+            Write.Append(index_terms(7, [5])),
+            // Entries that are not consecutive.
+            Write.Append(move gap),
+            // "snapshot 6 is out of bound lastindex(5)".
+            Write.CreateSnapshot { i: 6, cs: .None, data: .None },
+            // "compact 6 is out of bound lastindex(5)".
+            Write.Compact(6),
+        ]
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        let before: Vec<u8> = {
+            let (st, log) = Store.open(DIR, Options {})?
+            defer Store.close_quiet(move st)
+            for w in base { assert durable_write(mut st, mut log, w) == Wrote.Done }
+            let before = transcript(log)
+            for w in refused {
+                assert durable_write(mut st, mut log, w) == Wrote.OutOfBound
+                assert transcript(log) == before
+                assert !st.is_failed()
+            }
+            // And the store still takes a good write.
+            assert durable_write(mut st, mut log, .HardState(hard_state(5, 1, 5))) == Wrote.Done
+            transcript(log)
+        }
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        assert transcript(log) == before
+    }
+}

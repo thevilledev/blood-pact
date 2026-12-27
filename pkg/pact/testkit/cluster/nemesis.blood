@@ -1,0 +1,606 @@
+/// The scheduler: what happens next in a run. Every choice comes from the
+/// run's generator. Most steps move the cluster along (a message arrives, a
+/// clock ticks, a client asks for something); a few are the nemesis.
+namespace pact.testkit.cluster
+
+/// A running node that takes itself for the leader, the one in the highest
+/// term if there are several.
+pub fn a_leader(w: World, nodes: Vec<pact.node.Node<Kv>>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let term: u64 = 0
+    for id in w.order {
+        let pos = w.members[id].pos
+        if nodes[pos].is_leader() && nodes[pos].term() >= term {
+            term = nodes[pos].term()
+            best = .Some(id)
+        }
+    }
+    best
+}
+
+priv fn any_up(mut w: World) -> Option<u64> {
+    if w.order.len() == 0 { return .None }
+    .Some(w.order[w.rng.below(w.order.len())])
+}
+
+/// A running node: the leader `num` times in `den`, else any.
+priv fn pick(mut w: World, nodes: Vec<pact.node.Node<Kv>>, num: u64, den: u64) -> Option<u64> {
+    if w.rng.chance(num, den) {
+        if a_leader(w, nodes) is .Some(id) { return .Some(id) }
+    }
+    any_up(mut w)
+}
+
+/// Whether a majority of the voters stays up, unstalled and connected when
+/// `victim` is taken away: the nemesis mostly keeps it so.
+priv fn majority_without(w: World, victim: u64) -> bool {
+    let conf = w.check.conf()
+    let voters = if conf.voters.len() > 0 { conf.voters.clone() } else { conf_ids(conf) }
+    if voters.len() == 0 { return true }
+    let healthy: u64 = 0
+    for id in voters {
+        let m = w.members[id]
+        if id != victim && m.up && !m.cut && w.step >= m.stalled_until && !m.armed { healthy += 1 }
+    }
+    healthy * 2 > voters.len()
+}
+
+priv fn failed(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, e: pact.node.Error, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    if e is .Stopped(f) { fail_node(mut w, mut nodes, id, f, mut rt)? }
+}
+
+/// A message arrives, or the network loses, repeats or reorders one.
+priv fn deliver(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let l = w.net.pick(w.rng.below(w.net.queued))
+    let len = w.net.queues[l].len()
+    if len == 0 { return }
+    let i: u64 = 0
+    if w.plan.reordering && len > 1 && w.rng.chance(1, 4) {
+        i = 1 + w.rng.below(len - 1)
+        w.counts.reordered += 1
+        let _ = rt.sometimes(SITE_REORDERED, true)
+    }
+    if w.plan.duplication && w.rng.chance(1, 25) {
+        let m = w.net.queues[l][i].clone()
+        w.counts.duplicated += 1
+        let _ = rt.sometimes(SITE_DUPLICATED, true)
+        w.note("deliver, and keep a copy: ${msg_str(m)}")
+        hand(mut w, mut nodes, move m, mut rt)?
+        return
+    }
+    let .Some(m) = (try w.net.queues[l].remove(i)).ok() else { return }
+    w.net.queued -= 1
+    if w.plan.loss && w.rng.chance(1, 25) {
+        w.counts.dropped += 1
+        let _ = rt.sometimes(SITE_DROPPED, true)
+        w.note("drop ${msg_str(m)}")
+        lost(mut w, mut nodes, m)
+        return
+    }
+    w.note("deliver${if i > 0 { " out of order" } else { "" }} ${msg_str(m)}")
+    hand(mut w, mut nodes, move m, mut rt)?
+}
+
+/// One node's clock ticks. Nodes tick at different rates.
+priv fn tick(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let total: u64 = 0
+    for id in w.order { total += w.members[id].rate }
+    if total == 0 { return }
+    let k = w.rng.below(total)
+    let who: u64 = 0
+    for id in w.order {
+        if k < w.members[id].rate {
+            who = id
+            break
+        }
+        k -= w.members[id].rate
+    }
+    tick_node(mut w, mut nodes, who, mut rt)?
+}
+
+pub fn tick_node(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let pos = w.members[id].pos
+    let stalled = w.step < w.members[id].stalled_until
+    let follower = nodes[pos].role() is .Follower
+    let _ = try nodes[pos].tick()
+    w.counts.ticks += 1
+    w.members[id].dirty = true
+    if stalled && follower && !(nodes[pos].role() is .Follower) {
+        let _ = rt.sometimes(SITE_STALLED_CAMPAIGN, true)
+        w.note("node $id timed out while its disk is stalled")
+    }
+    observe(mut w, nodes, id, mut rt)?
+    maybe_ready(mut w, mut nodes, id, mut rt)?
+}
+
+/// A node that was given input and has not handled it yet does so.
+priv fn catch_up(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let ids: Vec<u64> = []
+    for id in w.order {
+        if w.members[id].dirty && w.step >= w.members[id].stalled_until { ids.push(id) }
+    }
+    if ids.len() == 0 { return }
+    ready(mut w, mut nodes, ids[w.rng.below(ids.len())], mut rt)?
+}
+
+priv fn dirty_nodes(w: World) -> bool {
+    for id in w.order {
+        if w.members[id].dirty && w.step >= w.members[id].stalled_until { return true }
+    }
+    false
+}
+
+/// A client writes: a new command, or the one it has no answer for again.
+priv fn client_write(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let ci = w.rng.below(w.clients.len())
+    let .Some(id) = pick(mut w, nodes, 7, 10) else { return }
+    let at: u64 = 0
+    let again = false
+    if w.clients[ci].current is .Some(i) {
+        match w.writes[i].state {
+            .Pending => {
+                // Still waiting. After a long while the client stops waiting.
+                if w.step < w.writes[i].invoked + 400 { return }
+                w.writes[i].state = .Open
+                return
+            },
+            .Open => {
+                if w.writes[i].attempts >= 5 || w.rng.chance(1, 5) {
+                    w.writes[i].state = .Abandoned
+                    w.clients[ci].current = .None
+                    return
+                }
+                at = i
+                again = true
+            },
+            _ => w.clients[ci].current = .None,
+        }
+    }
+    if !again {
+        w.clients[ci].seq += 1
+        w.value += 1
+        let pad = if w.plan.pad > 0 && w.rng.chance(1, 3) { w.rng.span(w.plan.pad / 2, w.plan.pad) } else { 0 }
+        let cmd = Command { client: ci + 1, seq: w.clients[ci].seq, key: w.rng.below(KEYS), value: w.value, pad }
+        w.writes.push(Write { cmd, state: .Open, floor: w.check.floor(), invoked: w.step })
+        at = w.writes.len() - 1
+        w.clients[ci].current = .Some(at)
+        w.counts.writes += 1
+    }
+    propose_write(mut w, mut nodes, at, id, mut rt)?
+}
+
+/// Proposes write `at` at node `id`.
+pub fn propose_write(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, at: u64, id: u64, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let cmd = w.writes[at].cmd
+    let pos = w.members[id].pos
+    w.writes[at].attempts += 1
+    w.writes[at].invoked = w.step
+    let got = try nodes[pos].propose(cmd.encode())
+    w.members[id].dirty = true
+    match got {
+        .Ok(.Appended { index, term }) => {
+            w.writes[at].state = .Pending
+            w.writes[at].node = id
+            w.writes[at].life = w.members[id].life
+            w.writes[at].index = index
+            w.writes[at].term = term
+            w.attempts.insert((id, w.members[id].life, index), term)
+            w.note("client ${cmd.client} writes ${cmd.seq} (register ${cmd.key} = ${cmd.value}) at node $id: appended at $index@$term")
+        },
+        .Ok(.Forwarded { leader }) => w.note("client ${cmd.client} writes ${cmd.seq} at node $id: forwarded to $leader"),
+        .Err(e) => {
+            w.note("client ${cmd.client} writes ${cmd.seq} at node $id: ${error_str(e)}")
+            failed(mut w, mut nodes, id, e, mut rt)?
+        },
+    }
+    maybe_ready(mut w, mut nodes, id, mut rt)?
+}
+
+/// A client asks any node for a linearizable read.
+priv fn client_read(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let .Some(id) = pick(mut w, nodes, 1, 2) else { return }
+    let pos = w.members[id].pos
+    let op = w.reads.len()
+    let key = w.rng.below(KEYS)
+    w.reads.push(ReadOp { node: id, life: w.members[id].life, key, floor: w.check.floor(), invoked: w.step })
+    w.counts.reads += 1
+    let ctx: Vec<u8> = []
+    ctx.push_u64_be(op)
+    w.note("read $op of register $key at node $id")
+    let got = try nodes[pos].read_index(ctx)
+    w.members[id].dirty = true
+    if got is .Err(e) { failed(mut w, mut nodes, id, e, mut rt)? }
+    maybe_ready(mut w, mut nodes, id, mut rt)?
+}
+
+priv fn single(kind: pact.pb.ConfChangeType, id: u64) -> pact.pb.ConfChangeSingle {
+    pact.pb.ConfChangeSingle { kind: .Some(kind), node_id: .Some(id) }
+}
+
+/// Wraps one change in the old form or the new, a set of changes in the
+/// new form with a transition drawn from the three.
+priv fn change(mut w: World, changes: Vec<pact.pb.ConfChangeSingle>) -> pact.pb.ConfChangeI {
+    if changes.len() == 1 && w.rng.chance(1, 2) {
+        return .V1(pact.pb.ConfChange { kind: changes[0].kind, node_id: changes[0].node_id })
+    }
+    let transitions: [pact.pb.ConfChangeTransition; 3] = [.ConfChangeTransitionAuto, .ConfChangeTransitionJointImplicit, .ConfChangeTransitionJointExplicit]
+    let t = if changes.len() == 1 && w.rng.chance(2, 3) { pact.pb.ConfChangeTransition.ConfChangeTransitionAuto } else { transitions[w.rng.below(3)] }
+    .V2(pact.pb.ConfChangeV2 { transition: .Some(t), changes: changes.clone() })
+}
+
+/// Proposes `cc` at the leader, or at any node, which forwards it.
+priv fn propose_change(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, cc: pact.pb.ConfChangeI, what: str, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let .Some(id) = pick(mut w, nodes, 9, 10) else { return }
+    let pos = w.members[id].pos
+    let got = try nodes[pos].propose_conf_change(cc)
+    w.members[id].dirty = true
+    match got {
+        .Ok(_) => w.note("conf change at node $id: $what"),
+        .Err(e) => {
+            w.note("conf change at node $id: $what: ${error_str(e)}")
+            failed(mut w, mut nodes, id, e, mut rt)?
+        },
+    }
+    maybe_ready(mut w, mut nodes, id, mut rt)?
+}
+
+/// Leaves a joint configuration that does not leave by itself.
+pub fn leave_joint(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    propose_change(mut w, mut nodes, .V2(pact.pb.ConfChangeV2 {}), "leave the joint configuration", mut rt)?
+}
+
+/// Removes node `id` from the configuration.
+pub fn remove_node(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, id: u64, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    propose_change(mut w, mut nodes, .V1(pact.pb.ConfChange { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(id) }), "remove $id", mut rt)?
+}
+
+/// A membership change: add a voter or a learner, promote a learner,
+/// remove a node (the leader too), replace a node or demote a voter
+/// through a joint configuration.
+priv fn membership(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let conf = w.check.conf()
+    if conf.voters_outgoing.len() > 0 {
+        if !conf.auto_leave() { leave_joint(mut w, mut nodes, mut rt)? }
+        return
+    }
+    let voters = conf.voters.clone()
+    let learners = conf.learners.clone()
+    if voters.len() == 0 { return }
+    let members = voters.len() + learners.len()
+    let room = members < 5 && w.next_id <= MAX_ID
+    let leader = a_leader(w, nodes) ?? 0
+    let roll = w.rng.below(12)
+    if roll < 3 && room && leader != 0 {
+        add_node(mut w, mut nodes, .ConfChangeAddNode, "add voter", mut rt)?
+    } else if roll < 5 && room && leader != 0 {
+        add_node(mut w, mut nodes, .ConfChangeAddLearnerNode, "add learner", mut rt)?
+    } else if roll < 7 && learners.len() > 0 {
+        let id = learners[w.rng.below(learners.len())]
+        propose_change(mut w, mut nodes, change(mut w, [single(.ConfChangeAddNode, id)]), "promote learner $id", mut rt)?
+    } else if roll < 9 {
+        // Remove: the leader four times in ten.
+        let victim = if leader != 0 && w.rng.chance(4, 10) { leader } else if learners.len() > 0 && w.rng.chance(1, 3) { learners[w.rng.below(learners.len())] } else { voters[w.rng.below(voters.len())] }
+        if has_id(voters, victim) && voters.len() <= 2 { return }
+        propose_change(mut w, mut nodes, change(mut w, [single(.ConfChangeRemoveNode, victim)]), "remove $victim", mut rt)?
+    } else if roll < 11 && w.next_id <= MAX_ID && leader != 0 {
+        // Replace a voter: one change set, through a joint configuration.
+        let old = if w.rng.chance(1, 3) { leader } else { voters[w.rng.below(voters.len())] }
+        if !has_id(voters, old) { return }
+        let id = w.next_id
+        let first = w.rng.chance(1, 2)
+        if first { new_node(mut w, mut nodes, mut rt)? }
+        propose_change(mut w, mut nodes, change(mut w, [single(.ConfChangeAddNode, id), single(.ConfChangeRemoveNode, old)]), "replace $old by $id", mut rt)?
+        if !first { new_node(mut w, mut nodes, mut rt)? }
+    } else if voters.len() > 2 {
+        // Demote a voter to learner: joint too, the voter becomes a learner
+        // when the joint configuration is left.
+        let old = voters[w.rng.below(voters.len())]
+        propose_change(mut w, mut nodes, change(mut w, [single(.ConfChangeAddLearnerNode, old)]), "demote $old to learner", mut rt)?
+    }
+}
+
+/// Adds a new node as voter or learner: the node starts with an empty
+/// store and no peers, before or after the change is proposed.
+priv fn add_node(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, kind: pact.pb.ConfChangeType, what: str, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let id = w.next_id
+    let first = w.rng.chance(1, 2)
+    if first { new_node(mut w, mut nodes, mut rt)? }
+    propose_change(mut w, mut nodes, change(mut w, [single(kind, id)]), "$what $id", mut rt)?
+    if !first { new_node(mut w, mut nodes, mut rt)? }
+}
+
+/// Starts the next unused id with an empty store and no peers: it waits to
+/// be added.
+priv fn new_node(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let id = w.next_id
+    w.next_id += 1
+    w.members[id].rate = if w.plan.skew { w.rng.span(1, 4) } else { 2 }
+    start(mut w, mut nodes, id, false, mut rt)?
+}
+
+/// Takes away the nodes that are no longer in the configuration, as an
+/// operator does, and as carefully: only once every voter of the new
+/// configuration has applied the change and made that durable. Before
+/// that, the removed node may be the only one who knows the change is
+/// committed, and the others still need its vote. `all`: every removed
+/// node; else one, maybe.
+pub fn retire(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, all: bool, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let conf = w.check.conf()
+    let ids = conf_ids(conf)
+    if ids.len() == 0 { return }
+    let gone: Vec<u64> = []
+    for id in 1..MAX_ID + 1 {
+        let m = w.members[id]
+        if m.used && !m.retired && m.was_member && !has_id(ids, id) { gone.push(id) }
+    }
+    if gone.len() == 0 { return }
+    if !all && !w.rng.chance(1, 2) { return }
+    let at = w.check.conf_index()
+    let voters = conf.voters.clone()
+    for v in conf.voters_outgoing {
+        if !has_id(voters, v) { voters.push(v) }
+    }
+    for v in voters {
+        if !w.members[v].up || nodes[w.members[v].pos].applied() < at { return }
+    }
+    for v in voters {
+        if !w.members[v].up { return }
+        Current.select(v)
+        let got = try nodes[w.members[v].pos].sync()
+        if got is .Err(e) {
+            failed(mut w, mut nodes, v, e, mut rt)?
+            return
+        }
+        w.members[v].claim = claim_of(nodes[w.members[v].pos].durable())
+    }
+    for id in gone {
+        w.note("node $id is retired: it was removed")
+        if w.members[id].up { take_down(mut w, mut nodes, id, .Kill, mut rt) }
+        w.members[id].retired = true
+        w.members[id].armed = false
+        if !all { return }
+    }
+}
+
+/// A node goes down: a power cut now, a power cut armed to fall inside one
+/// of its next writes, or a kill.
+priv fn crash(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let .Some(id) = pick(mut w, nodes, 4, 10) else { return }
+    if w.members[id].armed { return }
+    if !majority_without(w, id) && !w.rng.chance(1, 6) { return }
+    let pos = w.members[id].pos
+    let roll = w.rng.below(20)
+    if roll >= 9 && roll < 16 {
+        // The cut falls on the `at`th change the node makes to its disk
+        // from now on, most often one of the first.
+        let at = 1 + w.rng.below(1 + w.rng.below(12))
+        Current.select(id)
+        let _ = disk(.Cut { at, before: w.rng.chance(1, 2) })
+        w.members[id].armed = true
+        w.note("node $id: a power cut is armed at its disk change $at")
+        return
+    }
+    if nodes[pos].is_leader() { w.crashed_leaders.push((id, nodes[pos].term())) }
+    w.counts.crashes += 1
+    if w.plan.partitions && w.rng.chance(1, 4) {
+        // The machine also drops off the network: it will come back cut off.
+        for y in 1..MAX_ID + 1 {
+            if y != id && w.members[y].used && !w.members[y].retired {
+                cut(mut w, mut nodes, id, y)
+                cut(mut w, mut nodes, y, id)
+            }
+        }
+        w.members[id].cut = true
+        w.counts.partitions += 1
+        w.note("partition: node $id is cut off")
+    }
+    if roll < 9 {
+        w.note("node $id loses power")
+        take_down(mut w, mut nodes, id, .Power, mut rt)
+    } else if roll < 18 {
+        w.note("node $id is killed")
+        take_down(mut w, mut nodes, id, .Kill, mut rt)
+    } else {
+        w.note("node $id shuts down")
+        take_down(mut w, mut nodes, id, .Stop, mut rt)
+    }
+}
+
+/// A node that is down comes back, sometimes slowly.
+priv fn restart(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    let down = w.down_ids()
+    if down.len() == 0 { return }
+    let id = down[w.rng.below(down.len())]
+    let stall = w.plan.stalls && w.rng.chance(1, 3)
+    start(mut w, mut nodes, id, stall, mut rt)?
+}
+
+/// Cuts links: one node off from the rest, one node deaf or mute, the
+/// cluster in two, or one link.
+priv fn cut(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, from: u64, to: u64) {
+    let gone = w.net.block(from, to)
+    w.counts.dropped += gone.len()
+    for m in gone { lost(mut w, mut nodes, m) }
+}
+
+priv fn partition(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) {
+    let ids: Vec<u64> = []
+    for id in 1..MAX_ID + 1 {
+        if w.members[id].used && !w.members[id].retired { ids.push(id) }
+    }
+    if ids.len() < 2 { return }
+    let leader = a_leader(w, nodes) ?? 0
+    let x = if leader != 0 && w.rng.chance(1, 2) { leader } else { ids[w.rng.below(ids.len())] }
+    let roll = w.rng.below(10)
+    w.counts.partitions += 1
+    if roll < 4 {
+        for y in ids {
+            if y != x {
+                cut(mut w, mut nodes, x, y)
+                cut(mut w, mut nodes, y, x)
+            }
+        }
+        w.members[x].cut = true
+        if x == leader { w.isolated = .Some((x, nodes[w.members[x].pos].term())) }
+        w.note("partition: node $x is cut off")
+    } else if roll < 6 {
+        let deaf = w.rng.chance(1, 2)
+        for y in ids {
+            if y != x {
+                if deaf { cut(mut w, mut nodes, y, x) } else { cut(mut w, mut nodes, x, y) }
+            }
+        }
+        w.members[x].cut = true
+        let _ = rt.sometimes(SITE_ONE_WAY, true)
+        w.note("partition: node $x ${if deaf { "hears nobody" } else { "is heard by nobody" }}")
+    } else if roll < 9 {
+        let side: Vec<u64> = []
+        for y in ids {
+            if w.rng.chance(1, 2) { side.push(y) }
+        }
+        if side.len() == 0 || side.len() == ids.len() {
+            side = [x]
+        }
+        let small = side.len() * 2 <= ids.len()
+        for a in ids {
+            for b in ids {
+                if has_id(side, a) != has_id(side, b) { cut(mut w, mut nodes, a, b) }
+            }
+            if has_id(side, a) == small { w.members[a].cut = true }
+        }
+        if leader != 0 && w.members[leader].cut { w.isolated = .Some((leader, nodes[w.members[leader].pos].term())) }
+        w.note("partition: ${ids_str(side)} against the rest")
+    } else {
+        let y = ids[w.rng.below(ids.len())]
+        if y == x { return }
+        cut(mut w, mut nodes, x, y)
+        if w.rng.chance(1, 2) {
+            cut(mut w, mut nodes, y, x)
+        } else {
+            let _ = rt.sometimes(SITE_ONE_WAY, true)
+        }
+        w.note("partition: the link $x to $y is cut")
+    }
+}
+
+pub fn heal(mut w: World) {
+    w.net.heal()
+    for id in 0..w.members.len() { w.members[id].cut = false }
+    w.isolated = .None
+    w.note("the network heals")
+}
+
+/// The nemesis: one fault or one operator action.
+priv fn nemesis(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    if w.plan.grow && !w.grown {
+        // Node 1, alone, takes its snapshot once it has something to keep.
+        if !w.members[1].up || nodes[w.members[1].pos].applied() < 4 { return }
+        Current.select(1)
+        let got = try nodes[w.members[1].pos].snapshot()
+        if got is .Err(e) {
+            failed(mut w, mut nodes, 1, e, mut rt)?
+            return
+        }
+        w.members[1].claim = claim_of(nodes[w.members[1].pos].durable())
+        w.grown = true
+        w.note("node 1, alone, takes a snapshot")
+        return
+    }
+    let roll = w.rng.below(64)
+    if roll < 8 {
+        if w.plan.crashes { crash(mut w, mut nodes, mut rt)? }
+    } else if roll < 20 {
+        restart(mut w, mut nodes, mut rt)?
+    } else if roll < 26 {
+        if w.plan.partitions && (!w.net.any_blocked() || w.rng.chance(1, 4)) { partition(mut w, mut nodes, mut rt) }
+    } else if roll < 34 {
+        if w.net.any_blocked() { heal(mut w) }
+    } else if roll < 38 {
+        if w.plan.stalls {
+            let .Some(id) = any_up(mut w) else { return }
+            if w.step < w.members[id].stalled_until { return }
+            if !majority_without(w, id) && !w.rng.chance(1, 6) { return }
+            w.members[id].stalled_until = w.step + w.rng.span(40, 300)
+            w.note("node $id: its disk stalls until step ${w.members[id].stalled_until}")
+        }
+    } else if roll < 48 {
+        // A run that grows from one node first writes for a while, so that
+        // more than one `Ready` of entries lies between node 1's snapshot
+        // and the first change.
+        if w.plan.grow && w.check.applied() < 24 { return }
+        if w.plan.membership { membership(mut w, mut nodes, mut rt)? }
+    } else if roll < 52 {
+        if w.plan.transfers {
+            let .Some(id) = a_leader(w, nodes) else { return }
+            let voters = w.check.conf().voters
+            if voters.len() < 2 { return }
+            let to = voters[w.rng.below(voters.len())]
+            if to == id { return }
+            let pos = w.members[id].pos
+            let _ = try nodes[pos].transfer_leader(to)
+            w.members[id].dirty = true
+            w.transfer = .Some((to, nodes[pos].term()))
+            w.note("transfer leadership from $id to $to")
+            maybe_ready(mut w, mut nodes, id, mut rt)?
+        }
+    } else if roll < 55 {
+        if w.plan.campaigns {
+            let .Some(id) = any_up(mut w) else { return }
+            let _ = try nodes[w.members[id].pos].campaign()
+            w.members[id].dirty = true
+            w.note("node $id is told to campaign")
+            observe(mut w, nodes, id, mut rt)?
+            maybe_ready(mut w, mut nodes, id, mut rt)?
+        }
+    } else if roll < 58 {
+        // An operator asks for a snapshot now.
+        let .Some(id) = any_up(mut w) else { return }
+        if w.step < w.members[id].stalled_until || w.plan.grow { return }
+        Current.select(id)
+        let pos = w.members[id].pos
+        let got = try nodes[pos].snapshot()
+        w.note("node $id is told to take a snapshot")
+        match got {
+            .Ok(_) => w.members[id].claim = claim_of(nodes[pos].durable()),
+            .Err(e) => failed(mut w, mut nodes, id, e, mut rt)?,
+        }
+    } else if roll < 62 {
+        retire(mut w, mut nodes, false, mut rt)?
+    } else {
+        let .Some(id) = a_leader(w, nodes) else { return }
+        let .Some(other) = any_up(mut w) else { return }
+        let _ = try nodes[w.members[id].pos].report_unreachable(other)
+        w.members[id].dirty = true
+    }
+}
+
+/// One step of the run.
+pub fn step_once(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    w.step += 1
+    w.counts.steps += 1
+    // The more messages wait, the likelier one arrives: a network that is
+    // slow, not one that falls ever further behind the clocks.
+    let deliver_w: u64 = if w.net.queued > 0 { 30 + 3 * (if w.net.queued < 40 { w.net.queued } else { 40 }) } else { 0 }
+    let tick_w: u64 = if w.order.len() > 0 { 22 } else { 0 }
+    let ready_w: u64 = if dirty_nodes(w) { 12 } else { 0 }
+    let client_w: u64 = if w.order.len() > 0 { 7 } else { 0 }
+    let nemesis_w: u64 = if w.config.calm { 0 } else { 3 }
+    let total = deliver_w + tick_w + ready_w + client_w + nemesis_w
+    if total == 0 {
+        // Everything is down and nothing may be restarted by a calm run.
+        restart(mut w, mut nodes, mut rt)?
+        return
+    }
+    let k = w.rng.below(total)
+    if k < deliver_w {
+        deliver(mut w, mut nodes, mut rt)?
+    } else if k < deliver_w + tick_w {
+        tick(mut w, mut nodes, mut rt)?
+    } else if k < deliver_w + tick_w + ready_w {
+        catch_up(mut w, mut nodes, mut rt)?
+    } else if k < deliver_w + tick_w + ready_w + client_w {
+        if w.rng.chance(7, 10) { client_write(mut w, mut nodes, mut rt)? } else { client_read(mut w, mut nodes, mut rt)? }
+    } else {
+        nemesis(mut w, mut nodes, mut rt)?
+    }
+}

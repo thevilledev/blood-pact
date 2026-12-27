@@ -1,0 +1,31 @@
+namespace pact.tracker
+
+// A port of etcd-io/raft v3.7.0 tracker/state.go.
+
+/// The state of a tracked follower.
+@derive(Copy, Eq, Hash)
+pub enum StateType {
+    /// The follower's last index is not known. It is probed (one append at a
+    /// time) to narrow it down. A follower probed for long is often offline.
+    StateProbe
+    /// The steady state: the follower eagerly receives entries.
+    StateReplicate
+    /// The follower needs entries the leader no longer has, so it needs a
+    /// snapshot before it can replicate again.
+    StateSnapshot
+}
+
+pub fn StateType.name(s: StateType) -> str {
+    match s {
+        .StateProbe => "StateProbe",
+        .StateReplicate => "StateReplicate",
+        .StateSnapshot => "StateSnapshot",
+    }
+}
+
+/// Stops the program because an invariant of Raft was broken. etcd panics at
+/// the same places.
+priv fn fatal(what: str) {
+    let _ = what
+    assert false
+}

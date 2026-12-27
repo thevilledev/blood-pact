@@ -1,0 +1,158 @@
+namespace pact
+
+// Allocation budgets for the hot paths of the core. A budget is a ceiling on
+// heap allocations for one call; the test traps if the path starts to
+// allocate more. The logger is silent here, as it is in production, so
+// these also check that no log line is formatted when nobody reads it.
+
+priv fn budget_node(id: u64) -> RawNode<MemoryStorage> fails { ConfigError, StorageError } {
+    let s = MemoryStorage.new()
+    s.apply_snapshot(pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            conf_state: .Some(pb.ConfState { voters: [1, 2, 3] })
+            index: .Some(2)
+            term: .Some(1)
+        })
+    })?
+    RawNode.new(Config { id, election_tick: 10, heartbeat_tick: 3, max_size_per_msg: NO_LIMIT, max_inflight_msgs: 256 }, move s)?
+}
+
+/// Handles every pending Ready as an application with synchronous storage
+/// would, discarding the messages.
+priv fn budget_settle(mut rn: RawNode<MemoryStorage>) {
+    while rn.has_ready() {
+        let rd = rn.ready()
+        if rd.hard_state is .Some(hs) { rn.raft.raft_log.storage.set_hard_state(hs.clone()) }
+        rn.raft.raft_log.storage.append(rd.entries.view_of())
+        rn.advance()
+    }
+}
+
+/// Node 1 as the leader of {1, 2, 3} at term 1, with both followers caught
+/// up and replicating.
+priv fn budget_leader() -> RawNode<MemoryStorage> fails { ConfigError, StorageError, StepError } {
+    let rn = budget_node(1)?
+    rn.campaign()?
+    budget_settle(mut rn)
+    rn.step(pb.Message { kind: .Some(.MsgVoteResp), from: .Some(2), to: .Some(1), term: .Some(1) })?
+    budget_settle(mut rn)
+    assert rn.raft.state is .Leader
+    let last = rn.raft.raft_log.last_index()
+    rn.step(pb.Message { kind: .Some(.MsgAppResp), from: .Some(2), to: .Some(1), term: .Some(1), index: .Some(last) })?
+    rn.step(pb.Message { kind: .Some(.MsgAppResp), from: .Some(3), to: .Some(1), term: .Some(1), index: .Some(last) })?
+    budget_settle(mut rn)
+    assert rn.raft.raft_log.committed == last
+    rn
+}
+
+/// Node 2 as a follower of leader 1 at term 1.
+priv fn budget_follower() -> RawNode<MemoryStorage> fails { ConfigError, StorageError, StepError } {
+    let rn = budget_node(2)?
+    rn.step(pb.Message { kind: .Some(.MsgHeartbeat), from: .Some(1), to: .Some(2), term: .Some(1), commit: .Some(0) })?
+    budget_settle(mut rn)
+    assert rn.raft.lead == 1
+    rn
+}
+
+priv fn budget_app(index: u64, commit: u64) -> pb.Message {
+    let ents: Vec<pb.Entry> = [pb.Entry { term: .Some(1), index: .Some(index), kind: .Some(.EntryNormal), data: .Some(std.bytes.of_str("hello")) }]
+    pb.Message { kind: .Some(.MsgApp), from: .Some(1), to: .Some(2), term: .Some(1), index: .Some(index - 1), log_term: .Some(1), commit: .Some(commit), entries: move ents }
+}
+
+// The wrappers below carry the budgets: a budget stops inlining, so it sits
+// on a test-only function and not on the core.
+
+@budget(max_heap_allocs: 0)
+priv fn budget_tick(mut rn: RawNode<MemoryStorage>) { rn.tick() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_has_ready(rn: RawNode<MemoryStorage>) -> bool { rn.has_ready() }
+
+/// A heartbeat costs the follower one allocation: its queue of outgoing
+/// messages, for the response.
+@budget(max_heap_allocs: 1)
+priv fn budget_follower_heartbeat(mut rn: RawNode<MemoryStorage>, move m: pb.Message) fails { StepError } { rn.step(move m)? }
+
+/// An append of one entry: the copy into the unstable log (entry list and
+/// payload), the response and its queue.
+@budget(max_heap_allocs: 5)
+priv fn budget_follower_append(mut rn: RawNode<MemoryStorage>, move m: pb.Message) fails { StepError } { rn.step(move m)? }
+
+/// One heartbeat round to two followers: the queue of outgoing messages,
+/// and the list of peers to visit.
+@budget(max_heap_allocs: 2)
+priv fn budget_leader_heartbeat(mut rn: RawNode<MemoryStorage>) { rn.tick() }
+
+/// One proposal replicated to two followers.
+@budget(max_heap_allocs: 11)
+priv fn budget_propose(mut rn: RawNode<MemoryStorage>, data: Option<Vec<u8>>) fails { StepError } { rn.propose(data)? }
+
+/// The acknowledgement that commits an entry, and with it an empty append
+/// to each follower to pass the commit index on.
+@budget(max_heap_allocs: 3)
+priv fn budget_commit_ack(mut rn: RawNode<MemoryStorage>, move m: pb.Message) fails { StepError } { rn.step(move m)? }
+
+/// An acknowledgement or heartbeat response that changes nothing.
+@budget(max_heap_allocs: 1)
+priv fn budget_idle_response(mut rn: RawNode<MemoryStorage>, move m: pb.Message) fails { StepError } { rn.step(move m)? }
+
+test "allocation budget: follower" {
+    let f = budget_follower()?
+    // Warm up: the first append grows buffers that later ones reuse.
+    f.step(budget_app(3, 2))?
+    budget_settle(mut f)
+
+    budget_tick(mut f)
+    assert !budget_has_ready(f)
+    budget_follower_heartbeat(mut f, pb.Message { kind: .Some(.MsgHeartbeat), from: .Some(1), to: .Some(2), term: .Some(1), commit: .Some(3) })?
+    budget_settle(mut f)
+    assert f.raft.raft_log.committed == 3
+    budget_follower_append(mut f, budget_app(4, 3))?
+    budget_settle(mut f)
+    assert f.raft.raft_log.last_index() == 4
+}
+
+test "allocation budget: leader" {
+    let l = budget_leader()?
+    // Warm up with one full round of proposal, replication and commit.
+    l.propose(.Some(std.bytes.of_str("hello")))?
+    budget_settle(mut l)
+    let w = l.raft.raft_log.last_index()
+    l.step(pb.Message { kind: .Some(.MsgAppResp), from: .Some(2), to: .Some(1), term: .Some(1), index: .Some(w) })?
+    l.step(pb.Message { kind: .Some(.MsgAppResp), from: .Some(3), to: .Some(1), term: .Some(1), index: .Some(w) })?
+    budget_settle(mut l)
+    assert l.raft.raft_log.committed == w
+
+    // Heartbeats go out every third tick.
+    assert !budget_has_ready(l)
+    budget_tick(mut l)
+    budget_tick(mut l)
+    assert l.raft.msgs.len() == 0
+    budget_leader_heartbeat(mut l)
+    assert l.raft.msgs.len() == 2
+    budget_settle(mut l)
+
+    let data: Option<Vec<u8>> = .Some(std.bytes.of_str("hello"))
+    budget_propose(mut l, data)?
+    assert l.raft.msgs.len() == 2
+    budget_settle(mut l)
+    let last = l.raft.raft_log.last_index()
+    assert last == w + 1
+    budget_commit_ack(mut l, pb.Message { kind: .Some(.MsgAppResp), from: .Some(2), to: .Some(1), term: .Some(1), index: .Some(last) })?
+    assert l.raft.raft_log.committed == last
+    budget_idle_response(mut l, pb.Message { kind: .Some(.MsgHeartbeatResp), from: .Some(3), to: .Some(1), term: .Some(1) })?
+    budget_idle_response(mut l, pb.Message { kind: .Some(.MsgAppResp), from: .Some(3), to: .Some(1), term: .Some(1), index: .Some(last) })?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_with_progress(rn: RawNode<MemoryStorage>) -> u64 {
+    let sum: u64 = 0
+    rn.with_progress { id, typ, pr => if typ is .Peer { sum += id * 100 + pr.matched } }
+    sum
+}
+
+test "allocation budget: with_progress visits every node without allocating" {
+    let l = budget_leader()?
+    let m = l.raft.raft_log.last_index()
+    assert budget_with_progress(l) == 600 + 3 * m
+}

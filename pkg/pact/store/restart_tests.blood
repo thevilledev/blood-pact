@@ -1,0 +1,349 @@
+/// A real `RawNode` on the durable store, crashed and restarted.
+///
+/// Three voters. Node 1 keeps its state in a `Store`; nodes 2 and 3 are on
+/// `MemoryStorage` and never restart. The scenario takes node 1 through an
+/// election, proposals, a configuration change, its own snapshot and
+/// compaction, a change of leader, life as a follower, a partition after
+/// which the leader has to send it a snapshot, and a second election.
+/// Power is cut on node 1 between phases; it comes back from what its
+/// store holds.
+namespace pact.store
+
+/// A replicated state machine: the commands applied, in order.
+priv struct App {
+    applied: u64 = 0
+    commands: Vec<u64> = []
+    conf: pact.pb.ConfState = pact.pb.ConfState {}
+}
+
+priv fn App.encode(a: App) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in a.commands { out.push_u64_be(c) }
+    out
+}
+
+/// The state machine a snapshot holds.
+priv fn App.restore(snap: pact.pb.Snapshot) -> App {
+    let a = App { applied: snap.index(), conf: pact.pb.ensure_conf_state(snap.conf_state()) }
+    let data = snap.data()
+    let at: u64 = 0
+    while at + 8 <= data.len() {
+        a.commands.push(std.bytes.load_u64_be(data, at))
+        at += 8
+    }
+    a
+}
+
+priv fn command(c: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    out.push_u64_be(c)
+    .Some(out)
+}
+
+/// Applies committed entries, as an application does between persisting a
+/// `Ready` and `advance`.
+priv fn apply<S: pact.Storage>(mut raw: pact.RawNode<S>, mut app: App, ents: [pact.pb.Entry]) {
+    for e in ents {
+        assert e.index() == app.applied + 1
+        let k = e.kind()
+        if k is .EntryConfChange || k is .EntryConfChangeV2 {
+            match (try pact.pb.ConfChangeI.from_entry(e)) {
+                .Ok(.Some(cc)) => app.conf = raw.apply_conf_change(cc),
+                _ => assert false,
+            }
+        } else if e.data().len() == 8 {
+            app.commands.push(std.bytes.load_u64_be(e.data(), 0))
+        }
+        app.applied = e.index()
+    }
+}
+
+priv fn config(id: u64, applied: u64) -> pact.Config {
+    pact.Config { id, election_tick: 10, heartbeat_tick: 1, max_size_per_msg: std.u64.MAX, max_inflight_msgs: 256, applied, seed: id }
+}
+
+/// A node on `MemoryStorage`.
+priv struct MemNode {
+    raw: pact.RawNode<pact.MemoryStorage>
+    app: App = App {}
+}
+
+priv fn MemNode.new(id: u64) -> MemNode fails { Error } {
+    let made = try pact.RawNode.new(config(id, 0), pact.MemoryStorage.new())
+    let .Ok(raw) = move made else { fail Error.Io }
+    let booted = try raw.bootstrap([pact.Peer { id: 1 }, pact.Peer { id: 2 }, pact.Peer { id: 3 }])
+    assert booted is .Ok(_)
+    MemNode { raw: move raw }
+}
+
+/// Handles every outstanding `Ready` of a memory node.
+priv fn MemNode.pump(mut n: MemNode, mut out: Vec<pact.pb.Message>) {
+    while n.raw.has_ready() {
+        let rd = n.raw.ready()
+        if rd.hard_state is .Some(hs) {
+            if !pact.is_empty_hard_state(hs) { n.raw.raft.raft_log.storage.set_hard_state(hs.clone()) }
+        }
+        if rd.snapshot is .Some(snap) {
+            if !snap.is_empty() {
+                assert (try n.raw.raft.raft_log.storage.apply_snapshot(snap)) is .Ok(_)
+                n.app = App.restore(snap)
+            }
+        }
+        n.raw.raft.raft_log.storage.append(rd.entries)
+        apply(mut n.raw, mut n.app, rd.committed_entries)
+        for m in rd.messages { out.push(m.clone()) }
+        n.raw.advance()
+    }
+}
+
+/// Everything outside node 1's process: the other nodes and the network.
+priv struct World {
+    n2: MemNode
+    n3: MemNode
+    /// Messages on their way.
+    net: Vec<pact.pb.Message> = []
+    /// Node 1 is cut off: messages to it are lost.
+    partitioned: bool = false
+    /// The commands proposed so far.
+    next_command: u64 = 100
+    /// Saves node 1 made, and how many of them carried a snapshot.
+    saves: u64 = 0
+    installs: u64 = 0
+}
+
+/// Handles every outstanding `Ready` of node 1: one `save` each.
+priv fn pump1(mut st: Store, mut raw: pact.RawNode<Mirror>, mut app: App, mut w: World) needs { std.sys.Fs } fails { Error } {
+    while raw.has_ready() {
+        let rd = raw.ready()
+        st.save_ready(mut raw.raft.raft_log.storage, rd)?
+        w.saves += 1
+        if rd.snapshot is .Some(snap) {
+            if !snap.is_empty() {
+                app = App.restore(snap)
+                w.installs += 1
+            }
+        }
+        apply(mut raw, mut app, rd.committed_entries)
+        for m in rd.messages { w.net.push(m.clone()) }
+        raw.advance()
+    }
+}
+
+/// Runs the cluster until nothing is left to do.
+priv fn settle(mut st: Store, mut raw: pact.RawNode<Mirror>, mut app: App, mut w: World) needs { std.sys.Fs } fails { Error } {
+    let rounds: u64 = 0
+    loop {
+        pump1(mut st, mut raw, mut app, mut w)?
+        w.n2.pump(mut w.net)
+        w.n3.pump(mut w.net)
+        if w.net.len() == 0 { break }
+        let msgs = std.mem.take(mut w.net)
+        for m in msgs {
+            match m.to() {
+                1 => if !w.partitioned { let _ = try raw.step(m.clone()) },
+                2 => { let _ = try w.n2.raw.step(m.clone()) },
+                3 => { let _ = try w.n3.raw.step(m.clone()) },
+                // Node 4 is a learner that never comes up.
+                _ => (),
+            }
+        }
+        rounds += 1
+        assert rounds < 1000
+    }
+}
+
+priv fn is_leader<S: pact.Storage>(raw: pact.RawNode<S>) -> bool { raw.raft.state is .Leader }
+
+priv const PHASES: u64 = 12
+
+/// One phase of the scenario, with the cluster settled before and after.
+priv fn phase(k: u64, mut st: Store, mut raw: pact.RawNode<Mirror>, mut app: App, mut w: World) needs { std.sys.Fs } fails { Error } {
+    // Phases in which node 1 leads. After a restart it has to win again.
+    let leads = (k >= 1 && k <= 5) || k == 11
+    if (leads || k == 0) && !is_leader(raw) {
+        assert (try raw.campaign()) is .Ok(_)
+        settle(mut st, mut raw, mut app, mut w)?
+        assert is_leader(raw)
+    }
+    match k {
+        0 => (),
+        1 | 3 | 5 | 11 => {
+            for _ in 0..3 {
+                assert (try raw.propose(command(w.next_command))) is .Ok(_)
+                w.next_command += 1
+            }
+        },
+        2 => {
+            let cc = pact.pb.ConfChange { kind: .Some(.ConfChangeAddLearnerNode), node_id: .Some(4) }
+            assert (try raw.propose_conf_change(.V1(move cc))) is .Ok(_)
+        },
+        4 => {
+            // Node 1's own snapshot of what it has applied, and compaction
+            // behind it.
+            let _ = st.create_snapshot(mut raw.raft.raft_log.storage, app.applied, .Some(app.conf.clone()), .Some(app.encode()))?
+            st.compact(mut raw.raft.raft_log.storage, app.applied - 1)?
+        },
+        6 => {
+            assert (try w.n2.raw.campaign()) is .Ok(_)
+        },
+        7 | 10 => {
+            for _ in 0..2 {
+                assert (try w.n2.raw.propose(command(w.next_command))) is .Ok(_)
+                w.next_command += 1
+            }
+        },
+        8 => {
+            // Node 1 is cut off while the others commit, and the leader
+            // compacts its log past what node 1 has.
+            w.partitioned = true
+            for _ in 0..3 {
+                assert (try w.n2.raw.propose(command(w.next_command))) is .Ok(_)
+                w.next_command += 1
+            }
+            settle(mut st, mut raw, mut app, mut w)?
+            let at = w.n2.app.applied
+            assert (try w.n2.raw.raft.raft_log.storage.create_snapshot(at, .Some(w.n2.app.conf.clone()), .Some(w.n2.app.encode()))) is .Ok(_)
+            assert (try w.n2.raw.raft.raft_log.storage.compact(at)) is .Ok(_)
+        },
+        9 => {
+            // Back in touch: the leader's heartbeat finds node 1 behind its
+            // first index and sends the snapshot.
+            w.partitioned = false
+            for _ in 0..3 {
+                w.n2.raw.tick()
+                settle(mut st, mut raw, mut app, mut w)?
+            }
+        },
+        _ => (),
+    }
+    settle(mut st, mut raw, mut app, mut w)?
+}
+
+/// What node 1 is, for comparing runs.
+@derive(Eq)
+priv struct Node1 {
+    stored: Shown
+    commands: Vec<u64>
+    conf: pact.pb.ConfState
+    applied: u64
+}
+
+/// One life of node 1's process: starts from its store, runs phases
+/// `from..to`, then stops: cleanly, or by a power cut if `cut`.
+priv fn life(mut w: World, from: u64, to: u64, cut: bool, mut before: Option<Shown>) -> Node1 needs { std.sim.Disk, std.sys.Fs } fails { Error } {
+    let (st, log) = Store.open(DIR, Options {})?
+    defer Store.close_quiet(move st)
+    // What the store holds is what the node had saved before the power
+    // cut; only a held-back commit index may be missing.
+    if before is .Some(b) {
+        let got = show(log)
+        assert invariants_hold(got)
+        assert got.ents == b.ents && got.snapshot == b.snapshot && got.first == b.first
+        assert got.hard_state.term == b.hard_state.term && got.hard_state.vote == b.hard_state.vote
+        assert got.hard_state.commit() <= b.hard_state.commit()
+    }
+    // The state machine starts from the snapshot; the entries after it
+    // come back through `Ready`.
+    let snap = (try log.snapshot()).ok() ?? pact.pb.Snapshot {}
+    let app = App.restore(snap)
+    let new = log.last_index() == 0
+    let made = try pact.RawNode.new(config(1, app.applied), move log)
+    let .Ok(raw) = move made else {
+        assert false
+        fail Error.Io
+    }
+    if new { assert (try raw.bootstrap([pact.Peer { id: 1 }, pact.Peer { id: 2 }, pact.Peer { id: 3 }])) is .Ok(_) }
+    settle(mut st, mut raw, mut app, mut w)?
+    for k in from..to { phase(k, mut st, mut raw, mut app, mut w)? }
+    let stored = show(raw.raft.raft_log.storage)
+    before = .Some(show(raw.raft.raft_log.storage))
+    if cut {
+        // Power off: nothing more reaches the disk, not even what `close`
+        // would write.
+        let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true })
+    }
+    Node1 { stored, commands: app.commands.clone(), conf: app.conf.clone(), applied: app.applied }
+}
+
+priv fn has(xs: [u64], x: u64) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+priv struct Outcome {
+    node1: Node1
+    /// The same commands, in the same order, on the nodes that never
+    /// restarted.
+    others_agree: bool
+    saves: u64
+    installs: u64
+    lives: u64
+}
+
+/// The whole scenario, with a power cut on node 1 before each phase in
+/// `cuts` (seeded by the phase) or, if `clean`, a clean stop there.
+priv fn scenario(cuts: [u64], clean: bool) -> Outcome needs { std.sim.Disk, std.sys.Fs } fails { Error } {
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Reset)
+    let w = World { n2: MemNode.new(2)?, n3: MemNode.new(3)? }
+    let before: Option<Shown> = .None
+    let from: u64 = 0
+    let lives: u64 = 0
+    let node1: Option<Node1> = .None
+    for k in 1..=PHASES {
+        if k == PHASES || has(cuts, k) {
+            let stop = k < PHASES
+            node1 = .Some(life(mut w, from, k, stop && !clean, mut before)?)
+            if stop && !clean { let _ = try std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: k }) }
+            if clean { before = .None }
+            from = k
+            lives += 1
+        }
+    }
+    let .Some(n1) = move node1 else { fail Error.Io }
+    let others_agree = w.n2.app.commands == n1.commands && w.n3.app.commands == n1.commands
+        && w.n2.app.conf == n1.conf && w.n2.app.applied == n1.applied
+    Outcome { node1: move n1, others_agree, saves: w.saves, installs: w.installs, lives }
+}
+
+test "restart: a RawNode on the store ends where an uninterrupted run ends" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let whole = scenario([], false)?
+        // The uninterrupted run did everything the scenario is for.
+        assert whole.lives == 1 && whole.others_agree
+        assert whole.node1.commands.len() == 19
+        assert whole.node1.commands[0] == 100 && whole.node1.commands[18] == 118
+        assert whole.node1.conf.learners == [4] && whole.node1.conf.voters == [1, 2, 3]
+        assert whole.installs == 1 && whole.saves > 20
+        assert whole.node1.stored.first > 1
+        assert whole.node1.applied == 26 && whole.node1.stored.last == 26 && whole.node1.stored.hard_state == hard_state(4, 1, 26)
+
+        // Node 1 stopped before any one phase, cleanly or by a power cut.
+        // From phase 6 on it is a follower when it stops (in phase 11 it
+        // stands for election in either run), and it ends with the very
+        // same store, entry for entry, as the uninterrupted run. Before
+        // that it is the leader, and must be elected again when it comes
+        // back, which costs a term and an empty entry: there the log
+        // differs but never the state machine.
+        let runs: u64 = 0
+        for k in 1..PHASES {
+            for clean in [true, false] {
+                let got = scenario([k], clean)?
+                assert got.lives == 2 && got.others_agree
+                assert got.node1.commands == whole.node1.commands
+                assert got.node1.conf == whole.node1.conf
+                assert got.installs == 1
+                if k >= 6 { assert got.node1 == whole.node1 }
+                runs += 1
+            }
+        }
+        // A power cut before every phase.
+        let all: Vec<u64> = []
+        for k in 1..PHASES { all.push(k) }
+        let got = scenario(all, false)?
+        assert got.lives == PHASES && got.others_agree
+        assert got.node1.commands == whole.node1.commands && got.node1.conf == whole.node1.conf
+        assert runs == 22
+    }
+}

@@ -1,0 +1,422 @@
+/// One call on its way through a server: which requests it makes of the
+/// node's runtime, in which order, and what it answers.
+///
+/// An [[Exchange]] does no I/O and does not wait. The caller asks the
+/// runtime what the exchange wants asked and hands the answer back, until
+/// the exchange has its reply: the gRPC server does that on the
+/// connection's task ([[Exchange.run]]), the simulation between the turns
+/// of its nodes.
+namespace pact.kv
+
+/// What a server needs to know to handle calls.
+@derive(Copy, Eq)
+pub struct Settings {
+    pub cluster: u64
+    /// This member's id.
+    pub id: u64
+    /// The store's limits: requests over them are refused before they are
+    /// proposed.
+    pub limits: Limits = Limits {}
+    /// How many entries a learner may be behind the leader's log and still
+    /// be promoted.
+    pub promote_lag: u64 = 64
+}
+
+/// What an exchange wants next.
+pub enum Step {
+    /// This asked of the runtime, and the answer given to [[Exchange.next]].
+    Ask(pact.runtime.Request)
+    /// The exchange is over.
+    Reply(Reply)
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Start
+    /// A command is proposed; its outcome is the reply.
+    Proposed
+    /// A question is asked; the reading is the reply.
+    Asked
+    /// Status call: the node's status, then the store's size.
+    StatusAsked
+    SizeAsked
+    DigestAsked
+    /// Member add: the members, to see whether an earlier attempt got
+    /// part of the way; the change; the client address.
+    AddLooked
+    AddChanged
+    /// Promote: the status, for the learner's progress; the change.
+    PromoteLooked
+    /// Remove: the status, if this member is to remove itself; the change.
+    RemoveLooked
+    /// A change is applied, or a client address stored: the members are
+    /// the reply.
+    Changed
+    Transferred
+    SnapshotTaken
+    SnapshotLooked
+    /// The reply is decided; the last peek fetches the header.
+    Closing
+}
+
+pub struct Exchange {
+    priv set: Settings
+    priv call: Call
+    priv stage: Stage = .Start
+    /// The reply so far, while the header is fetched.
+    priv fault: Option<Fault> = .None
+    priv body: Body = .Empty
+    priv info: Info = Info {}
+}
+
+pub fn Exchange.new(set: Settings, move call: Call) -> Exchange { Exchange { set, call: move call } }
+
+priv fn Exchange.propose(mut e: Exchange, c: Command, stage: Stage) -> Step {
+    e.stage = stage
+    .Ask(.Propose { data: c.encode() })
+}
+
+priv fn Exchange.ask(mut e: Exchange, q: Question, local: bool, stage: Stage) -> Step {
+    e.stage = stage
+    if local { .Ask(.Peek { query: q.encode() }) } else { .Ask(.Read { query: q.encode() }) }
+}
+
+/// Ends the exchange with `fault` or `body`, once the header is known: a
+/// peek tells the applied index and term, and where a leader serves
+/// clients.
+priv fn Exchange.close(mut e: Exchange, move fault: Option<Fault>, move body: Body) -> Step {
+    let leader: u64 = match fault {
+        .Some(f) => f.leader,
+        .None => 0,
+    }
+    e.fault = move fault
+    e.body = move body
+    e.stage = .Closing
+    .Ask(.Peek { query: Question.ClientAddress { id: leader }.encode() })
+}
+
+priv fn Exchange.fail(mut e: Exchange, code: Code, message: str) -> Step { e.close(.Some(Fault { code, message: message.clone() }), .Empty) }
+
+/// The answer was not the one the stage waits for.
+priv fn Exchange.refused(mut e: Exchange, a: pact.runtime.Answer) -> Step {
+    match a {
+        .NotLeader { leader, .. } => e.close(.Some(Fault { code: .NotLeader, message: if leader == 0 { "this member knows no leader" } else { "this member does not lead; member $leader does" }, leader }), .Empty),
+        .Lost => e.fail(.Unavailable, "the proposal was dropped by a change of leader; nothing was done"),
+        .Unknown => e.fail(.UnknownOutcome, "the member stopped or fell behind before it saw the proposal's fate"),
+        .TimedOut => e.fail(.TimedOut, "the deadline passed at the server"),
+        .ShuttingDown => e.fail(.Unavailable, "the member is shutting down"),
+        .Refused(why) => match why {
+            .Overloaded => e.fail(.Unavailable, "the member's request queue is full"),
+            .Busy => e.fail(.Unavailable, "the leader takes no proposals right now"),
+            .Removed => e.fail(.Removed, "this member has been removed from the cluster"),
+            .Invalid => e.fail(.Invalid, "the request makes no sense to the cluster: a bad address, an id that is zero, unknown or was used before"),
+            .TooLarge => e.fail(.TooLarge, "the command is larger than the server takes"),
+            .ChangeRefused => e.fail(.Unavailable, "the leader would not take the membership change now: an earlier one is not applied yet, or it does not fit"),
+        },
+        _ => e.fail(.Unavailable, "the member gave an answer of the wrong kind: ${a.name()}"),
+    }
+}
+
+priv fn verdict_fault(v: Verdict) -> Option<Fault> {
+    match v {
+        .Done => .None,
+        .NoSession => .Some(Fault { code: .SessionNotFound, message: "no such session: it was never opened, was closed, or was evicted" }),
+        .Stale => .Some(Fault { code: .StaleSequence, message: "the session has applied a later sequence number" }),
+        .Invalid => .Some(Fault { code: .Invalid, message: "the state machine refused the command" }),
+        .TooLarge => .Some(Fault { code: .TooLarge, message: "the key or the value is over the store's limit" }),
+        .Full => .Some(Fault { code: .StoreFull, message: "the store is full" }),
+    }
+}
+
+/// Checks a write before it is proposed: what the state machine would
+/// refuse anyway is refused here, without a log entry.
+priv fn check_write(limits: Limits, session: u64, seq: u64, key: [u8], value: [u8]) -> Option<Fault> {
+    match limits.key_ok(key) {
+        .Invalid => return .Some(Fault { code: .Invalid, message: "the key is empty" }),
+        .TooLarge => return .Some(Fault { code: .TooLarge, message: "the key is longer than ${limits.max_key_bytes} bytes" }),
+        _ => (),
+    }
+    if value.len() > limits.max_value_bytes {
+        return .Some(Fault { code: .TooLarge, message: "the value is longer than ${limits.max_value_bytes} bytes" })
+    }
+    if session != 0 && seq == 0 { return .Some(Fault { code: .Invalid, message: "a write in a session needs a sequence number above zero" }) }
+    .None
+}
+
+/// How a call begins.
+priv enum First {
+    Propose(Command)
+    Question { q: Question, local: bool, stage: Stage }
+    Request { request: pact.runtime.Request, stage: Stage }
+    Fail(Fault)
+}
+
+priv fn write_first(limits: Limits, move c: Command, session: u64, seq: u64, key: [u8], value: [u8]) -> First {
+    match check_write(limits, session, seq, key, value) {
+        .Some(f) => .Fail(f),
+        .None => .Propose(c),
+    }
+}
+
+priv fn no(code: Code, message: str) -> First { .Fail(Fault { code, message: message.clone() }) }
+
+priv fn first_of(set: Settings, call: Call) -> First {
+    let max_key: u64 = set.limits.max_key_bytes
+    match call {
+        .OpenSession => .Propose(.OpenSession),
+        .CloseSession { session } => .Propose(.CloseSession { session }),
+        .Put { session, seq, key, value } => write_first(set.limits, .Put { session, seq, key: key.clone(), value: value.clone() }, session, seq, key, value),
+        .Delete { session, seq, key } => write_first(set.limits, .Delete { session, seq, key: key.clone() }, session, seq, key, []),
+        .Cas { session, seq, key, compare, version, expect, revision, value, delete } => {
+            if expect.len() > set.limits.max_value_bytes { return no(.TooLarge, "the expected value is longer than ${set.limits.max_value_bytes} bytes") }
+            write_first(set.limits, .Cas { session, seq, key: key.clone(), compare, version, expect: expect.clone(), revision, value: value.clone(), delete }, session, seq, key, value)
+        },
+        .Get { key, serializable } => {
+            if key.len() == 0 { return no(.Invalid, "the key is empty") }
+            if key.len() > max_key { return no(.TooLarge, "the key is longer than $max_key bytes") }
+            .Question { q: .Get { key: key.clone() }, local: serializable, stage: .Asked }
+        },
+        .Range { start, end, prefix, limit, serializable, keys_only } => {
+            if start.len() > max_key || end.len() > max_key || prefix.len() > max_key {
+                return no(.TooLarge, "a bound of the range is longer than $max_key bytes")
+            }
+            .Question { q: .Range { start: start.clone(), end: end.clone(), prefix: prefix.clone(), limit, keys_only }, local: serializable, stage: .Asked }
+        },
+        .MemberList { serializable } => .Question { q: .Members, local: serializable, stage: .Asked },
+        .Status { .. } => .Request { request: .Status, stage: .StatusAsked },
+        .MemberAdd { id, peer, client } => {
+            if id == 0 { return no(.Invalid, "a member's id must not be zero") }
+            if peer.len() == 0 || client.len() == 0 { return no(.Invalid, "a member needs a peer address and a client address") }
+            if peer.len() > pact.runtime.MAX_ADDRESS_BYTES || client.len() > pact.runtime.MAX_ADDRESS_BYTES {
+                return no(.TooLarge, "an address is longer than ${pact.runtime.MAX_ADDRESS_BYTES} bytes")
+            }
+            .Question { q: .Members, local: false, stage: .AddLooked }
+        },
+        .MemberPromote { .. } => .Request { request: .Status, stage: .PromoteLooked },
+        .MemberRemove { id } => {
+            if id == set.id { return .Request { request: .Status, stage: .RemoveLooked } }
+            .Request { request: .Change(.Remove { id }), stage: .Changed }
+        },
+        .Transfer { target } => .Request { request: .Transfer { to: target }, stage: .Transferred },
+        .Snapshot => .Request { request: .Snapshot, stage: .SnapshotTaken },
+    }
+}
+
+/// The first step.
+pub fn Exchange.start(mut e: Exchange) -> Step {
+    match first_of(e.set, e.call) {
+        .Propose(c) => e.propose(c, .Proposed),
+        .Question { q, local, stage } => e.ask(q, local, stage),
+        .Request { request, stage } => {
+            e.stage = stage
+            .Ask(move request)
+        },
+        .Fail(f) => e.close(.Some(f), .Empty),
+    }
+}
+
+priv fn role_name(s: pact.StateType) -> str {
+    match s {
+        .Leader => "leader",
+        .Follower => "follower",
+        .Candidate => "candidate",
+        .PreCandidate => "pre-candidate",
+    }
+}
+
+priv fn Exchange.note_status(mut e: Exchange, st: pact.runtime.Status) {
+    let progress: Vec<Progress> = []
+    for p in st.node.progress { progress.push(Progress { id: p.id, matched: p.matched, learner: p.learner, active: p.active }) }
+    e.info = Info {
+        role: role_name(st.node.role), leader: st.node.leader, term: st.node.term, commit: st.node.commit, applied: st.node.applied,
+        snapshot: st.node.snapshot, first: st.node.first, last: st.node.last, removed: st.removed, boots: st.boots,
+        pending: st.waiting, voters: st.node.conf.voters.clone(), learners: st.node.conf.learners.clone(), progress,
+        store_writes: st.driver.writes, snapshots: st.driver.snapshots, installs: st.driver.installs, ticks_skipped: st.stats.ticks_skipped,
+    }
+}
+
+/// The body of the reply to a write, from the state machine's outcome.
+priv fn Exchange.outcome_body(e: Exchange, o: Outcome) -> Body {
+    match e.call {
+        .OpenSession => Body.Session { id: o.a },
+        .Put { .. } => Body.Put { version: o.a },
+        .Delete { .. } => Body.Delete { deleted: o.flag },
+        .Cas { .. } => Body.Cas { succeeded: o.flag, version: o.a, revision: o.b },
+        _ => Body.Empty,
+    }
+}
+
+/// The member a `MemberAdd` call adds: id, peer address, client address.
+priv fn Exchange.adding(e: Exchange) -> (u64, str, str) {
+    match e.call {
+        .MemberAdd { id, peer, client } => (id, peer.clone(), client.clone()),
+        _ => (0, "", ""),
+    }
+}
+
+priv fn Exchange.header(e: Exchange, index: u64, term: u64) -> Header { Header { cluster: e.set.cluster, member: e.set.id, term, revision: index } }
+
+/// The next step, given the runtime's answer to the last one.
+pub fn Exchange.next(mut e: Exchange, move a: pact.runtime.Answer) -> Step {
+    match e.stage {
+        .Start => e.fail(.Unavailable, "an answer before a question"),
+        .Proposed => {
+            let .Applied { result, .. } = a else { return e.refused(a) }
+            let .Some(o) = (try Outcome.decode(result)).ok() else { return e.fail(.UnknownOutcome, "the state machine's answer could not be read") }
+            let reply = Reply { header: e.header(o.index, o.term), fault: verdict_fault(o.verdict), body: if o.verdict == .Done { e.outcome_body(o) } else { Body.Empty } }
+            .Reply(move reply)
+        },
+        .Asked => {
+            let .Read { result, .. } = a else { return e.refused(a) }
+            let .Some(r) = (try Reading.decode(result)).ok() else { return e.fail(.Unavailable, "the state machine's answer could not be read") }
+            let Reading { index, term, found } = move r
+            let body: Body = match move found {
+                .Get(p) => Body.Get(move p),
+                .Range { pairs, more, next } => Body.Range { pairs, more, next },
+                .Members(ms) => Body.Members(move ms),
+                _ => return e.fail(.Invalid, "the question could not be read"),
+            }
+            .Reply(Reply { header: e.header(index, term), body: move body })
+        },
+        .StatusAsked => {
+            let .Status(st) = a else { return e.refused(a) }
+            e.note_status(st)
+            e.ask(.Size, true, .SizeAsked)
+        },
+        .SizeAsked => {
+            let .Read { result, .. } = a else { return e.refused(a) }
+            let .Some(r) = (try Reading.decode(result)).ok() else { return e.fail(.Unavailable, "the state machine's answer could not be read") }
+            let .Size { keys, bytes, sessions } = r.found else { return e.fail(.Unavailable, "the state machine's answer was of the wrong kind") }
+            e.info.keys = keys
+            e.info.bytes = bytes
+            e.info.sessions = sessions
+            if e.call is .Status { digest: true } { return e.ask(.Digest, true, .DigestAsked) }
+            let info: Info = std.mem.replace(mut e.info, Info {})
+            .Reply(Reply { header: e.header(r.index, r.term), body: .Status(move info) })
+        },
+        .DigestAsked => {
+            let .Read { result, .. } = a else { return e.refused(a) }
+            let .Some(r) = (try Reading.decode(result)).ok() else { return e.fail(.Unavailable, "the state machine's answer could not be read") }
+            let .Digest(sum) = r.found else { return e.fail(.Unavailable, "the state machine's answer was of the wrong kind") }
+            e.info.digest = sum
+            // The digest is of the state at this index, which may be past
+            // the one the status was taken at.
+            e.info.applied = r.index
+            let info: Info = std.mem.replace(mut e.info, Info {})
+            .Reply(Reply { header: e.header(r.index, r.term), body: .Status(move info) })
+        },
+        .AddLooked => {
+            let .Read { result, .. } = a else { return e.refused(a) }
+            let .Some(r) = (try Reading.decode(result)).ok() else { return e.fail(.Unavailable, "the state machine's answer could not be read") }
+            let .Members(ms) = r.found else { return e.fail(.Unavailable, "the state machine's answer was of the wrong kind") }
+            let (id, peer, client) = e.adding()
+            for m in ms {
+                if m.id != id { continue }
+                // An earlier attempt got as far as the change, or all the
+                // way. The same member again: carry on from there.
+                if m.peer != peer { return e.fail(.Invalid, "member $id exists with another peer address") }
+                if m.client == client { return .Reply(Reply { header: e.header(r.index, r.term), body: .Members(ms.clone()) }) }
+                return e.propose(.SetClientAddress { id, address: client }, .Changed)
+            }
+            e.stage = .AddChanged
+            .Ask(.Change(.AddLearner { id, address: peer }))
+        },
+        .AddChanged => {
+            if !(a is .Applied { .. }) { return e.refused(a) }
+            let (id, _, client) = e.adding()
+            e.propose(.SetClientAddress { id, address: client }, .Changed)
+        },
+        .PromoteLooked => {
+            let .Status(st) = a else { return e.refused(a) }
+            let .MemberPromote { id } = e.call else { return e.fail(.Unavailable, "lost track of the call") }
+            if st.removed { return e.fail(.Removed, "this member has been removed from the cluster") }
+            if !(st.node.role is .Leader) { return e.refused(.NotLeader { leader: st.node.leader, address: "" }) }
+            for v in st.node.conf.voters {
+                // Promoted before: the same answer as then.
+                if v == id { return e.ask(.Members, false, .Asked) }
+            }
+            for p in st.node.progress {
+                if p.id != id { continue }
+                if !p.learner { break }
+                if p.matched + e.set.promote_lag < st.node.last {
+                    return e.fail(.NotReady, "learner $id has ${p.matched} of ${st.node.last} entries; it is promoted once it is within ${e.set.promote_lag}")
+                }
+                e.stage = .Changed
+                return .Ask(.Change(.Promote { id }))
+            }
+            e.fail(.Invalid, "member $id is not a learner of this cluster")
+        },
+        .RemoveLooked => {
+            let .Status(st) = a else { return e.refused(a) }
+            if st.node.role is .Leader {
+                return e.fail(.Invalid, "member ${e.set.id} leads: move the leadership away before removing it")
+            }
+            e.stage = .Changed
+            .Ask(.Change(.Remove { id: e.set.id }))
+        },
+        .Changed => {
+            if !(a is .Applied { .. }) { return e.refused(a) }
+            e.ask(.Members, false, .Asked)
+        },
+        .Transferred => {
+            if !(a is .Done) { return e.refused(a) }
+            e.close(.None, .Empty)
+        },
+        .SnapshotTaken => {
+            if !(a is .Done) { return e.refused(a) }
+            e.stage = .SnapshotLooked
+            .Ask(.Status)
+        },
+        .SnapshotLooked => {
+            let .Status(st) = a else { return e.refused(a) }
+            e.close(.None, .Snapshot { index: st.node.snapshot })
+        },
+        .Closing => {
+            let fault: Option<Fault> = std.mem.take(mut e.fault)
+            let body: Body = std.mem.replace(mut e.body, Body.Empty)
+            let header: Header = e.header(0, 0)
+            let address: str = ""
+            if a is .Read { .. } {
+                let .Read { result, .. } = a else { return .Reply(Reply { header, fault, body }) }
+                match (try Reading.decode(result)).ok() {
+                    .Some(r) => {
+                        header = e.header(r.index, r.term)
+                        match r.found {
+                            .ClientAddress(at) => address = at,
+                            _ => (),
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            let told: Option<Fault> = match move fault {
+                .Some(f) => .Some(Fault { code: f.code, message: f.message, leader: f.leader, address: if f.code == .NotLeader { address } else { "" } }),
+                .None => .None,
+            }
+            .Reply(Reply { header, fault: told, body })
+        },
+    }
+}
+
+/// Runs `call` against the node behind `port` and waits for the reply:
+/// for a caller that may block, and can read no clock. `now` is the
+/// reading of `std.sys.Clock.now` at the call and `timeout_ns` how long
+/// the exchange may take; a caller that waits out a slow node gets
+/// `TimedOut` a little after that.
+pub fn Exchange.run(set: Settings, port: pact.runtime.Port, move call: Call, now: u64, timeout_ns: u64) -> Reply {
+    let e = Exchange.new(set, move call)
+    let deadline: u64 = now.saturating_add(timeout_ns)
+    let step: Step = e.start()
+    loop {
+        match move step {
+            .Reply(r) => return r,
+            .Ask(request) => {
+                // Without a clock the time left is not known: each wait may
+                // take the whole of it. The loop itself answers `TimedOut`
+                // at the deadline, so a healthy node never waits longer.
+                let answer: pact.runtime.Answer = port.submit_by(move request, deadline).wait_for(timeout_ns)
+                step = e.next(move answer)
+            },
+        }
+    }
+}

@@ -1,0 +1,194 @@
+/// Injected I/O errors: every write, sync and metadata operation of the
+/// workload fails once with EIO, and the disk fills at every size. The store
+/// must fail closed (report the error, change nothing in the mirror, refuse
+/// further writes when it cannot know what is on disk) and reopen cleanly.
+namespace pact.store
+
+/// What a faulted run showed.
+@derive(Copy)
+priv struct Faulted {
+    /// A call failed.
+    hit: bool = false
+    /// Every failed call left the mirror as it was.
+    mirror_kept: bool = true
+    /// After a failed write the store refused the next one, or it had
+    /// written nothing and took the retry.
+    closed: bool = true
+    /// Calls that failed before anything reached `kv`, and were retried.
+    retried: u64 = 0
+}
+
+/// Runs the script once on whatever disk and faults are set, noting how
+/// the store behaves when a call fails. Stops at the first failure the
+/// store does not recover from.
+priv fn run_faulted(options: Options, script: [Step], mut p: Progress, mut f: Faulted) needs { std.sys.Fs } fails { Error } {
+    let opened: Result<(Store, Mirror), Error> = try Store.open(DIR, options)
+    let .Ok((st, log)) = move opened else {
+        f.hit = true
+        fail Error.Io
+    }
+    defer Store.close_quiet(move st)
+    for i in 0..script.len() {
+        let before = show(log)
+        let r: Result<(), Error> = try store_step(mut st, mut log, script[i])
+        if r is .Err(e) {
+            f.hit = true
+            if show(log) != before { f.mirror_kept = false }
+            let again: Result<(), Error> = try store_step(mut st, mut log, script[i])
+            if st.is_failed() {
+                // What is on disk is unknown: nothing more is accepted.
+                if again != .Err(Error.Failed) || show(log) != before { f.closed = false }
+                fail e
+            }
+            // Nothing reached kv (a snapshot file could not be written):
+            // the store is intact and the call can be made again.
+            f.retried += 1
+            if again is .Err(e2) {
+                if show(log) != before { f.mirror_kept = false }
+                fail e2
+            }
+        }
+        p.acked = i + 1
+        if !st.has_deferred() { p.durable = i + 1 }
+    }
+    let synced: Result<(), Error> = try st.sync()
+    if synced is .Err(e) {
+        f.hit = true
+        fail e
+    }
+    p.durable = p.acked
+    p.finished = true
+}
+
+priv fn no_faults() -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at: 0, space: 0 } }
+
+@derive(Copy)
+priv struct FaultTally {
+    /// Fault settings tried, and those under which a call failed.
+    rounds: u64 = 0
+    hits: u64 = 0
+    retried: u64 = 0
+    sound: u64 = 0
+    bad: u64 = 0
+}
+
+/// One round: an empty disk with `faults`, the script, then the faults
+/// lifted, a power loss if `crash` says so, and recovery to the end state.
+priv fn fault_round(script: [Step], faults: std.sim.SimFsFaults, crash: Option<u64>, mut t: FaultTally) -> bool needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let options = Options {}
+    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+    std.sim.Disk.faults(faults)
+    let p = Progress {}
+    let f = Faulted {}
+    let _ = try run_faulted(options, script, mut p, mut f)
+    std.sim.Disk.faults(no_faults())
+    if crash is .Some(seed) { std.sim.Disk.crash(seed) }
+    let seen = Seen {}
+    let got = if p.finished { Recovery.Sound { repaired: false } } else { recover(options, script, mut p, mut seen) }
+    t.rounds += 1
+    if f.hit { t.hits += 1 }
+    t.retried += f.retried
+    if got is .Sound { .. } && f.mirror_kept && f.closed { t.sound += 1 } else { t.bad += 1 }
+    f.hit
+}
+
+/// Which operation of a run fails.
+@derive(Copy)
+priv enum FaultKind {
+    /// The nth write, sync or truncate fails EIO.
+    Data
+    /// The same, and a failed sync drops the unsynced pages, as Linux does.
+    DataDropDirty
+    /// The nth metadata operation (create, rename, remove, directory sync)
+    /// fails EIO.
+    Meta
+    /// The nth write through a descriptor writes a prefix, then fails EIO.
+    ShortWrite
+}
+
+priv fn fault_at(kind: FaultKind, n: u64) -> std.sim.SimFsFaults {
+    match kind {
+        .Data => std.sim.SimFsFaults { eio_at: n, space: 0 },
+        .DataDropDirty => std.sim.SimFsFaults { eio_at: n, space: 0, drop_dirty_on_sync_eio: true },
+        .Meta => std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: n },
+        .ShortWrite => std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: n },
+    }
+}
+
+/// Fails the nth operation of `kind` for every n the run has, with and
+/// without a power loss after the failure. Answers how many n made a call
+/// fail. The run has no nth operation once ten n in a row pass unnoticed
+/// (a failure can pass unnoticed where it is ignored on purpose: removing
+/// a replaced snapshot file is best effort).
+priv fn fault_each(script: [Step], kind: FaultKind, mut t: FaultTally) -> u64 needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 1
+    let hits: u64 = 0
+    let quiet: u64 = 0
+    while quiet < 10 {
+        if fault_round(script, fault_at(kind, n), .None, mut t)? {
+            hits += 1
+            quiet = 0
+        } else {
+            quiet += 1
+        }
+        let _ = fault_round(script, fault_at(kind, n), .Some(n), mut t)?
+        n += 1
+    }
+    hits
+}
+
+test "fault: EIO on every write, sync and truncate fails closed and reopens" {
+    let script = sweep_script(PAYLOAD)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t = FaultTally {}
+        let hits = fault_each(script, .Data, mut t)?
+        let dropped = fault_each(script, .DataDropDirty, mut t)?
+        let _ = dbg("EIO: operations ${hits} and ${dropped} rounds ${t.rounds} hit ${t.hits} retried ${t.retried} sound ${t.sound} bad ${t.bad}")
+        assert hits > 40 && dropped == hits
+        assert t.bad == 0 && t.sound == t.rounds
+        // Some failures hit a snapshot file before anything reached kv: the
+        // store stayed usable and the call was made again.
+        assert t.retried > 0
+    }
+}
+
+test "fault: EIO on every metadata operation fails closed and reopens" {
+    let script = sweep_script(PAYLOAD)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t = FaultTally {}
+        let hits = fault_each(script, .Meta, mut t)?
+        let _ = dbg("metadata EIO: operations ${hits} rounds ${t.rounds} hit ${t.hits} retried ${t.retried} sound ${t.sound} bad ${t.bad}")
+        assert hits > 10
+        assert t.bad == 0 && t.sound == t.rounds
+    }
+}
+
+test "fault: a short write at every write fails closed and reopens" {
+    let script = sweep_script(PAYLOAD)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t = FaultTally {}
+        let hits = fault_each(script, .ShortWrite, mut t)?
+        let _ = dbg("short write: operations ${hits} rounds ${t.rounds} hit ${t.hits} retried ${t.retried} sound ${t.sound} bad ${t.bad}")
+        assert hits > 10
+        assert t.bad == 0 && t.sound == t.rounds
+    }
+}
+
+test "fault: a full disk at every size fails closed and reopens" {
+    let script = sweep_script(PAYLOAD)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t = FaultTally {}
+        // The disk holds `space` bytes: from nothing up to past what the
+        // whole run needs, in steps smaller than any batch.
+        let space: u64 = 64
+        let fit: u64 = 0
+        while fit < 3 {
+            if !fault_round(script, std.sim.SimFsFaults { eio_at: 0, space }, .None, mut t)? { fit += 1 }
+            let _ = fault_round(script, std.sim.SimFsFaults { eio_at: 0, space }, .Some(space), mut t)?
+            space += 192
+        }
+        let _ = dbg("ENOSPC: up to ${space} bytes rounds ${t.rounds} hit ${t.hits} retried ${t.retried} sound ${t.sound} bad ${t.bad}")
+        assert t.hits > 40
+        assert t.bad == 0 && t.sound == t.rounds
+    }
+}

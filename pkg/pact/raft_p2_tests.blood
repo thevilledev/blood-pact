@@ -1,0 +1,1194 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 raft_test.go, part 2 of 4: the tests from
+// TestPastElectionTimeout to TestReadOnlyDuplicateRequest, in file order.
+//
+// Where the Blood form differs from Go:
+//
+// - Go discards the error of `sm.Step`. None is expected in these tests, so
+//   the port writes `?` and a refused step fails the test.
+// - A node handed to `new_network` moves into the network. Where Go goes on
+//   with its own pointers `a`, `b`, `c`, the port reads `nt.peers[1].raft`,
+//   `nt.peers[2].raft`, `nt.peers[3].raft`.
+// - Tables that hold a `*raft` hold the node's id instead.
+
+/// The `MsgHup` every network test sends: from node `id` to itself.
+priv fn p2_hup(id: u64) -> pb.Message {
+    pb.Message { from: .Some(id), to: .Some(id), kind: .Some(.MsgHup) }
+}
+
+/// Go's `&pb.Message{From: 1, To: 1, Type: MsgProp, Entries: []*pb.Entry{{}}}`.
+priv fn p2_prop_empty() -> pb.Message {
+    pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry {}] }
+}
+
+/// Go's `&pb.Message{From: 1, To: 1, Type: MsgProp, Entries: []*pb.Entry{{Data: []byte("somedata")}}}`.
+priv fn p2_prop_somedata() -> pb.Message {
+    pb.Message {
+        from: .Some(1)
+        to: .Some(1)
+        kind: .Some(.MsgProp)
+        entries: [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }]
+    }
+}
+
+/// A `MsgReadIndex` from node `id` to itself, carrying `ctx`.
+priv fn p2_read_index(id: u64, ctx: str) -> pb.Message {
+    pb.Message {
+        from: .Some(id)
+        to: .Some(id)
+        kind: .Some(.MsgReadIndex)
+        entries: [pb.Entry { data: .Some(std.bytes.of_str(ctx)) }]
+    }
+}
+
+/// Three nodes over `withPeers(1, 2, 3)` with `checkQuorum` set as given,
+/// election timeout 10 and heartbeat timeout 1: the opening lines of most
+/// network tests in this part.
+priv fn p2_three_nodes(check_quorum: bool) -> Vec<Raft<MemoryStorage>> fails { ConfigError } {
+    let out: Vec<Raft<MemoryStorage>> = []
+    for id in 1..4u64 {
+        let r = new_test_raft(id, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+        r.check_quorum = check_quorum
+        out.push(move r)
+    }
+    out
+}
+
+/// Go's `newNetwork(a, b, c)` for nodes built beforehand.
+priv fn p2_network_of(move nodes: Vec<Raft<MemoryStorage>>) -> Network fails { ConfigError } {
+    let peers: Vec<StateMachine> = []
+    for n in move nodes { peers.push(.Raft(move n)) }
+    new_network(move peers)?
+}
+
+/// Ticks node `id` of the network `n` times.
+priv fn p2_tick(mut nt: Network, id: u64, n: u64) {
+    for _ in 0..n { nt.peers[id].raft.tick() }
+}
+
+@derive(Copy)
+priv struct P2PastElectionTimeoutCase {
+    elapse: u64
+    wprobability: f64
+    round: bool
+}
+
+test "TestPastElectionTimeout" {
+    let tests: Vec<P2PastElectionTimeoutCase> = [
+        P2PastElectionTimeoutCase { elapse: 5, wprobability: 0.0, round: false },
+        P2PastElectionTimeoutCase { elapse: 10, wprobability: 0.1, round: true },
+        P2PastElectionTimeoutCase { elapse: 13, wprobability: 0.4, round: true },
+        P2PastElectionTimeoutCase { elapse: 15, wprobability: 0.6, round: true },
+        P2PastElectionTimeoutCase { elapse: 18, wprobability: 0.9, round: true },
+        P2PastElectionTimeoutCase { elapse: 20, wprobability: 1.0, round: false },
+    ]
+
+    for tt in tests {
+        let sm = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1])]))?
+        sm.election_elapsed = tt.elapse
+        let c: u64 = 0
+        for _ in 0..10000u64 {
+            sm.reset_randomized_election_timeout()
+            if sm.past_election_timeout() {
+                c += 1
+            }
+        }
+        let got = c.to_f64() / 10000.0
+        if tt.round {
+            got = std.f64.floor(got * 10.0 + 0.5) / 10.0
+        }
+        assert got == tt.wprobability
+    }
+}
+
+// TestStepIgnoreOldTermMsg to ensure that the Step function ignores the message
+// from old term and does not pass it to the actual stepX function.
+test "TestStepIgnoreOldTermMsg" {
+    // Go replaces `sm.step` with a fake and checks that it is not called. The
+    // port dispatches on the state and has no such hook, so the test checks
+    // that the message left no trace: the follower's step would have reset
+    // the election timer and queued a MsgAppResp.
+    let sm = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1])]))?
+    sm.term = 2
+    sm.election_elapsed = 1
+    sm.step(pb.Message { kind: .Some(.MsgApp), term: .Some(sm.term - 1) })?
+    assert sm.election_elapsed == 1
+    assert sm.msgs.len() == 0
+    assert sm.msgs_after_append.len() == 0
+    assert sm.term == 2
+    assert sm.state is .Follower
+}
+
+priv struct P2HandleMsgAppCase {
+    m: pb.Message
+    w_index: u64
+    w_commit: u64
+    w_reject: bool
+}
+
+/// A `MsgApp` row of TestHandleMsgApp: `Term`, `LogTerm`, `Index`, `Commit`
+/// and the entries, each of which is `(index, term)`.
+priv fn p2_msg_app(term: u64, log_term: u64, index: u64, commit: u64, ents: [(u64, u64)]) -> pb.Message {
+    let entries: Vec<pb.Entry> = []
+    for e in ents {
+        let (i, t) = e
+        entries.push(pb.Entry { index: .Some(i), term: .Some(t) })
+    }
+    pb.Message {
+        kind: .Some(.MsgApp)
+        term: .Some(term)
+        log_term: .Some(log_term)
+        index: .Some(index)
+        commit: .Some(commit)
+        entries: move entries
+    }
+}
+
+// TestHandleMsgApp ensures:
+//  1. Reply false if log doesn’t contain an entry at prevLogIndex whose term matches prevLogTerm.
+//  2. If an existing entry conflicts with a new one (same index but different terms),
+//     delete the existing entry and all that follow it; append any new entries not already in the log.
+//  3. If leaderCommit > commitIndex, set commitIndex = min(leaderCommit, index of last new entry).
+test "TestHandleMsgApp" {
+    let tests: Vec<P2HandleMsgAppCase> = [
+        // Ensure 1
+        // previous log mismatch
+        P2HandleMsgAppCase { m: p2_msg_app(2, 3, 2, 3, []), w_index: 2, w_commit: 0, w_reject: true },
+        // previous log non-exist
+        P2HandleMsgAppCase { m: p2_msg_app(2, 3, 3, 3, []), w_index: 2, w_commit: 0, w_reject: true },
+
+        // Ensure 2
+        P2HandleMsgAppCase { m: p2_msg_app(2, 1, 1, 1, []), w_index: 2, w_commit: 1, w_reject: false },
+        P2HandleMsgAppCase { m: p2_msg_app(2, 0, 0, 1, [(1, 2)]), w_index: 1, w_commit: 1, w_reject: false },
+        P2HandleMsgAppCase { m: p2_msg_app(2, 2, 2, 3, [(3, 2), (4, 2)]), w_index: 4, w_commit: 3, w_reject: false },
+        P2HandleMsgAppCase { m: p2_msg_app(2, 2, 2, 4, [(3, 2)]), w_index: 3, w_commit: 3, w_reject: false },
+        P2HandleMsgAppCase { m: p2_msg_app(2, 1, 1, 4, [(2, 2)]), w_index: 2, w_commit: 2, w_reject: false },
+
+        // Ensure 3
+        // match entry 1, commit up to last new entry 1
+        P2HandleMsgAppCase { m: p2_msg_app(1, 1, 1, 3, []), w_index: 2, w_commit: 1, w_reject: false },
+        // match entry 1, commit up to last new entry 2
+        P2HandleMsgAppCase { m: p2_msg_app(1, 1, 1, 3, [(2, 2)]), w_index: 2, w_commit: 2, w_reject: false },
+        // match entry 2, commit up to last new entry 2
+        P2HandleMsgAppCase { m: p2_msg_app(2, 2, 2, 3, []), w_index: 2, w_commit: 2, w_reject: false },
+        // commit up to log.last()
+        P2HandleMsgAppCase { m: p2_msg_app(2, 2, 2, 4, []), w_index: 2, w_commit: 2, w_reject: false },
+    ]
+
+    for tt in tests {
+        let storage = new_test_memory_storage([with_peers([1])])
+        storage.append(index_terms(1, [1, 2]))
+        let sm = new_test_raft(1, 10, 1, move storage)?
+        sm.become_follower(2, NONE)
+
+        sm.handle_append_entries(tt.m)
+        assert sm.raft_log.last_index() == tt.w_index
+        assert sm.raft_log.committed == tt.w_commit
+        let m = sm.read_messages()
+        assert m.len() == 1
+        assert m[0].reject() == tt.w_reject
+    }
+}
+
+priv struct P2HandleHeartbeatCase {
+    m: pb.Message
+    w_commit: u64
+}
+
+// TestHandleHeartbeat ensures that the follower commits to the commit in the message.
+test "TestHandleHeartbeat" {
+    let commit: u64 = 2
+    let tests: Vec<P2HandleHeartbeatCase> = [
+        P2HandleHeartbeatCase {
+            m: pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgHeartbeat), term: .Some(2), commit: .Some(commit + 1) }
+            w_commit: commit + 1
+        },
+        // do not decrease commit
+        P2HandleHeartbeatCase {
+            m: pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgHeartbeat), term: .Some(2), commit: .Some(commit - 1) }
+            w_commit: commit
+        },
+    ]
+
+    for tt in tests {
+        let storage = new_test_memory_storage([with_peers([1, 2])])
+        storage.append(index_terms(1, [1, 2, 3]))
+        let sm = new_test_raft(1, 5, 1, move storage)?
+        sm.become_follower(2, 2)
+        sm.raft_log.commit_to(commit)
+        sm.handle_heartbeat(tt.m)
+        assert sm.raft_log.committed == tt.w_commit
+        let m = sm.read_messages()
+        assert m.len() == 1
+        assert m[0].kind() is .MsgHeartbeatResp
+    }
+}
+
+// TestHandleHeartbeatResp ensures that we re-send log entries when we get a heartbeat response.
+test "TestHandleHeartbeatResp" {
+    let storage = new_test_memory_storage([with_peers([1, 2])])
+    storage.append(index_terms(1, [1, 2, 3]))
+    let sm = new_test_raft(1, 5, 1, move storage)?
+    sm.become_candidate()
+    sm.become_leader()
+    let last = sm.raft_log.last_index()
+    sm.raft_log.commit_to(last)
+
+    // A heartbeat response from a node that is behind; re-send MsgApp
+    sm.step(pb.Message { from: .Some(2), kind: .Some(.MsgHeartbeatResp) })?
+    let msgs = sm.read_messages()
+    assert msgs.len() == 1
+    assert msgs[0].kind() is .MsgApp
+
+    // A second heartbeat response generates another MsgApp re-send
+    sm.step(pb.Message { from: .Some(2), kind: .Some(.MsgHeartbeatResp) })?
+    msgs = sm.read_messages()
+    assert msgs.len() == 1
+    assert msgs[0].kind() is .MsgApp
+
+    // Once we have an MsgAppResp, heartbeats no longer send MsgApp.
+    sm.step(pb.Message {
+        from: .Some(2)
+        kind: .Some(.MsgAppResp)
+        index: .Some(msgs[0].index() + msgs[0].entries.len())
+    })?
+    // Consume the message sent in response to MsgAppResp
+    let _ = sm.read_messages()
+
+    sm.step(pb.Message { from: .Some(2), kind: .Some(.MsgHeartbeatResp) })?
+    msgs = sm.read_messages()
+    assert msgs.len() == 0
+}
+
+// TestRaftFreesReadOnlyMem ensures raft will free read requests from
+// readOnly unconfirmedReads once they are confirmed.
+// related issue: https://github.com/etcd-io/etcd/issues/7571
+test "TestRaftFreesReadOnlyMem" {
+    let sm = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    sm.become_candidate()
+    sm.become_leader()
+    let last = sm.raft_log.last_index()
+    sm.raft_log.commit_to(last)
+
+    let req_ctx = std.bytes.of_str("ctx")
+
+    // leader starts linearizable read request.
+    // more info: raft dissertation 6.4, step 2.
+    sm.step(pb.Message { from: .Some(2), kind: .Some(.MsgReadIndex), entries: [pb.Entry { data: .Some(req_ctx.clone()) }] })?
+    let msgs = sm.read_messages()
+    assert msgs.len() == 1
+    assert msgs[0].kind() is .MsgHeartbeat
+    assert sm.read_only.unconfirmed_reads.len() == 1
+
+    // heartbeat responses from majority of followers (1 in this case)
+    // acknowledge the authority of the leader.
+    // more info: raft dissertation 6.4, step 3.
+    sm.step(pb.Message { from: .Some(2), kind: .Some(.MsgHeartbeatResp), context: msgs[0].context.clone() })?
+    assert sm.read_only.unconfirmed_reads.len() == 0
+}
+
+// TestMsgAppRespWaitReset verifies the resume behavior of a leader
+// MsgAppResp.
+test "TestMsgAppRespWaitReset" {
+    let s = new_test_memory_storage([with_peers([1, 2, 3])])
+    let sm = new_test_raft(1, 5, 1, move s)?
+    sm.become_candidate()
+    sm.become_leader()
+
+    // Run n1 which includes sending a message like the below
+    // one to n2, but also appending to its own log.
+    let _ = next_ents(mut sm)
+
+    // Node 2 acks the first entry, making it committed.
+    sm.step(pb.Message {
+        from: .Some(2)
+        kind: .Some(.MsgAppResp)
+        index: .Some(1)
+    })?
+    assert sm.raft_log.committed == 1
+
+    // Also consume the MsgApp messages that update Commit on the followers.
+    let _ = sm.read_messages()
+
+    // A new command is now proposed on node 1.
+    sm.step(pb.Message {
+        from: .Some(1)
+        kind: .Some(.MsgProp)
+        entries: [pb.Entry {}]
+    })?
+
+    // The command is broadcast to all nodes not in the wait state.
+    // Node 2 left the wait state due to its MsgAppResp, but node 3 is still waiting.
+    let msgs = sm.read_messages()
+    assert msgs.len() == 1
+    assert msgs[0].kind() is .MsgApp
+    assert msgs[0].to() == 2
+    assert msgs[0].entries.len() == 1
+    assert msgs[0].entries[0].index() == 2
+
+    // Now Node 3 acks the first entry. This releases the wait and entry 2 is sent.
+    sm.step(pb.Message {
+        from: .Some(3)
+        kind: .Some(.MsgAppResp)
+        index: .Some(1)
+    })?
+    msgs = sm.read_messages()
+    assert msgs.len() == 1
+    assert msgs[0].kind() is .MsgApp
+    assert msgs[0].to() == 3
+    assert msgs[0].entries.len() == 1
+    assert msgs[0].entries[0].index() == 2
+}
+
+test "TestRecvMsgVote" {
+    p2_test_recv_msg_vote(.MsgVote)?
+}
+
+test "TestRecvMsgPreVote" {
+    p2_test_recv_msg_vote(.MsgPreVote)?
+}
+
+@derive(Copy)
+priv struct P2RecvMsgVoteCase {
+    state: StateType
+    index: u64
+    log_term: u64
+    vote_for: u64
+    wreject: bool
+}
+
+/// Go's `testRecvMsgVote`.
+priv fn p2_test_recv_msg_vote(msg_type: pb.MessageType) fails { ConfigError, StepError } {
+    let tests: Vec<P2RecvMsgVoteCase> = [
+        P2RecvMsgVoteCase { state: .Follower, index: 0, log_term: 0, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 0, log_term: 1, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 0, log_term: 2, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 0, log_term: 3, vote_for: NONE, wreject: false },
+
+        P2RecvMsgVoteCase { state: .Follower, index: 1, log_term: 0, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 1, log_term: 1, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 1, log_term: 2, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 1, log_term: 3, vote_for: NONE, wreject: false },
+
+        P2RecvMsgVoteCase { state: .Follower, index: 2, log_term: 0, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 2, log_term: 1, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 2, log_term: 2, vote_for: NONE, wreject: false },
+        P2RecvMsgVoteCase { state: .Follower, index: 2, log_term: 3, vote_for: NONE, wreject: false },
+
+        P2RecvMsgVoteCase { state: .Follower, index: 3, log_term: 0, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 3, log_term: 1, vote_for: NONE, wreject: true },
+        P2RecvMsgVoteCase { state: .Follower, index: 3, log_term: 2, vote_for: NONE, wreject: false },
+        P2RecvMsgVoteCase { state: .Follower, index: 3, log_term: 3, vote_for: NONE, wreject: false },
+
+        P2RecvMsgVoteCase { state: .Follower, index: 3, log_term: 2, vote_for: 2, wreject: false },
+        P2RecvMsgVoteCase { state: .Follower, index: 3, log_term: 2, vote_for: 1, wreject: true },
+
+        P2RecvMsgVoteCase { state: .Leader, index: 3, log_term: 3, vote_for: 1, wreject: true },
+        P2RecvMsgVoteCase { state: .PreCandidate, index: 3, log_term: 3, vote_for: 1, wreject: true },
+        P2RecvMsgVoteCase { state: .Candidate, index: 3, log_term: 3, vote_for: 1, wreject: true },
+    ]
+
+    for tt in tests {
+        let sm = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1])]))?
+        // Go also sets `sm.step` to the state's step function. The port
+        // dispatches on `sm.state`.
+        sm.state = tt.state
+        sm.vote = tt.vote_for
+        sm.raft_log = RaftLog.new(mem_with(index_terms(0, [0, 2, 2])))
+
+        // raft.Term is greater than or equal to raft.raftLog.lastTerm. In this
+        // test we're only testing MsgVote responses when the campaigning node
+        // has a different raft log compared to the recipient node.
+        // Additionally we're verifying behaviour when the recipient node has
+        // already given out its vote for its current term. We're not testing
+        // what the recipient node does when receiving a message with a
+        // different term number, so we simply initialize both term numbers to
+        // be the same.
+        let term = std.num.max(sm.raft_log.last_entry_id().term, tt.log_term)
+        sm.term = term
+        sm.step(pb.Message { kind: .Some(msg_type), term: .Some(term), from: .Some(2), index: .Some(tt.index), log_term: .Some(tt.log_term) })?
+
+        let msgs = sm.read_messages()
+        assert msgs.len() == 1
+        assert msgs[0].kind() == vote_resp_msg_type(msg_type)
+        assert msgs[0].reject() == tt.wreject
+    }
+}
+
+@derive(Copy)
+priv struct P2StateTransitionCase {
+    from: StateType
+    to: StateType
+    wallow: bool
+    wterm: u64
+    wlead: u64
+}
+
+test "TestStateTransition" {
+    let tests: Vec<P2StateTransitionCase> = [
+        P2StateTransitionCase { from: .Follower, to: .Follower, wallow: true, wterm: 1, wlead: NONE },
+        P2StateTransitionCase { from: .Follower, to: .PreCandidate, wallow: true, wterm: 0, wlead: NONE },
+        P2StateTransitionCase { from: .Follower, to: .Candidate, wallow: true, wterm: 1, wlead: NONE },
+        P2StateTransitionCase { from: .Follower, to: .Leader, wallow: false, wterm: 0, wlead: NONE },
+
+        P2StateTransitionCase { from: .PreCandidate, to: .Follower, wallow: true, wterm: 0, wlead: NONE },
+        P2StateTransitionCase { from: .PreCandidate, to: .PreCandidate, wallow: true, wterm: 0, wlead: NONE },
+        P2StateTransitionCase { from: .PreCandidate, to: .Candidate, wallow: true, wterm: 1, wlead: NONE },
+        P2StateTransitionCase { from: .PreCandidate, to: .Leader, wallow: true, wterm: 0, wlead: 1 },
+
+        P2StateTransitionCase { from: .Candidate, to: .Follower, wallow: true, wterm: 0, wlead: NONE },
+        P2StateTransitionCase { from: .Candidate, to: .PreCandidate, wallow: true, wterm: 0, wlead: NONE },
+        P2StateTransitionCase { from: .Candidate, to: .Candidate, wallow: true, wterm: 1, wlead: NONE },
+        P2StateTransitionCase { from: .Candidate, to: .Leader, wallow: true, wterm: 0, wlead: 1 },
+
+        P2StateTransitionCase { from: .Leader, to: .Follower, wallow: true, wterm: 1, wlead: NONE },
+        P2StateTransitionCase { from: .Leader, to: .PreCandidate, wallow: false, wterm: 0, wlead: NONE },
+        P2StateTransitionCase { from: .Leader, to: .Candidate, wallow: false, wterm: 1, wlead: NONE },
+        P2StateTransitionCase { from: .Leader, to: .Leader, wallow: true, wterm: 0, wlead: 1 },
+    ]
+
+    for tt in tests {
+        // Skipped: the three rows with `wallow` false (Follower -> Leader,
+        // Leader -> PreCandidate, Leader -> Candidate). Go expects a panic
+        // there; the port traps and a test cannot catch a trap.
+        if !tt.wallow { continue }
+
+        let sm = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1])]))?
+        sm.state = tt.from
+
+        match tt.to {
+            .Follower => sm.become_follower(tt.wterm, tt.wlead),
+            .PreCandidate => sm.become_pre_candidate(),
+            .Candidate => sm.become_candidate(),
+            .Leader => sm.become_leader(),
+        }
+
+        assert sm.term == tt.wterm
+        assert sm.lead == tt.wlead
+    }
+}
+
+@derive(Copy)
+priv struct P2AllServerStepdownCase {
+    state: StateType
+
+    wstate: StateType
+    wterm: u64
+    windex: u64
+}
+
+test "TestAllServerStepdown" {
+    let tests: Vec<P2AllServerStepdownCase> = [
+        P2AllServerStepdownCase { state: .Follower, wstate: .Follower, wterm: 3, windex: 0 },
+        P2AllServerStepdownCase { state: .PreCandidate, wstate: .Follower, wterm: 3, windex: 0 },
+        P2AllServerStepdownCase { state: .Candidate, wstate: .Follower, wterm: 3, windex: 0 },
+        P2AllServerStepdownCase { state: .Leader, wstate: .Follower, wterm: 3, windex: 1 },
+    ]
+
+    let tmsg_types: Vec<pb.MessageType> = [.MsgVote, .MsgApp]
+    let tterm: u64 = 3
+
+    for tt in tests {
+        let sm = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+        match tt.state {
+            .Follower => sm.become_follower(1, NONE),
+            .PreCandidate => sm.become_pre_candidate(),
+            .Candidate => sm.become_candidate(),
+            .Leader => {
+                sm.become_candidate()
+                sm.become_leader()
+            },
+        }
+
+        for msg_type in tmsg_types {
+            sm.step(pb.Message { from: .Some(2), kind: .Some(msg_type), term: .Some(tterm), log_term: .Some(tterm) })?
+
+            assert sm.state == tt.wstate
+            assert sm.term == tt.wterm
+            assert sm.raft_log.last_index() == tt.windex
+            assert sm.raft_log.all_entries().len() == tt.windex
+
+            let wlead: u64 = 2
+            if msg_type is .MsgVote {
+                wlead = NONE
+            }
+            assert sm.lead == wlead
+        }
+    }
+}
+
+test "TestCandidateResetTermMsgHeartbeat" {
+    p2_test_candidate_reset_term(.MsgHeartbeat)?
+}
+
+test "TestCandidateResetTermMsgApp" {
+    p2_test_candidate_reset_term(.MsgApp)?
+}
+
+/// Go's `testCandidateResetTerm`: tests when a candidate receives a
+/// MsgHeartbeat or MsgApp from leader, "Step" resets the term
+/// with leader's and reverts back to follower.
+priv fn p2_test_candidate_reset_term(mt: pb.MessageType) fails { ConfigError } {
+    // a, b and c are nt.peers[1], [2] and [3].
+    let nt = p2_network_of(p2_three_nodes(false)?)?
+
+    nt.send([p2_hup(1)])
+
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[3].raft.state is .Follower
+
+    // isolate 3 and increase term in rest
+    nt.isolate(3)
+
+    nt.send([p2_hup(2)])
+    nt.send([p2_hup(1)])
+
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[2].raft.state is .Follower
+
+    // trigger campaign in isolated c
+    nt.peers[3].raft.reset_randomized_election_timeout()
+    let timeout = nt.peers[3].raft.randomized_election_timeout
+    p2_tick(mut nt, 3, timeout)
+    nt.peers[3].raft.advance_messages_after_append()
+
+    assert nt.peers[3].raft.state is .Candidate
+
+    nt.recover()
+
+    // leader sends to isolated candidate
+    // and expects candidate to revert to follower
+    nt.send([pb.Message { from: .Some(1), to: .Some(3), term: .Some(nt.peers[1].raft.term), kind: .Some(mt) }])
+
+    assert nt.peers[3].raft.state is .Follower
+    // follower c term is reset with leader's
+    assert nt.peers[1].raft.term == nt.peers[3].raft.term
+}
+
+// The following three tests exercise the behavior of a (pre-)candidate when its
+// own self-vote is delivered back to itself after the peer has already learned
+// that it has lost the election. The self-vote should be ignored in these cases.
+
+test "TestCandidateSelfVoteAfterLostElection" {
+    p2_test_candidate_self_vote_after_lost_election(false)?
+}
+
+test "TestCandidateSelfVoteAfterLostElectionPreVote" {
+    p2_test_candidate_self_vote_after_lost_election(true)?
+}
+
+/// Go's `testCandidateSelfVoteAfterLostElection`.
+priv fn p2_test_candidate_self_vote_after_lost_election(pre_vote: bool) fails { ConfigError, StepError } {
+    let sm = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    sm.pre_vote = pre_vote
+
+    // n1 calls an election.
+    sm.step(p2_hup(1))?
+    let steps = sm.take_messages_after_append()
+
+    // n1 hears that n2 already won the election before it has had a
+    // change to sync its vote to disk and account for its self-vote.
+    // Becomes a follower.
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), term: .Some(sm.term), kind: .Some(.MsgHeartbeat) })?
+    assert sm.state is .Follower
+
+    // n1 remains a follower even after its self-vote is delivered.
+    sm.step_or_send(move steps)?
+    assert sm.state is .Follower
+
+    // Its self-vote does not make its way to its ProgressTracker.
+    let (granted, _, _) = sm.trk.tally_votes()
+    assert granted == 0
+}
+
+test "TestCandidateDeliversPreCandidateSelfVoteAfterBecomingCandidate" {
+    let sm = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    sm.pre_vote = true
+
+    // n1 calls an election.
+    sm.step(p2_hup(1))?
+    assert sm.state is .PreCandidate
+    let steps = sm.take_messages_after_append()
+
+    // n1 receives pre-candidate votes from both other peers before
+    // voting for itself. n1 becomes a candidate.
+    // NB: pre-vote messages carry the local term + 1.
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), term: .Some(sm.term + 1), kind: .Some(.MsgPreVoteResp) })?
+    sm.step(pb.Message { from: .Some(3), to: .Some(1), term: .Some(sm.term + 1), kind: .Some(.MsgPreVoteResp) })?
+    assert sm.state is .Candidate
+
+    // n1 remains a candidate even after its delayed pre-vote self-vote is
+    // delivered.
+    sm.step_or_send(move steps)?
+    assert sm.state is .Candidate
+
+    steps = sm.take_messages_after_append()
+
+    // Its pre-vote self-vote does not make its way to its ProgressTracker.
+    let (granted, _, _) = sm.trk.tally_votes()
+    assert granted == 0
+
+    // A single vote from n2 does not move n1 to the leader.
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), term: .Some(sm.term), kind: .Some(.MsgVoteResp) })?
+    assert sm.state is .Candidate
+
+    // n1 becomes the leader once its self-vote is received because now
+    // quorum is reached.
+    sm.step_or_send(move steps)?
+    assert sm.state is .Leader
+}
+
+test "TestLeaderMsgAppSelfAckAfterTermChange" {
+    let sm = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    sm.become_candidate()
+    sm.become_leader()
+
+    // n1 proposes a write.
+    sm.step(p2_prop_somedata())?
+    let steps = sm.take_messages_after_append()
+
+    // n1 hears that n2 is the new leader.
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), term: .Some(sm.term + 1), kind: .Some(.MsgHeartbeat) })?
+    assert sm.state is .Follower
+
+    // n1 advances, ignoring its earlier self-ack of its MsgApp. The
+    // corresponding MsgAppResp is ignored because it carries an earlier term.
+    sm.step_or_send(move steps)?
+    assert sm.state is .Follower
+}
+
+test "TestLeaderStepdownWhenQuorumActive" {
+    let sm = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+
+    sm.check_quorum = true
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    for _ in 0..sm.election_timeout + 1 {
+        sm.step(pb.Message { from: .Some(2), kind: .Some(.MsgHeartbeatResp), term: .Some(sm.term) })?
+        sm.tick()
+    }
+
+    assert sm.state is .Leader
+}
+
+test "TestLeaderStepdownWhenQuorumLost" {
+    let sm = new_test_raft(1, 5, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+
+    sm.check_quorum = true
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    for _ in 0..sm.election_timeout + 1 {
+        sm.tick()
+    }
+
+    assert sm.state is .Follower
+}
+
+test "TestLeaderSupersedingWithCheckQuorum" {
+    // a, b and c are nt.peers[1], [2] and [3], each with checkQuorum set.
+    let nt = p2_network_of(p2_three_nodes(true)?)?
+    let b_election_timeout = nt.peers[2].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[2].raft, b_election_timeout + 1)
+
+    p2_tick(mut nt, 2, b_election_timeout)
+    nt.send([p2_hup(1)])
+
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[3].raft.state is .Follower
+
+    nt.send([p2_hup(3)])
+
+    // Peer b rejected c's vote since its electionElapsed had not reached to electionTimeout
+    assert nt.peers[3].raft.state is .Candidate
+
+    // Letting b's electionElapsed reach to electionTimeout
+    p2_tick(mut nt, 2, b_election_timeout)
+    nt.send([p2_hup(3)])
+
+    assert nt.peers[3].raft.state is .Leader
+}
+
+test "TestLeaderElectionWithCheckQuorum" {
+    // a, b and c are nt.peers[1], [2] and [3], each with checkQuorum set.
+    let nt = p2_network_of(p2_three_nodes(true)?)?
+    let a_election_timeout = nt.peers[1].raft.election_timeout
+    let b_election_timeout = nt.peers[2].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[1].raft, a_election_timeout + 1)
+    set_randomized_election_timeout(mut nt.peers[2].raft, b_election_timeout + 2)
+
+    // Immediately after creation, votes are cast regardless of the
+    // election timeout.
+    nt.send([p2_hup(1)])
+
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[3].raft.state is .Follower
+
+    // need to reset randomizedElectionTimeout larger than electionTimeout again,
+    // because the value might be reset to electionTimeout since the last state changes
+    set_randomized_election_timeout(mut nt.peers[1].raft, a_election_timeout + 1)
+    set_randomized_election_timeout(mut nt.peers[2].raft, b_election_timeout + 2)
+    p2_tick(mut nt, 1, a_election_timeout)
+    p2_tick(mut nt, 2, b_election_timeout)
+    nt.send([p2_hup(3)])
+
+    assert nt.peers[1].raft.state is .Follower
+    assert nt.peers[3].raft.state is .Leader
+}
+
+// TestFreeStuckCandidateWithCheckQuorum ensures that a candidate with a higher term
+// can disrupt the leader even if the leader still "officially" holds the lease, The
+// leader is expected to step down and adopt the candidate's term
+test "TestFreeStuckCandidateWithCheckQuorum" {
+    // a, b and c are nt.peers[1], [2] and [3], each with checkQuorum set.
+    let nt = p2_network_of(p2_three_nodes(true)?)?
+    let b_election_timeout = nt.peers[2].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[2].raft, b_election_timeout + 1)
+
+    p2_tick(mut nt, 2, b_election_timeout)
+    nt.send([p2_hup(1)])
+
+    nt.isolate(1)
+    nt.send([p2_hup(3)])
+
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[3].raft.state is .Candidate
+    assert nt.peers[3].raft.term == nt.peers[2].raft.term + 1
+
+    // Vote again for safety
+    nt.send([p2_hup(3)])
+
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[3].raft.state is .Candidate
+    assert nt.peers[3].raft.term == nt.peers[2].raft.term + 2
+
+    nt.recover()
+    nt.send([pb.Message { from: .Some(1), to: .Some(3), kind: .Some(.MsgHeartbeat), term: .Some(nt.peers[1].raft.term) }])
+
+    // Disrupt the leader so that the stuck peer is freed
+    assert nt.peers[1].raft.state is .Follower
+    assert nt.peers[3].raft.term == nt.peers[1].raft.term
+
+    // Vote again, should become leader this time
+    nt.send([p2_hup(3)])
+
+    assert nt.peers[3].raft.state is .Leader
+}
+
+test "TestNonPromotableVoterWithCheckQuorum" {
+    let a = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    let b = new_test_raft(2, 10, 1, new_test_memory_storage([with_peers([1])]))?
+
+    a.check_quorum = true
+    b.check_quorum = true
+
+    // a and b are nt.peers[1] and [2].
+    let nt = new_network([.Raft(move a), .Raft(move b)])?
+    let b_election_timeout = nt.peers[2].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[2].raft, b_election_timeout + 1)
+    // Need to remove 2 again to make it a non-promotable node since newNetwork overwritten some internal states
+    let _ = nt.peers[2].raft.apply_conf_change(pb.ConfChange { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(2) }.as_v2())
+
+    assert !nt.peers[2].raft.promotable()
+
+    p2_tick(mut nt, 2, b_election_timeout)
+    nt.send([p2_hup(1)])
+
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[2].raft.lead == 1
+}
+
+/// The opening of TestDisruptiveFollower and TestDisruptiveFollowerPreVote:
+/// three nodes with checkQuorum set, each made a follower at term 1, in a
+/// network where n1 then wins an election. n1, n2 and n3 are nt.peers[1],
+/// [2] and [3].
+priv fn p2_disruptive_follower_network() -> Network fails { ConfigError } {
+    let nodes = p2_three_nodes(true)?
+    for n in mut nodes { n.become_follower(1, NONE) }
+
+    let nt = p2_network_of(move nodes)?
+
+    nt.send([p2_hup(1)])
+
+    // check state
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[3].raft.state is .Follower
+    nt
+}
+
+// TestDisruptiveFollower tests isolated follower,
+// with slow network incoming from leader, election times out
+// to become a candidate with an increased term. Then, the
+// candiate's response to late leader heartbeat forces the leader
+// to step down.
+test "TestDisruptiveFollower" {
+    let nt = p2_disruptive_follower_network()?
+
+    // etcd server "advanceTicksForElection" on restart;
+    // this is to expedite campaign trigger when given larger
+    // election timeouts (e.g. multi-datacenter deploy)
+    // Or leader messages are being delayed while ticks elapse
+    let n3_election_timeout = nt.peers[3].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[3].raft, n3_election_timeout + 2)
+    let n3_randomized = nt.peers[3].raft.randomized_election_timeout
+    p2_tick(mut nt, 3, n3_randomized - 1)
+
+    // ideally, before last election tick elapses,
+    // the follower n3 receives "pb.MsgApp" or "pb.MsgHeartbeat"
+    // from leader n1, and then resets its "electionElapsed"
+    // however, last tick may elapse before receiving any
+    // messages from leader, thus triggering campaign
+    nt.peers[3].raft.tick()
+
+    // n1 is still leader yet
+    // while its heartbeat to candidate n3 is being delayed
+
+    // check state
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[3].raft.state is .Candidate
+
+    // check term
+    assert nt.peers[1].raft.term == 2
+    assert nt.peers[2].raft.term == 2
+    assert nt.peers[3].raft.term == 3
+
+    // while outgoing vote requests are still queued in n3,
+    // leader heartbeat finally arrives at candidate n3
+    // however, due to delayed network from leader, leader
+    // heartbeat was sent with lower term than candidate's
+    nt.send([pb.Message { from: .Some(1), to: .Some(3), term: .Some(nt.peers[1].raft.term), kind: .Some(.MsgHeartbeat) }])
+
+    // then candidate n3 responds with "pb.MsgAppResp" of higher term
+    // and leader steps down from a message with higher term
+    // this is to disrupt the current leader, so that candidate
+    // with higher term can be freed with following election
+
+    // check state
+    assert nt.peers[1].raft.state is .Follower
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[3].raft.state is .Candidate
+
+    // check term
+    assert nt.peers[1].raft.term == 3
+    assert nt.peers[2].raft.term == 2
+    assert nt.peers[3].raft.term == 3
+}
+
+// TestDisruptiveFollowerPreVote tests isolated follower,
+// with slow network incoming from leader, election times out
+// to become a pre-candidate with less log than current leader.
+// Then pre-vote phase prevents this isolated node from forcing
+// current leader to step down, thus less disruptions.
+test "TestDisruptiveFollowerPreVote" {
+    let nt = p2_disruptive_follower_network()?
+
+    nt.isolate(3)
+    nt.send([p2_prop_somedata()])
+    nt.send([p2_prop_somedata()])
+    nt.send([p2_prop_somedata()])
+    nt.peers[1].raft.pre_vote = true
+    nt.peers[2].raft.pre_vote = true
+    nt.peers[3].raft.pre_vote = true
+    nt.recover()
+    nt.send([p2_hup(3)])
+
+    // check state
+    assert nt.peers[1].raft.state is .Leader
+    assert nt.peers[2].raft.state is .Follower
+    assert nt.peers[3].raft.state is .PreCandidate
+
+    // check term
+    assert nt.peers[1].raft.term == 2
+    assert nt.peers[2].raft.term == 2
+    assert nt.peers[3].raft.term == 2
+
+    // delayed leader heartbeat does not force current leader to step down
+    nt.send([pb.Message { from: .Some(1), to: .Some(3), term: .Some(nt.peers[1].raft.term), kind: .Some(.MsgHeartbeat) }])
+    assert nt.peers[1].raft.state is .Leader
+}
+
+/// A row of the three ReadOnly tables. Go's `sm *raft` is the node's id.
+priv struct P2ReadOnlyCase {
+    id: u64
+    proposals: u64
+    wri: u64
+    wctx: str
+}
+
+test "TestReadOnlyOptionSafe" {
+    // a, b and c are nt.peers[1], [2] and [3].
+    let nt = p2_network_of(p2_three_nodes(false)?)?
+    let b_election_timeout = nt.peers[2].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[2].raft, b_election_timeout + 1)
+
+    p2_tick(mut nt, 2, b_election_timeout)
+    nt.send([p2_hup(1)])
+
+    assert nt.peers[1].raft.state is .Leader
+
+    let tests: Vec<P2ReadOnlyCase> = [
+        P2ReadOnlyCase { id: 1, proposals: 10, wri: 11, wctx: "ctx1" },
+        P2ReadOnlyCase { id: 2, proposals: 10, wri: 21, wctx: "ctx2" },
+        P2ReadOnlyCase { id: 3, proposals: 10, wri: 31, wctx: "ctx3" },
+        P2ReadOnlyCase { id: 1, proposals: 10, wri: 41, wctx: "ctx4" },
+        P2ReadOnlyCase { id: 2, proposals: 10, wri: 51, wctx: "ctx5" },
+        P2ReadOnlyCase { id: 3, proposals: 10, wri: 61, wctx: "ctx6" },
+    ]
+
+    for tt in tests {
+        for _ in 0..tt.proposals {
+            nt.send([p2_prop_empty()])
+        }
+
+        nt.send([p2_read_index(tt.id, tt.wctx)])
+
+        assert nt.peers[tt.id].raft.read_states.len() > 0
+        let rs = nt.peers[tt.id].raft.read_states[0].clone()
+        assert rs.index == tt.wri
+        assert rs.request_ctx == std.bytes.of_str(tt.wctx)
+        nt.peers[tt.id].raft.read_states = []
+    }
+}
+
+test "TestReadOnlyWithLearner" {
+    let s = new_test_memory_storage([with_peers([1]), with_learners([2])])
+    let a = new_test_learner_raft(1, 10, 1, move s)?
+    let b = new_test_learner_raft(2, 10, 1, new_test_memory_storage([with_peers([1]), with_learners([2])]))?
+
+    // a and b are nt.peers[1] and [2].
+    let nt = new_network([.Raft(move a), .Raft(move b)])?
+    let b_election_timeout = nt.peers[2].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[2].raft, b_election_timeout + 1)
+
+    p2_tick(mut nt, 2, b_election_timeout)
+    nt.send([p2_hup(1)])
+
+    assert nt.peers[1].raft.state is .Leader
+
+    let tests: Vec<P2ReadOnlyCase> = [
+        P2ReadOnlyCase { id: 1, proposals: 10, wri: 11, wctx: "ctx1" },
+        P2ReadOnlyCase { id: 2, proposals: 10, wri: 21, wctx: "ctx2" },
+        P2ReadOnlyCase { id: 1, proposals: 10, wri: 31, wctx: "ctx3" },
+        P2ReadOnlyCase { id: 2, proposals: 10, wri: 41, wctx: "ctx4" },
+    ]
+
+    for tt in tests {
+        for _ in 0..tt.proposals {
+            nt.send([p2_prop_empty()])
+            // append the entries on the leader
+            let _ = next_ents(mut nt.peers[1].raft)
+        }
+
+        nt.send([p2_read_index(tt.id, tt.wctx)])
+
+        assert nt.peers[tt.id].raft.read_states.len() > 0
+        let rs = nt.peers[tt.id].raft.read_states[0].clone()
+        assert rs.index == tt.wri
+        assert rs.request_ctx == std.bytes.of_str(tt.wctx)
+        nt.peers[tt.id].raft.read_states = []
+    }
+}
+
+test "TestReadOnlyOptionLease" {
+    let nodes = p2_three_nodes(true)?
+    for n in mut nodes { n.read_only.option = .LeaseBased }
+
+    // a, b and c are nt.peers[1], [2] and [3].
+    let nt = p2_network_of(move nodes)?
+    let b_election_timeout = nt.peers[2].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[2].raft, b_election_timeout + 1)
+
+    p2_tick(mut nt, 2, b_election_timeout)
+    nt.send([p2_hup(1)])
+
+    assert nt.peers[1].raft.state is .Leader
+
+    let tests: Vec<P2ReadOnlyCase> = [
+        P2ReadOnlyCase { id: 1, proposals: 10, wri: 11, wctx: "ctx1" },
+        P2ReadOnlyCase { id: 2, proposals: 10, wri: 21, wctx: "ctx2" },
+        P2ReadOnlyCase { id: 3, proposals: 10, wri: 31, wctx: "ctx3" },
+        P2ReadOnlyCase { id: 1, proposals: 10, wri: 41, wctx: "ctx4" },
+        P2ReadOnlyCase { id: 2, proposals: 10, wri: 51, wctx: "ctx5" },
+        P2ReadOnlyCase { id: 3, proposals: 10, wri: 61, wctx: "ctx6" },
+    ]
+
+    for tt in tests {
+        for _ in 0..tt.proposals {
+            nt.send([p2_prop_empty()])
+        }
+
+        nt.send([p2_read_index(tt.id, tt.wctx)])
+
+        let rs = nt.peers[tt.id].raft.read_states[0].clone()
+        assert rs.index == tt.wri
+        assert rs.request_ctx == std.bytes.of_str(tt.wctx)
+        nt.peers[tt.id].raft.read_states = []
+    }
+}
+
+@derive(Copy)
+priv struct P2NodeConfig {
+    id: u64
+    committed: u64
+    applied: u64
+    compact_index: u64
+}
+
+// TestReadOnlyForNewLeader ensures that a leader only accepts MsgReadIndex message
+// when it commits at least one log entry at it term.
+test "TestReadOnlyForNewLeader" {
+    let node_configs: Vec<P2NodeConfig> = [
+        P2NodeConfig { id: 1, committed: 1, applied: 1, compact_index: 0 },
+        P2NodeConfig { id: 2, committed: 2, applied: 2, compact_index: 2 },
+        P2NodeConfig { id: 3, committed: 2, applied: 2, compact_index: 2 },
+    ]
+    let peers: Vec<StateMachine> = []
+    for c in node_configs {
+        let storage = new_test_memory_storage([with_peers([1, 2, 3])])
+        storage.append(index_terms(1, [1, 1]))
+        storage.set_hard_state(pb.HardState { term: .Some(1), commit: .Some(c.committed) })
+        if c.compact_index != 0 {
+            // Go discards the error; none is expected.
+            storage.compact(c.compact_index)?
+        }
+        let cfg = new_test_config(c.id, 10, 1)
+        cfg.applied = c.applied
+        let raft = Raft.new(cfg, move storage)?
+        peers.push(.Raft(move raft))
+    }
+    let nt = new_network(move peers)?
+
+    // Drop MsgApp to forbid peer a to commit any log entry at its term after it becomes leader.
+    nt.ignore(.MsgApp)
+    // Force peer a to become leader.
+    nt.send([p2_hup(1)])
+
+    // sm is nt.peers[1].raft.
+    assert nt.peers[1].raft.state is .Leader
+
+    // Ensure peer a drops read only request.
+    let windex: u64 = 4
+    let wctx = std.bytes.of_str("ctx")
+    nt.send([p2_read_index(1, "ctx")])
+    assert nt.peers[1].raft.read_states.len() == 0
+
+    nt.recover()
+
+    // Force peer a to commit a log entry at its term
+    let heartbeat_timeout = nt.peers[1].raft.heartbeat_timeout
+    p2_tick(mut nt, 1, heartbeat_timeout)
+    nt.send([p2_prop_empty()])
+    assert nt.peers[1].raft.raft_log.committed == 4
+    let last_log_term = nt.peers[1].raft.raft_log.term_or_zero(nt.peers[1].raft.raft_log.committed)
+    assert nt.peers[1].raft.term == last_log_term
+
+    // Ensure peer a processed postponed read only request after it committed an entry at its term.
+    assert nt.peers[1].raft.read_states.len() == 1
+    let rs = nt.peers[1].raft.read_states[0].clone()
+    assert rs.index == windex
+    assert rs.request_ctx == wctx
+
+    // Ensure peer a accepts read only request after it committed an entry at its term.
+    nt.send([p2_read_index(1, "ctx")])
+    assert nt.peers[1].raft.read_states.len() == 2
+    rs = nt.peers[1].raft.read_states[1].clone()
+    assert rs.index == windex
+    assert rs.request_ctx == wctx
+}
+
+/// Go's `delayHeartbeatResps` in TestReadOnlyDuplicateRequest: a net hook
+/// that delays (but doesn't duplicate) only heartbeat responses. The network
+/// keeps what it holds back in `nt.hooked`.
+priv fn p2_delay_heartbeat_resps(m: pb.Message) -> bool {
+    !(m.kind() is .MsgHeartbeatResp)
+}
+
+/// The check that ends TestReadOnlyDuplicateRequest, for one node's read
+/// states.
+priv fn p2_check_read_indexes(read_states: [ReadState], minimum_a: u64, minimum_b: u64) {
+    for rd in read_states {
+        if rd.request_ctx == std.bytes.of_str("A") {
+            // readIndex for A should be >= minimum_a
+            assert rd.index >= minimum_a
+        } else if rd.request_ctx == std.bytes.of_str("B") {
+            // readIndex for B should be >= minimum_b
+            assert rd.index >= minimum_b
+        }
+    }
+}
+
+// TestReadOnlyDuplicateRequest ensures that sending multiple ReadIndex requests
+// with the same RequestCtx does not cause invalid readStates to be returned.
+test "TestReadOnlyDuplicateRequest" {
+    // r1, r2 and r3 are net.peers[1], [2] and [3].
+    let net = p2_network_of(p2_three_nodes(false)?)?
+
+    // These will be delayed until a new leader gets elected and commits a new entry
+    let delayed_msgs: Vec<pb.Message> = []
+
+    // elect r1 as leader
+    net.send([p2_hup(1)])
+
+    // Create readIndexMsgA; its eventual readIndex must be least readIndexMinimumA
+    let read_index_msg_a = pb.Message {
+        from: .Some(2)
+        to: .Some(1)
+        kind: .Some(.MsgReadIndex)
+        entries: [pb.Entry { data: .Some(std.bytes.of_str("A")) }]
+    }
+    let read_index_minimum_a = net.peers[1].raft.raft_log.committed
+
+    // Explicitly duplicate readIndexMsgA for later; this would be done either by
+    // the network itself, or by users of the raft library retrying `ReadIndex()`.
+    delayed_msgs.push(read_index_msg_a.clone())
+
+    // Process readIndex request, but delay heartbeats until the end of this test
+    net.msg_hook = .Some(p2_delay_heartbeat_resps)
+    net.send([read_index_msg_a.clone()])
+    // stop delaying
+    net.msg_hook = .None
+    // Go's hook appends to `delayedMsgs` itself; here the held messages are
+    // moved over from the network.
+    for m in move std.mem.take(mut net.hooked) { delayed_msgs.push(move m) }
+
+    // tick and send whatever raft wants to send; this will finish processing readIndexA
+    net.peers[1].raft.tick()
+    net.peers[1].raft.advance_messages_after_append()
+    let msgs = std.mem.take(mut net.peers[1].raft.msgs)
+    net.send(move msgs)
+
+    net.isolate(1)
+
+    // elect r2 as leader, and commit a new entry
+    net.send([p2_hup(2)])
+    net.send([pb.Message {
+        from: .Some(2)
+        to: .Some(2)
+        kind: .Some(.MsgProp)
+        entries: [pb.Entry { data: .Some(std.bytes.of_str("someOp")) }]
+    }])
+
+    // Try reading from the disconnected and stale leader r1
+    // Create readIndexMsgB; its eventual readIndex must be least readIndexMinimumB
+    let read_index_msg_b = p2_read_index(1, "B")
+    let read_index_minimum_b = net.peers[2].raft.raft_log.committed
+
+    net.send([move read_index_msg_b])
+    net.recover()
+    // First send the delayed readIndexMsgA, then the delayed heartbeats. This
+    // should not cause B to be confirmed.
+    net.send(move delayed_msgs)
+
+    // make sure the readIndexes aren't too small (which would violate linearizability)
+    for id in 1..4u64 {
+        p2_check_read_indexes(net.peers[id].raft.read_states, read_index_minimum_a, read_index_minimum_b)
+    }
+}

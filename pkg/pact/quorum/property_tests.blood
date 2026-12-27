@@ -1,0 +1,140 @@
+namespace pact.quorum
+
+// Laws the quorum computations must satisfy for any config and any input.
+
+priv struct World {
+    c: MajorityConfig
+    cj: MajorityConfig
+    acked: Map<u64, u64>
+    votes: Map<u64, bool>
+}
+
+/// Up to seven voters per half from ids 1..9, with an index and a vote for
+/// some of them.
+priv fn world(mut t: std.Tape) -> World {
+    let w = World { c: MajorityConfig.new(), cj: MajorityConfig.new(), acked: Map.new(), votes: Map.new() }
+    for _ in 0..t.pick(8) { w.c.insert(1 + t.pick(9)) }
+    for _ in 0..t.pick(8) { w.cj.insert(1 + t.pick(9)) }
+    for id in 1..10 {
+        if t.pick(4) != 0 { w.acked.insert(id, t.pick(20)) }
+        if t.pick(3) != 0 { w.votes.insert(id, t.bool()) }
+    }
+    w
+}
+
+/// How many voters of `c` have acknowledged at least `idx`.
+priv fn reached(c: MajorityConfig, acked: Map<u64, u64>, idx: u64) -> u64 {
+    let n: u64 = 0
+    for id in c.ids() {
+        if (acked.lookup(id) ?? 0) >= idx { n += 1 }
+    }
+    n
+}
+
+test "the committed index is the largest index a majority has reached" {
+    verify.property(seed: 21, trials: 2000) { mut t =>
+        let w = world(mut t)
+        if w.c.is_empty() { return w.c.committed_index({ id => w.acked.lookup(id) }) == std.u64.MAX }
+        let idx = w.c.committed_index { id => w.acked.lookup(id) }
+        let q = w.c.len() / 2 + 1
+        // A majority has reached it, and no majority has reached the next one.
+        reached(w.c, w.acked, idx) >= q && reached(w.c, w.acked, idx + 1) < q
+    }
+}
+
+test "acknowledging more never lowers the committed index" {
+    verify.property(seed: 22, trials: 2000) { mut t =>
+        let w = world(mut t)
+        let before = w.c.committed_index { id => w.acked.lookup(id) }
+        let id = 1 + t.pick(9)
+        let raised = w.acked.clone()
+        raised.insert(id, (w.acked.lookup(id) ?? 0) + 1 + t.pick(5))
+        let after = w.c.committed_index { v => raised.lookup(v) }
+        after >= before
+    }
+}
+
+test "a joint quorum commits the smaller of its halves, in either order" {
+    verify.property(seed: 23, trials: 2000) { mut t =>
+        let w = world(mut t)
+        let a = w.c.committed_index { id => w.acked.lookup(id) }
+        let b = w.cj.committed_index { id => w.acked.lookup(id) }
+        let j = JointConfig { incoming: w.c.clone(), outgoing: w.cj.clone() }
+        let flipped = JointConfig { incoming: w.cj.clone(), outgoing: w.c.clone() }
+        let alone = JointConfig { incoming: w.c.clone() }
+        let got = j.committed_index { id => w.acked.lookup(id) }
+        got == std.num.min(a, b)
+            && got == flipped.committed_index({ id => w.acked.lookup(id) })
+            && alone.committed_index({ id => w.acked.lookup(id) }) == a
+    }
+}
+
+test "a vote is won, lost or pending exactly by the counts" {
+    verify.property(seed: 24, trials: 2000) { mut t =>
+        let w = world(mut t)
+        let r = w.c.vote_result { id => w.votes.lookup(id) }
+        if w.c.is_empty() { return r == .VoteWon }
+        let yes: u64 = 0
+        let no: u64 = 0
+        for id in w.c.ids() {
+            if w.votes.lookup(id) is .Some(v) {
+                if v { yes += 1 } else { no += 1 }
+            }
+        }
+        let q = w.c.len() / 2 + 1
+        let want: VoteResult = if yes >= q {
+            .VoteWon
+        } else if w.c.len() - no >= q {
+            .VotePending
+        } else {
+            .VoteLost
+        }
+        r == want
+    }
+}
+
+test "a joint vote needs both halves, in either order" {
+    verify.property(seed: 25, trials: 2000) { mut t =>
+        let w = world(mut t)
+        let a = w.c.vote_result { id => w.votes.lookup(id) }
+        let b = w.cj.vote_result { id => w.votes.lookup(id) }
+        let j = JointConfig { incoming: w.c.clone(), outgoing: w.cj.clone() }
+        let flipped = JointConfig { incoming: w.cj.clone(), outgoing: w.c.clone() }
+        let got = j.vote_result { id => w.votes.lookup(id) }
+        let want: VoteResult = if a == .VoteLost || b == .VoteLost {
+            .VoteLost
+        } else if a == .VoteWon && b == .VoteWon {
+            .VoteWon
+        } else {
+            .VotePending
+        }
+        got == want && got == flipped.vote_result({ id => w.votes.lookup(id) })
+    }
+}
+
+test "a config is a sorted set" {
+    verify.property(seed: 26, trials: 1000) { mut t =>
+        let c = MajorityConfig.new()
+        let seen: Set<u64> = Set.new()
+        for _ in 0..t.pick(30) {
+            let id = t.pick(12)
+            if t.pick(3) == 0 {
+                c.remove(id)
+                let _ = seen.remove(id)
+            } else {
+                c.insert(id)
+                let _ = seen.insert(id)
+            }
+        }
+        let ids = c.ids()
+        let sorted = true
+        for i in 1..ids.len() {
+            if ids[i - 1] >= ids[i] { sorted = false }
+        }
+        let same = true
+        for id in 0..12 {
+            if c.contains(id) != seen.contains(id) { same = false }
+        }
+        sorted && same && c.len() == seen.len()
+    }
+}

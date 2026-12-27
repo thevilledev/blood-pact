@@ -1,0 +1,16 @@
+/// `pact.model`: an abstract, message-level model of Raft as etcd-io/raft
+/// v3.7.0 implements it, for model checking with `verify`. The model is pure
+/// Blood and does not call the core. Its tests explore it, and prove that
+/// three real `pact.RawNode`s behave exactly as it says.
+Package {
+    name: "pact.model"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Stdio]
+    test_deps: [
+        Dep { name: "pact", caps: [] }
+        Dep { name: "pact.pb", caps: [] }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

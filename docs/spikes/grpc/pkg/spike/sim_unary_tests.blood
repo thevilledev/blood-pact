@@ -1,0 +1,22 @@
+namespace spike
+
+test "sim: grpc unary echo over SimNet with forked server and client" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopPoll, std.sim.SimRandom, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(7001), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let (served, echoed): (bool, Result<Vec<u8>, grpc.Status>) = scope {
+            let server = fork { serve_one(listener, 10_000_000_000) { => coop_sleep(COOP_MIN_NS) } }
+            let client = fork { unary_once(port, b"raft-msg-1")? }
+            let got = std.tasks.Task.join(move client)
+            let clean: bool = std.tasks.Task.join_ok(move server)
+            (clean, got)
+        }
+        let payload: Vec<u8> = echoed?
+        assert served
+        assert std.bytes.eq(payload.view_of(), b"raft-msg-1")
+        // Virtual time moved (connect + one round trip), but far less than any timeout.
+        assert std.sys.Clock.now() < 1_000_000_000
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
+}

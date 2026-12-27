@@ -1,0 +1,283 @@
+/// Between the values of `api.blood` and the gRPC messages of
+/// `proto/pact/v1/kv.proto`, in both directions.
+namespace pact.kv
+
+priv fn code_out(c: Code) -> pact.v1.ErrorCode {
+    match c {
+        .NotLeader => .ErrorNotLeader,
+        .Unavailable => .ErrorUnavailable,
+        .UnknownOutcome => .ErrorUnknownOutcome,
+        .TimedOut => .ErrorTimedOut,
+        .Invalid => .ErrorInvalid,
+        .TooLarge => .ErrorTooLarge,
+        .SessionNotFound => .ErrorSessionNotFound,
+        .StaleSequence => .ErrorStaleSequence,
+        .Removed => .ErrorRemoved,
+        .StoreFull => .ErrorStoreFull,
+        .NotReady => .ErrorNotReady,
+    }
+}
+
+/// The code a message carries; `.None` for "no error". A code this
+/// version does not know is read as `UnknownOutcome`: the safe reading of
+/// a failure nobody can interpret.
+priv fn code_in(c: pact.v1.ErrorCode) -> Option<Code> {
+    match c {
+        .ErrorNone => .None,
+        .ErrorNotLeader => .Some(.NotLeader),
+        .ErrorUnavailable => .Some(.Unavailable),
+        .ErrorUnknownOutcome => .Some(.UnknownOutcome),
+        .ErrorTimedOut => .Some(.TimedOut),
+        .ErrorInvalid => .Some(.Invalid),
+        .ErrorTooLarge => .Some(.TooLarge),
+        .ErrorSessionNotFound => .Some(.SessionNotFound),
+        .ErrorStaleSequence => .Some(.StaleSequence),
+        .ErrorRemoved => .Some(.Removed),
+        .ErrorStoreFull => .Some(.StoreFull),
+        .ErrorNotReady => .Some(.NotReady),
+        .Unknown(_) => .Some(.UnknownOutcome),
+    }
+}
+
+priv fn header_out(r: Reply) -> Option<pact.v1.ResponseHeader> {
+    .Some(pact.v1.ResponseHeader { cluster_id: r.header.cluster, member_id: r.header.member, raft_term: r.header.term, revision: r.header.revision })
+}
+
+priv fn error_out(r: Reply) -> Option<pact.v1.Error> {
+    match r.fault {
+        .Some(f) => .Some(pact.v1.Error { code: code_out(f.code), message: f.message.clone(), leader_id: f.leader, leader_address: f.address.clone() }),
+        .None => .None,
+    }
+}
+
+priv fn header_in(h: Option<pact.v1.ResponseHeader>) -> Header {
+    match h {
+        .Some(x) => Header { cluster: x.cluster_id, member: x.member_id, term: x.raft_term, revision: x.revision },
+        .None => Header { cluster: 0, member: 0, term: 0, revision: 0 },
+    }
+}
+
+priv fn fault_in(e: Option<pact.v1.Error>) -> Option<Fault> {
+    match e {
+        .Some(x) => match code_in(x.code) {
+            .Some(code) => .Some(Fault { code, message: x.message.clone(), leader: x.leader_id, address: x.leader_address.clone() }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn pair_out(p: Pair) -> pact.v1.KeyValue {
+    pact.v1.KeyValue { key: p.key.clone(), value: p.value.clone(), version: p.version, create_revision: p.create_revision, mod_revision: p.mod_revision }
+}
+
+priv fn pair_in(k: pact.v1.KeyValue) -> Pair {
+    Pair { key: k.key.clone(), value: k.value.clone(), version: k.version, create_revision: k.create_revision, mod_revision: k.mod_revision }
+}
+
+priv fn members_out(r: Reply) -> Vec<pact.v1.Member> {
+    let out: Vec<pact.v1.Member> = []
+    match r.body {
+        .Members(ms) => {
+            for m in ms { out.push(pact.v1.Member { id: m.id, peer_address: m.peer.clone(), client_address: m.client.clone(), learner: m.learner }) }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn members_in(ms: [pact.v1.Member]) -> Body {
+    let out: Vec<MemberInfo> = []
+    for m in ms { out.push(MemberInfo { id: m.id, peer: m.peer_address.clone(), client: m.client_address.clone(), learner: m.learner }) }
+    .Members(out)
+}
+
+priv fn test_in(c: pact.v1.Compare) -> Option<Test> {
+    match c {
+        .Version => .Some(.Version),
+        .Value => .Some(.Value),
+        .ModRevision => .Some(.ModRevision),
+        .Unknown(_) => .None,
+    }
+}
+
+priv fn test_out(t: Test) -> pact.v1.Compare {
+    match t {
+        .Version => .Version,
+        .Value => .Value,
+        .ModRevision => .ModRevision,
+    }
+}
+
+// The server's side: a request message as a call, a reply as a response
+// message.
+
+fn open_session_response(r: Reply) -> pact.v1.OpenSessionResponse {
+    let id: u64 = match r.body {
+        .Session { id } => id,
+        _ => 0,
+    }
+    pact.v1.OpenSessionResponse { header: header_out(r), error: error_out(r), session_id: id }
+}
+
+fn close_session_response(r: Reply) -> pact.v1.CloseSessionResponse { pact.v1.CloseSessionResponse { header: header_out(r), error: error_out(r) } }
+
+fn get_response(r: Reply) -> pact.v1.GetResponse {
+    let kv: Option<pact.v1.KeyValue> = match r.body {
+        .Get(.Some(p)) => .Some(pair_out(p)),
+        _ => .None,
+    }
+    pact.v1.GetResponse { header: header_out(r), error: error_out(r), found: kv is .Some(_), kv }
+}
+
+fn put_response(r: Reply) -> pact.v1.PutResponse {
+    let version: u64 = match r.body {
+        .Put { version } => version,
+        _ => 0,
+    }
+    pact.v1.PutResponse { header: header_out(r), error: error_out(r), version }
+}
+
+fn delete_response(r: Reply) -> pact.v1.DeleteResponse {
+    let deleted: bool = match r.body {
+        .Delete { deleted } => deleted,
+        _ => false,
+    }
+    pact.v1.DeleteResponse { header: header_out(r), error: error_out(r), deleted }
+}
+
+fn cas_response(r: Reply) -> pact.v1.CompareAndSwapResponse {
+    match r.body {
+        .Cas { succeeded, version, revision } => pact.v1.CompareAndSwapResponse { header: header_out(r), error: error_out(r), succeeded, version, mod_revision: revision },
+        _ => pact.v1.CompareAndSwapResponse { header: header_out(r), error: error_out(r) },
+    }
+}
+
+fn range_response(r: Reply) -> pact.v1.RangeResponse {
+    match r.body {
+        .Range { pairs, more, next } => {
+            let kvs: Vec<pact.v1.KeyValue> = []
+            for p in pairs { kvs.push(pair_out(p)) }
+            pact.v1.RangeResponse { header: header_out(r), error: error_out(r), kvs, more, next: next.clone() }
+        },
+        _ => pact.v1.RangeResponse { header: header_out(r), error: error_out(r) },
+    }
+}
+
+fn status_response(r: Reply, connections: u64) -> pact.v1.StatusResponse {
+    match r.body {
+        .Status(i) => {
+            let progress: Vec<pact.v1.PeerProgress> = []
+            for p in i.progress { progress.push(pact.v1.PeerProgress { id: p.id, matched: p.matched, learner: p.learner, active: p.active }) }
+            pact.v1.StatusResponse {
+                header: header_out(r), error: error_out(r), version: i.version.clone(), role: i.role.clone(), leader_id: i.leader, term: i.term,
+                commit_index: i.commit, applied_index: i.applied, snapshot_index: i.snapshot, first_index: i.first, last_index: i.last,
+                removed: i.removed, boots: i.boots, keys: i.keys, store_bytes: i.bytes, sessions: i.sessions, pending: i.pending,
+                voters: i.voters.clone(), learners: i.learners.clone(), progress, store_writes: i.store_writes, snapshots: i.snapshots,
+                installs: i.installs, ticks_skipped: i.ticks_skipped, connections, state_digest: i.digest,
+            }
+        },
+        _ => pact.v1.StatusResponse { header: header_out(r), error: error_out(r), version: VERSION, connections },
+    }
+}
+
+fn snapshot_response(r: Reply) -> pact.v1.SnapshotResponse {
+    let index: u64 = match r.body {
+        .Snapshot { index } => index,
+        _ => 0,
+    }
+    pact.v1.SnapshotResponse { header: header_out(r), error: error_out(r), snapshot_index: index }
+}
+
+// The client's side: a response message as a reply.
+
+priv fn reply_in(h: Option<pact.v1.ResponseHeader>, e: Option<pact.v1.Error>, move body: Body) -> Reply {
+    let fault: Option<Fault> = fault_in(e)
+    if fault is .Some(_) { return Reply { header: header_in(h), fault, body: .Empty } }
+    Reply { header: header_in(h), fault: .None, body: move body }
+}
+
+fn status_in(s: pact.v1.StatusResponse) -> Reply {
+    let progress: Vec<Progress> = []
+    for p in s.progress { progress.push(Progress { id: p.id, matched: p.matched, learner: p.learner, active: p.active }) }
+    reply_in(s.header, s.error, .Status(Info {
+        version: s.version.clone(), role: s.role.clone(), leader: s.leader_id, term: s.term, commit: s.commit_index, applied: s.applied_index,
+        snapshot: s.snapshot_index, first: s.first_index, last: s.last_index, removed: s.removed, boots: s.boots, keys: s.keys, bytes: s.store_bytes,
+        sessions: s.sessions, pending: s.pending, voters: s.voters.clone(), learners: s.learners.clone(), progress, store_writes: s.store_writes,
+        snapshots: s.snapshots, installs: s.installs, ticks_skipped: s.ticks_skipped, digest: s.state_digest, connections: s.connections,
+    }))
+}
+
+/// Sends `call` on an open connection and waits for the response, at most
+/// `timeout_ms`.
+fn send_call(mut c: pact.v1.KVClient, call: Call, timeout_ms: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let o: grpc.CallOptions = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+    match call {
+        .OpenSession => {
+            let m = c.open_session_with(pact.v1.OpenSessionRequest {}, move o)?
+            reply_in(m.header, m.error, .Session { id: m.session_id })
+        },
+        .CloseSession { session } => {
+            let m = c.close_session_with(pact.v1.CloseSessionRequest { session_id: session }, move o)?
+            reply_in(m.header, m.error, .Empty)
+        },
+        .Get { key, serializable } => {
+            let m = c.get_with(pact.v1.GetRequest { key: key.clone(), serializable }, move o)?
+            let found: Option<Pair> = match m.kv {
+                .Some(k) => if m.found { .Some(pair_in(k)) } else { .None },
+                .None => .None,
+            }
+            reply_in(m.header, m.error, .Get(found))
+        },
+        .Put { session, seq, key, value } => {
+            let m = c.put_with(pact.v1.PutRequest { session_id: session, sequence: seq, key: key.clone(), value: value.clone() }, move o)?
+            reply_in(m.header, m.error, .Put { version: m.version })
+        },
+        .Delete { session, seq, key } => {
+            let m = c.delete_with(pact.v1.DeleteRequest { session_id: session, sequence: seq, key: key.clone() }, move o)?
+            reply_in(m.header, m.error, .Delete { deleted: m.deleted })
+        },
+        .Cas { session, seq, key, compare, version, expect, revision, value, delete } => {
+            let m = c.compare_and_swap_with(pact.v1.CompareAndSwapRequest {
+                session_id: session, sequence: seq, key: key.clone(), compare: test_out(compare), expect_version: version,
+                expect_value: expect.clone(), expect_mod_revision: revision, value: value.clone(), delete,
+            }, move o)?
+            reply_in(m.header, m.error, .Cas { succeeded: m.succeeded, version: m.version, revision: m.mod_revision })
+        },
+        .Range { start, end, prefix, limit, serializable, keys_only } => {
+            let m = c.range_with(pact.v1.RangeRequest {
+                start: start.clone(), end: end.clone(), prefix: prefix.clone(), limit: if limit > 0xffff_ffff { 0xffff_ffffu32 } else { limit.to_u32() },
+                serializable, keys_only,
+            }, move o)?
+            let pairs: Vec<Pair> = []
+            for k in m.kvs { pairs.push(pair_in(k)) }
+            reply_in(m.header, m.error, .Range { pairs, more: m.more, next: m.next.clone() })
+        },
+        .Status { digest } => status_in(c.status_with(pact.v1.StatusRequest { digest }, move o)?),
+        .MemberList { serializable } => {
+            let m = c.member_list_with(pact.v1.MemberListRequest { serializable }, move o)?
+            reply_in(m.header, m.error, members_in(m.members))
+        },
+        .MemberAdd { id, peer, client } => {
+            let m = c.member_add_with(pact.v1.MemberAddRequest { id, peer_address: peer.clone(), client_address: client.clone() }, move o)?
+            reply_in(m.header, m.error, members_in(m.members))
+        },
+        .MemberPromote { id } => {
+            let m = c.member_promote_with(pact.v1.MemberPromoteRequest { id }, move o)?
+            reply_in(m.header, m.error, members_in(m.members))
+        },
+        .MemberRemove { id } => {
+            let m = c.member_remove_with(pact.v1.MemberRemoveRequest { id }, move o)?
+            reply_in(m.header, m.error, members_in(m.members))
+        },
+        .Transfer { target } => {
+            let m = c.transfer_leadership_with(pact.v1.TransferLeadershipRequest { target_id: target }, move o)?
+            reply_in(m.header, m.error, .Empty)
+        },
+        .Snapshot => {
+            let m = c.snapshot_with(pact.v1.SnapshotRequest {}, move o)?
+            reply_in(m.header, m.error, .Snapshot { index: m.snapshot_index })
+        },
+    }
+}

@@ -1,0 +1,25 @@
+/// Key layout for a Raft log in `kv`: `e` + big-endian u64 index for entries, `m/...` for meta.
+namespace kvspike
+
+pub const ENTRY_PREFIX: [u8; 1] = b"e"
+pub const HARD_STATE_KEY: [u8; 4] = b"m/hs"
+
+/// `e` followed by the index as 8 big-endian bytes, so byte order equals index order.
+pub fn entry_key(index: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity(9)
+    k.push('e')
+    k.push_u64_be(index)
+    k
+}
+
+/// The index an entry key names, or `.None` for any other key.
+pub fn entry_index(key: [u8]) -> Option<u64> {
+    if key.len() != 9 || key[0] != 'e' { return .None }
+    .Some(std.bytes.load_u64_be(key, 1))
+}
+
+pub fn u64_be(x: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(8)
+    v.push_u64_be(x)
+    v
+}

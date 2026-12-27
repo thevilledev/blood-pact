@@ -1,0 +1,104 @@
+/// Layers that let a transport run on Blood's network simulator (`std.sim`)
+/// with several fibers.
+///
+/// The simulator has two clocks: the one `std.sys.Clock` reads (`ClockCtrl`),
+/// and the one the VM uses to wake sleeping fibers. Its own `Poll.wait`,
+/// `Clock.sleep` and a timed-out `Net.connect` move the first without parking
+/// the fiber, so one fiber waiting would run the clock past every other
+/// fiber's deadline. These layers park the fiber instead and then bring the
+/// simulated clock up to the VM's.
+///
+/// Provide them after `std.sim.NetEnv`:
+///
+///     provide {
+///         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+///         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+///         std.sim.NetEnv, pact.net.CoopClock, pact.net.CoopNet, pact.net.CoopPoll,
+///         std.sim.SimRandom, http.LiteralLookup,
+///     } { ... }
+///
+/// `CoopPoll` is carried over from the gRPC spike (`docs/spikes/grpc`).
+namespace pact.net
+
+/// The shortest and the longest nap between two looks at the sockets. A wait
+/// starts short, so a busy exchange is quick, and doubles while nothing
+/// happens, so an idle one costs few VM steps.
+pub const COOP_MIN_NS: u64 = 50_000
+pub const COOP_MAX_NS: u64 = 10_000_000
+
+/// Parks this fiber for `ns` of virtual time, then brings the simulated clock
+/// up to the VM's.
+pub fn coop_sleep(ns: u64) needs { std.sim.ClockCtrl } {
+    std.tasks.fiber_sleep(ns)
+    std.sim.ClockCtrl.set_mono(std.tasks.fiber_now())
+}
+
+/// `std.sys.Poll` whose `wait` parks the fiber between looks instead of
+/// moving the clock in one jump.
+pub layer CoopPoll: std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sim.ClockCtrl.set_mono(std.tasks.fiber_now())
+        let start: u64 = std.sim.ClockCtrl.peek_ns()
+        let slice: u64 = COOP_MIN_NS
+        loop {
+            let n: u64 = std.sys.Poll.wait(mut p, mut out, .Some(0))?
+            if n > 0 { break n }
+            let nap: u64 = match timeout_ns {
+                .Some(dt) => {
+                    let used: u64 = std.sim.ClockCtrl.peek_ns() - start
+                    if used >= dt { break 0 }
+                    std.num.min(slice, dt - used)
+                },
+                .None => slice,
+            }
+            coop_sleep(nap)
+            slice = std.num.min(slice * 2, COOP_MAX_NS)
+        }
+    }
+    ..
+}
+
+/// `std.sys.Clock` that first brings the simulated clock up to the VM's, so a
+/// fiber woken from a channel or a sleep reads the time it woke at, and whose
+/// `sleep` parks the fiber.
+pub layer CoopClock: std.sys.Clock needs { std.sys.Clock, std.sim.ClockCtrl } {
+    fn now() -> u64 {
+        std.sim.ClockCtrl.set_mono(std.tasks.fiber_now())
+        std.sys.Clock.now()
+    }
+    fn sleep(d: std.time.Duration) {
+        let ns: i64 = d.ns
+        if ns > 0 { coop_sleep(ns.to_u64()) }
+    }
+    ..
+}
+
+/// `std.sys.Net` whose `connect` parks the fiber for the timeout when the
+/// simulator answers that the dial timed out (a partition), instead of moving
+/// the clock by the timeout in one jump.
+pub layer CoopNet: std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        try {
+            std.sys.Net.connect(addr, .None)?
+        } catch {
+            e => {
+                if e.kind == std.sys.IoKind.TimedOut {
+                    if timeout is .Some(ts) {
+                        let s: u64 = if ts.sec < 0 { 0 } else { ts.sec.to_u64() }
+                        let ns: u64 = if ts.nsec < 0 { 0 } else { ts.nsec.to_u64() }
+                        coop_sleep(s.saturating_mul(1_000_000_000).saturating_add(ns))
+                    }
+                }
+                fail e
+            }
+        }
+    }
+    ..
+}
+
+/// The three layers above, in the order they must be provided.
+pub layer CoopEnv = {
+    CoopClock,
+    CoopNet,
+    CoopPoll,
+}

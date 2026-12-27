@@ -1,0 +1,213 @@
+namespace pact.pb
+
+// Property tests: messages generated here, with random presence, must survive
+// an encode and decode, and `size()` must be the encoded length. The Go
+// vectors in vectors_tests.blood cover compatibility; these cover shapes the
+// corpus may not.
+
+priv fn opt_u64(mut t: std.Tape) -> Option<u64> {
+    if t.bool() { .Some(t.draw<u64>()) } else { .None }
+}
+
+priv fn opt_bool(mut t: std.Tape) -> Option<bool> {
+    if t.bool() { .Some(t.bool()) } else { .None }
+}
+
+priv fn opt_bytes(mut t: std.Tape) -> Option<Vec<u8>> {
+    if t.bool() { .Some(t.bytes(150)) } else { .None }
+}
+
+priv fn enum_number(mut t: std.Tape, known: i64) -> i32 {
+    t.int_span(-2, known + 2).to_i32()
+}
+
+priv fn ids(mut t: std.Tape) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..t.pick(4) { out.push(t.draw<u64>()) }
+    out
+}
+
+priv fn rnd_entry(mut t: std.Tape) -> Entry {
+    Entry {
+        term: opt_u64(mut t)
+        index: opt_u64(mut t)
+        kind: if t.bool() { .Some(EntryType.from_i32(enum_number(mut t, 2))) } else { .None }
+        data: opt_bytes(mut t)
+    }
+}
+
+priv fn rnd_conf_state(mut t: std.Tape) -> ConfState {
+    ConfState {
+        voters: ids(mut t)
+        learners: ids(mut t)
+        voters_outgoing: ids(mut t)
+        learners_next: ids(mut t)
+        auto_leave: opt_bool(mut t)
+    }
+}
+
+priv fn rnd_snapshot(mut t: std.Tape) -> Snapshot {
+    let meta: Option<SnapshotMetadata> = if t.bool() {
+        .Some(SnapshotMetadata {
+            conf_state: if t.bool() { .Some(rnd_conf_state(mut t)) } else { .None }
+            index: opt_u64(mut t)
+            term: opt_u64(mut t)
+        })
+    } else {
+        .None
+    }
+    Snapshot { data: opt_bytes(mut t), metadata: meta }
+}
+
+priv fn rnd_message(mut t: std.Tape, depth: u64) -> Message {
+    let m = Message {
+        kind: if t.bool() { .Some(MessageType.from_i32(enum_number(mut t, 23))) } else { .None }
+        to: opt_u64(mut t)
+        from: opt_u64(mut t)
+        term: opt_u64(mut t)
+        log_term: opt_u64(mut t)
+        index: opt_u64(mut t)
+        commit: opt_u64(mut t)
+        vote: opt_u64(mut t)
+        reject: opt_bool(mut t)
+        reject_hint: opt_u64(mut t)
+        context: opt_bytes(mut t)
+    }
+    for _ in 0..t.pick(4) { m.entries.push(rnd_entry(mut t)) }
+    if t.pick(4) == 0 { m.snapshot = .Some(rnd_snapshot(mut t)) }
+    if depth > 0 {
+        for _ in 0..t.pick(3) { m.responses.push(rnd_message(mut t, depth - 1)) }
+    }
+    m
+}
+
+test "random entries survive encode and decode" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let e = rnd_entry(mut t)
+        let wire = e.encode()
+        let back = Entry.decode(wire, proto.Options.standard()) ?? Entry {}
+        wire.len() == e.size() && back == e
+    }
+}
+
+test "random messages survive encode and decode" {
+    verify.property(seed: 12, trials: 500) { mut t =>
+        let m = rnd_message(mut t, 2)
+        let wire = m.encode()
+        let back = Message.decode(wire, proto.Options.standard()) ?? Message {}
+        wire.len() == m.size() && back == m
+    }
+}
+
+test "random snapshots survive encode and decode" {
+    verify.property(seed: 13, trials: 500) { mut t =>
+        let s = rnd_snapshot(mut t)
+        let wire = s.encode()
+        let back = Snapshot.decode(wire, proto.Options.standard()) ?? Snapshot {}
+        wire.len() == s.size() && back == s
+    }
+}
+
+test "random conf changes survive encode and decode" {
+    verify.property(seed: 14, trials: 500) { mut t =>
+        let c = ConfChangeV2 {
+            transition: if t.bool() { .Some(ConfChangeTransition.from_i32(enum_number(mut t, 2))) } else { .None }
+            context: opt_bytes(mut t)
+        }
+        for _ in 0..t.pick(4) {
+            c.changes.push(ConfChangeSingle {
+                kind: if t.bool() { .Some(ConfChangeType.from_i32(enum_number(mut t, 3))) } else { .None }
+                node_id: opt_u64(mut t)
+            })
+        }
+        let wire = c.encode()
+        let back = ConfChangeV2.decode(wire, proto.Options.standard()) ?? ConfChangeV2 {}
+        let v1 = ConfChange {
+            kind: if t.bool() { .Some(ConfChangeType.from_i32(enum_number(mut t, 3))) } else { .None }
+            node_id: opt_u64(mut t)
+            context: opt_bytes(mut t)
+            id: opt_u64(mut t)
+        }
+        let wire1 = v1.encode()
+        let back1 = ConfChange.decode(wire1, proto.Options.standard()) ?? ConfChange {}
+        wire.len() == c.size() && back == c && wire1.len() == v1.size() && back1 == v1
+    }
+}
+
+test "random bytes fail cleanly, or decode to a stable message" {
+    verify.property(seed: 15, trials: 2000) { mut t =>
+        let junk = t.bytes(64)
+        let o = proto.Options.standard()
+        // Entry and Snapshot must not trap either.
+        let _ = (try Entry.decode(junk, o)).is_ok()
+        let _ = (try Snapshot.decode(junk, o)).is_ok()
+        if (try Message.decode(junk, o)).is_err() { return true }
+        // Whatever decodes must encode to bytes that decode to the same thing.
+        let m = Message.decode(junk, o) ?? Message {}
+        let wire = m.encode()
+        let again = Message.decode(wire, o) ?? Message {}
+        wire.len() == m.size() && again == m
+    }
+}
+
+test "truncated messages fail cleanly, or decode to a stable message" {
+    verify.property(seed: 16, trials: 300) { mut t =>
+        let m = rnd_message(mut t, 1)
+        let wire = m.encode()
+        let cut = t.pick(wire.len() + 1)
+        let head: Vec<u8> = wire.view_of()[0..cut].to_vec()
+        let o = proto.Options.standard()
+        if (try Message.decode(head, o)).is_err() { return true }
+        let part = Message.decode(head, o) ?? Message {}
+        let again = Message.decode(part.encode(), o) ?? Message {}
+        again == part
+    }
+}
+
+test "conf change strings round-trip" {
+    let ccs = conf_changes_from_str("v1 l2 r3 u4")?
+    assert ccs.len() == 4
+    assert ccs[0].kind() == .ConfChangeAddNode && ccs[0].node_id() == 1
+    assert ccs[1].kind() == .ConfChangeAddLearnerNode && ccs[1].node_id() == 2
+    assert ccs[2].kind() == .ConfChangeRemoveNode && ccs[2].node_id() == 3
+    assert ccs[3].kind() == .ConfChangeUpdateNode && ccs[3].node_id() == 4
+    assert conf_changes_to_str(ccs) == "v1 l2 r3 u4"
+    assert conf_changes_from_str("  ")?.len() == 0
+    assert (try conf_changes_from_str("x1")).is_err()
+    assert (try conf_changes_from_str("v")).is_err()
+    assert (try conf_changes_from_str("vx")).is_err()
+}
+
+test "enter_joint and leave_joint follow the transition" {
+    let one = conf_changes_from_str("v1")?
+    let two = conf_changes_from_str("v1 v2")?
+    // One change with the default transition uses the simple protocol.
+    assert (ConfChangeV2 { changes: one.clone() }).enter_joint() == (false, false)
+    // More than one change needs joint consensus, left automatically.
+    assert (ConfChangeV2 { changes: two.clone() }).enter_joint() == (true, true)
+    assert (ConfChangeV2 { transition: .Some(.ConfChangeTransitionJointImplicit), changes: one.clone() }).enter_joint() == (true, true)
+    assert (ConfChangeV2 { transition: .Some(.ConfChangeTransitionJointExplicit), changes: one.clone() }).enter_joint() == (false, true)
+    assert (ConfChangeV2 {}).leave_joint()
+    assert (ConfChangeV2 { context: .Some([1]) }).leave_joint()
+    assert !(ConfChangeV2 { changes: one.clone() }).leave_joint()
+    assert !(ConfChangeV2 { transition: .Some(.ConfChangeTransitionJointExplicit) }).leave_joint()
+}
+
+test "v1 conf change converts to v2" {
+    let v1 = ConfChange { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(7), context: .Some([9]) }
+    let v2 = v1.as_v2()
+    assert v2.changes.len() == 1
+    assert v2.changes[0].kind() == .ConfChangeRemoveNode
+    assert v2.changes[0].node_id() == 7
+    assert v2.context == .Some([9])
+    assert v2.transition == .None
+}
+
+test "conf states are equivalent up to order and auto_leave presence" {
+    let a = ConfState { voters: [3, 1, 2], learners: [5, 4] }
+    let b = ConfState { voters: [1, 2, 3], learners: [4, 5], auto_leave: .Some(false) }
+    assert a.equivalent(b)
+    assert b.equivalent(a)
+    assert !a.equivalent(ConfState { voters: [1, 2], learners: [4, 5] })
+    assert !a.equivalent(ConfState { voters: [1, 2, 3], learners: [4, 5], auto_leave: .Some(true) })
+}

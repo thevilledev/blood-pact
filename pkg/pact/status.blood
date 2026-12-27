@@ -1,0 +1,71 @@
+/// Port of etcd-io/raft v3.7.0 status.go.
+namespace pact
+
+/// The cheap part of a node's status.
+pub struct BasicStatus {
+    pub id: u64
+    pub hard_state: pb.HardState
+    pub soft_state: SoftState
+    pub applied: u64
+    pub lead_transferee: u64
+}
+
+/// A node's status. `progress` is filled in on the leader only.
+pub struct Status {
+    pub basic: BasicStatus
+    pub config: tracker.Config
+    pub progress: tracker.IdMap<tracker.Progress> = tracker.IdMap.new()
+}
+
+pub fn RawNode.basic_status<S: Storage>(rn: RawNode<S>) -> BasicStatus {
+    let r = rn.raft
+    BasicStatus {
+        id: r.id
+        hard_state: r.hard_state()
+        soft_state: r.soft_state()
+        applied: r.raft_log.applied
+        lead_transferee: r.lead_transferee
+    }
+}
+
+pub fn RawNode.status<S: Storage>(rn: RawNode<S>) -> Status {
+    let s = Status { basic: rn.basic_status(), config: rn.raft.trk.config.clone() }
+    if s.basic.soft_state.raft_state is .Leader { s.progress = rn.raft.trk.progress.clone() }
+    s
+}
+
+/// etcd's JSON form of the status. Progress is listed in ascending node
+/// order; etcd lists it in Go's unspecified map order.
+pub fn Status.to_str(s: Status) -> str {
+    let b = s.basic
+    let j = "{\"id\":\"${hex(b.id)}\",\"term\":${b.hard_state.term()},\"vote\":\"${hex(b.hard_state.vote())}\",\"commit\":${b.hard_state.commit()},\"lead\":\"${hex(b.soft_state.lead)}\",\"raftState\":\"${b.soft_state.raft_state.name()}\",\"applied\":${b.applied},\"progress\":{"
+    let i: u64 = 0
+    while i < s.progress.ids.len() {
+        if i > 0 { j.push(",") }
+        let pr = s.progress.vals[i]
+        j.push("\"${hex(s.progress.ids[i])}\":{\"match\":${pr.matched},\"next\":${pr.next},\"state\":\"${pr.state.name()}\"}")
+        i += 1
+    }
+    j.push("},\"leadtransferee\":\"${hex(b.lead_transferee)}\"}")
+    j
+}
+
+/// Whether a tracked node is a voter or a learner.
+@derive(Copy, Eq)
+pub enum ProgressType {
+    Peer
+    Learner
+}
+
+/// Calls `visitor` with the progress of every node the leader tracks, in
+/// ascending order of ID, without allocating. Port of etcd's
+/// `RawNode.WithProgress` (rawnode.go); the progress is lent, not copied, so
+/// unlike in etcd its inflight window is visible.
+pub fn RawNode.with_progress<S: Storage>(rn: RawNode<S>, visitor: (u64, ProgressType, tracker.Progress) -> ()) {
+    let i: u64 = 0
+    while i < rn.raft.trk.progress.ids.len() {
+        let typ: ProgressType = if rn.raft.trk.progress.vals[i].is_learner { .Learner } else { .Peer }
+        visitor(rn.raft.trk.progress.ids[i], typ, rn.raft.trk.progress.vals[i])
+        i += 1
+    }
+}

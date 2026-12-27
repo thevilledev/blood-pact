@@ -1,0 +1,104 @@
+/// Port of etcd-io/raft v3.7.0 read_only.go.
+namespace pact
+
+/// How a leader serves a linearizable read.
+@derive(Copy, Eq)
+pub enum ReadOnlyOption {
+    /// Confirm leadership with a quorum of heartbeat acknowledgements. Safe
+    /// under any clock behaviour. The default.
+    Safe
+    /// Rely on the leader lease. Faster, but wrong if clocks drift without
+    /// bound. Requires `check_quorum`.
+    LeaseBased
+}
+
+/// Tells the application that a read may be served once it has applied up to
+/// `index`. `request_ctx` is what the caller passed to `read_index`.
+@derive(Eq)
+pub struct ReadState {
+    pub index: u64
+    pub request_ctx: Vec<u8>
+}
+
+pub struct ReadIndexRequest {
+    pub req: pb.Message
+    pub index: u64
+}
+
+pub struct ReadOnly {
+    pub option: ReadOnlyOption
+    /// For each peer, the highest read position it has acknowledged.
+    pub acks: tracker.IdMap<u64> = tracker.IdMap.new()
+    /// Reads waiting for a quorum of acknowledgements, oldest first.
+    pub unconfirmed_reads: Vec<ReadIndexRequest> = []
+    /// How many reads have been confirmed so far. The position of a read is
+    /// this count plus its place in `unconfirmed_reads`.
+    pub confirmed_reads: u64 = 0
+}
+
+pub fn ReadOnly.new(option: ReadOnlyOption) -> ReadOnly { ReadOnly { option } }
+
+/// Records a read request made when the commit index was `commit_index`.
+pub fn ReadOnly.add_request(mut ro: ReadOnly, commit_index: u64, move req: pb.Message) {
+    ro.unconfirmed_reads.push(ReadIndexRequest { req: move req, index: commit_index })
+}
+
+/// Records that `from` acknowledged the heartbeat carrying `ctx`.
+///
+/// Departure from etcd: a context shorter than 8 bytes, or one naming a read
+/// position this leader never issued, is ignored. etcd panics on the former
+/// and would confirm reads early on the latter.
+pub fn ReadOnly.recv_ack(mut ro: ReadOnly, from: u64, ctx: [u8]) {
+    if ctx.len() < 8 { return }
+    let pos: u64 = 0
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        pos = pos * 256 + ctx[i].to_u64()
+    }
+    if pos > ro.confirmed_reads + ro.unconfirmed_reads.len() { return }
+    match ro.acks.position(from) {
+        .Some(p) => ro.acks.vals[p] = std.num.max(ro.acks.vals[p], pos),
+        .None => ro.acks.insert(from, pos),
+    }
+}
+
+/// Removes and returns the reads that a quorum has now acknowledged.
+pub fn ReadOnly.maybe_advance(mut ro: ReadOnly, c: quorum.JointConfig) -> Vec<ReadIndexRequest> {
+    let new_confirmed_reads = c.committed_index { id => ro.acked_index(id) }
+    if new_confirmed_reads <= ro.confirmed_reads { return [] }
+    let n = new_confirmed_reads - ro.confirmed_reads
+    let done: Vec<ReadIndexRequest> = []
+    let rest: Vec<ReadIndexRequest> = []
+    let i: u64 = 0
+    for rs in move std.mem.take(mut ro.unconfirmed_reads) {
+        if i < n { done.push(move rs) } else { rest.push(move rs) }
+        i += 1
+    }
+    ro.unconfirmed_reads = move rest
+    ro.confirmed_reads = new_confirmed_reads
+    done
+}
+
+priv fn ReadOnly.acked_index(ro: ReadOnly, id: u64) -> Option<u64> {
+    match ro.acks.position(id) {
+        .Some(p) => .Some(ro.acks.vals[p]),
+        .None => .None,
+    }
+}
+
+/// The context for the next heartbeat: the position of the newest
+/// unconfirmed read as 8 little-endian bytes, or nothing when no read is
+/// waiting.
+pub fn ReadOnly.heartbeat_ctx(ro: ReadOnly) -> Option<Vec<u8>> {
+    if ro.unconfirmed_reads.len() == 0 { return .None }
+    let pos = ro.confirmed_reads + ro.unconfirmed_reads.len()
+    let out: Vec<u8> = Vec.with_capacity(8)
+    let i: u64 = 0
+    while i < 8 {
+        out.push((pos % 256).to_u8())
+        pos = pos / 256
+        i += 1
+    }
+    .Some(out)
+}

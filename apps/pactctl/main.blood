@@ -1,0 +1,350 @@
+/// `pactctl`: see [[USAGE]], `docs/operations.md` and `docs/kv.md`.
+namespace pact.pactctl
+
+pub const EXIT_DONE: u8 = 0
+/// The answer is no: `get` found no key, `cas` found the comparison false.
+pub const EXIT_NO: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+/// Refused: the cluster answered, and nothing was done.
+pub const EXIT_REFUSED: u8 = 3
+/// No answer in time. Nothing was done.
+pub const EXIT_UNAVAILABLE: u8 = 4
+/// A write that may or may not have been carried out.
+pub const EXIT_UNKNOWN: u8 = 5
+
+priv fn out(text: str) needs { std.sys.Stdio } {
+    let line: str = "$text\n"
+    let bytes: [u8] = line
+    std.sys.Stdio.write_out(bytes) ?? ()
+}
+
+priv fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// `s` as a JSON string.
+pub fn json_str(s: str) -> str {
+    let o = std.text.Builder.new()
+    o.push_str("\"")
+    for b in std.bytes.of_str(s) {
+        if b == '"' { o.push_str("\\\"") }
+        else if b == '\\' { o.push_str("\\\\") }
+        else if b == '\n' { o.push_str("\\n") }
+        else if b == '\r' { o.push_str("\\r") }
+        else if b == '\t' { o.push_str("\\t") }
+        else if b < 0x20 {
+            let hex: str = "0123456789abcdef"
+            o.push_str("\\u00")
+            o.push_byte(hex.byte((b >> 4).to_u64()))
+            o.push_byte(hex.byte((b & 15).to_u64()))
+        }
+        else { o.push_byte(b) }
+    }
+    o.push_str("\"")
+    o.to_str()
+}
+
+priv fn json_bytes(b: [u8]) -> str { json_str(text(b)) }
+
+priv fn ids(list: [u64]) -> str {
+    let o = std.text.Builder.new()
+    for i in 0..list.len() {
+        if i > 0 { o.push_str(",") }
+        o.push_str("${list[i]}")
+    }
+    o.to_str()
+}
+
+priv fn code_name(c: pact.kv.Code) -> str {
+    match c {
+        .NotLeader => "not_leader",
+        .Unavailable => "unavailable",
+        .UnknownOutcome => "unknown_outcome",
+        .TimedOut => "timed_out",
+        .Invalid => "invalid",
+        .TooLarge => "too_large",
+        .SessionNotFound => "session_not_found",
+        .StaleSequence => "stale_sequence",
+        .Removed => "removed",
+        .StoreFull => "store_full",
+        .NotReady => "not_ready",
+    }
+}
+
+/// The exit code of a failure that is definite.
+priv fn failed_code(c: pact.kv.Code) -> u8 {
+    match c {
+        .NotLeader | .Unavailable | .TimedOut | .UnknownOutcome | .Removed => EXIT_UNAVAILABLE,
+        _ => EXIT_REFUSED,
+    }
+}
+
+priv fn header_json(h: pact.kv.Header) -> str {
+    "\"header\":{\"cluster_id\":${h.cluster},\"member_id\":${h.member},\"raft_term\":${h.term},\"revision\":${h.revision}}"
+}
+
+/// Reports an operation that did not end well. The exit code.
+priv fn report(a: Args, what: str, e: pact.kv.Ending) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Done(_) => EXIT_DONE,
+        .Failed(f) => {
+            if a.json { out("{\"ok\":false,\"outcome\":\"failed\",\"error\":\"${code_name(f.code)}\",\"message\":${json_str(f.message)}}") }
+            std.sys.Stdio.eprintln("pactctl: $what: not done: ${code_name(f.code)}: ${f.message}")
+            failed_code(f.code)
+        },
+        .Unknown(f) => {
+            if a.json { out("{\"ok\":false,\"outcome\":\"unknown\",\"error\":\"${code_name(f.code)}\",\"message\":${json_str(f.message)}}") }
+            std.sys.Stdio.eprintln("pactctl: $what: OUTCOME UNKNOWN: it may or may not have been carried out: ${code_name(f.code)}: ${f.message}")
+            EXIT_UNKNOWN
+        },
+    }
+}
+
+priv fn pair_json(p: pact.kv.Pair) -> str {
+    "{\"key\":${json_bytes(p.key)},\"value\":${json_bytes(p.value)},\"version\":${p.version},\"create_revision\":${p.create_revision},\"mod_revision\":${p.mod_revision}}"
+}
+
+priv fn members_text(ms: [pact.kv.MemberInfo]) -> str {
+    let o = std.text.Builder.new()
+    for m in ms {
+        let kind: str = if m.learner { "learner" } else { "voter" }
+        let client: str = if m.client.len() == 0 { "-" } else { m.client.clone() }
+        o.push_str("${m.id}\t$kind\tpeer=${m.peer}\tclient=$client\n")
+    }
+    let s: str = o.to_str()
+    s.trim_end()
+}
+
+priv fn members_json(ms: [pact.kv.MemberInfo]) -> str {
+    let o = std.text.Builder.new()
+    o.push_str("[")
+    for i in 0..ms.len() {
+        if i > 0 { o.push_str(",") }
+        o.push_str("{\"id\":${ms[i].id},\"peer_address\":${json_str(ms[i].peer)},\"client_address\":${json_str(ms[i].client)},\"learner\":${ms[i].learner}}")
+    }
+    o.push_str("]")
+    o.to_str()
+}
+
+priv fn info_text(endpoint: str, id: u64, i: pact.kv.Info, digest: bool) -> str {
+    let d: str = if digest { " digest=${i.digest}" } else { "" }
+    let removed: str = if i.removed { " REMOVED" } else { "" }
+    "$endpoint id=$id role=${i.role} leader=${i.leader} term=${i.term} applied=${i.applied} commit=${i.commit} last=${i.last} snapshot=${i.snapshot} keys=${i.keys} bytes=${i.bytes} sessions=${i.sessions} voters=${ids(i.voters)} learners=${ids(i.learners)} connections=${i.connections} boots=${i.boots} version=${i.version}$d$removed"
+}
+
+priv fn info_json(endpoint: str, id: u64, i: pact.kv.Info) -> str {
+    let o = std.text.Builder.new()
+    o.push_str("{\"endpoint\":${json_str(endpoint)},\"ok\":true,\"id\":$id,\"version\":${json_str(i.version)},\"role\":${json_str(i.role)},\"leader_id\":${i.leader},\"term\":${i.term},")
+    o.push_str("\"commit_index\":${i.commit},\"applied_index\":${i.applied},\"snapshot_index\":${i.snapshot},\"first_index\":${i.first},\"last_index\":${i.last},\"removed\":${i.removed},\"boots\":${i.boots},")
+    o.push_str("\"keys\":${i.keys},\"store_bytes\":${i.bytes},\"sessions\":${i.sessions},\"pending\":${i.pending},\"voters\":[${ids(i.voters)}],\"learners\":[${ids(i.learners)}],")
+    o.push_str("\"store_writes\":${i.store_writes},\"snapshots\":${i.snapshots},\"installs\":${i.installs},\"ticks_skipped\":${i.ticks_skipped},\"connections\":${i.connections},\"state_digest\":${json_str("${i.digest}")},\"progress\":[")
+    for k in 0..i.progress.len() {
+        if k > 0 { o.push_str(",") }
+        o.push_str("{\"id\":${i.progress[k].id},\"matched\":${i.progress[k].matched},\"learner\":${i.progress[k].learner},\"active\":${i.progress[k].active}}")
+    }
+    o.push_str("]}")
+    o.to_str()
+}
+
+/// What one endpoint says for itself, with no rules applied.
+priv fn ask(endpoint: str, call: pact.kv.Call, timeout_ms: u64) -> pact.kv.Heard
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let r = pact.kv.Remote.new(pact.kv.ClientOptions { endpoints: [endpoint.clone()], timeout_ms })
+    let h: pact.kv.Heard = r.attempt(endpoint, call, timeout_ms)
+    r.close()
+    h
+}
+
+/// `status` and `snapshot` go to every endpoint: each member answers for
+/// itself. Done if every endpoint answered.
+priv fn each(a: Args, digest: bool, snapshot: bool) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    let per: u64 = if a.timeout_ms / a.endpoints.len() < 500 { 500 } else { a.timeout_ms / a.endpoints.len() }
+    let lines: Vec<str> = []
+    let json: Vec<str> = []
+    let failed: u64 = 0
+    for e in a.endpoints {
+        let call: pact.kv.Call = if snapshot { .Snapshot } else { .Status { digest } }
+        let why: str = match ask(e, call, per) {
+            .Reply(reply) => match reply.fault {
+                .Some(f) => "${code_name(f.code)}: ${f.message}",
+                .None => match reply.body {
+                    .Status(i) => {
+                        lines.push(info_text(e, reply.header.member, i, digest))
+                        json.push(info_json(e, reply.header.member, i))
+                        ""
+                    },
+                    .Snapshot { index } => {
+                        lines.push("$e snapshot_index=$index")
+                        json.push("{\"endpoint\":${json_str(e)},\"ok\":true,\"snapshot_index\":$index}")
+                        ""
+                    },
+                    _ => "an answer of another kind",
+                },
+            },
+            .Unreached(w) => "unreachable: $w",
+            .Broken(w) => "no answer: $w",
+            .Nothing => "no answer",
+        }
+        if why.len() > 0 {
+            failed += 1
+            lines.push("$e UNAVAILABLE $why")
+            json.push("{\"endpoint\":${json_str(e)},\"ok\":false,\"message\":${json_str(why)}}")
+        }
+    }
+    if a.json {
+        let o = std.text.Builder.new()
+        o.push_str("{\"ok\":${failed == 0},\"members\":[")
+        for i in 0..json.len() {
+            if i > 0 { o.push_str(",") }
+            o.push_str(json[i])
+        }
+        o.push_str("]}")
+        out(o.to_str())
+    } else {
+        for l in lines { out(l) }
+    }
+    if failed == 0 { EXIT_DONE } else { EXIT_UNAVAILABLE }
+}
+
+/// Carries out the command. The exit code.
+priv fn run(a: Args) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    match a.command {
+        .Help => {
+            out(USAGE)
+            return EXIT_DONE
+        },
+        .Version => {
+            out("pactctl ${pact.kv.VERSION}")
+            return EXIT_DONE
+        },
+        .Status { digest } => return each(a, digest, false),
+        .Snapshot => return each(a, false, true),
+        _ => (),
+    }
+    let r = pact.kv.Remote.new(pact.kv.ClientOptions { endpoints: a.endpoints.clone(), timeout_ms: a.timeout_ms })
+    let code: u8 = operate(a, mut r)
+    r.end_session()
+    r.close()
+    code
+}
+
+priv fn operate(a: Args, mut r: pact.kv.Remote) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    match a.command {
+        .Get { key, serializable } => match r.call(.Get { key: std.bytes.of_str(key), serializable }) {
+            .Done(reply) => match reply.body {
+                .Get(.Some(p)) => {
+                    if a.json { out("{\"ok\":true,\"found\":true,${header_json(reply.header)},\"kv\":${pair_json(p)}}") }
+                    else { out(text(p.value)) }
+                    EXIT_DONE
+                },
+                _ => {
+                    if a.json { out("{\"ok\":true,\"found\":false,${header_json(reply.header)}}") }
+                    else { std.sys.Stdio.eprintln("pactctl: get: no such key") }
+                    EXIT_NO
+                },
+            },
+            other => report(a, "get", other),
+        },
+        .Put { key, value } => match r.call(.Put { session: 0, seq: 0, key: std.bytes.of_str(key), value: std.bytes.of_str(value) }) {
+            .Done(reply) => {
+                let version: u64 = match reply.body {
+                    .Put { version } => version,
+                    _ => 0,
+                }
+                if a.json { out("{\"ok\":true,${header_json(reply.header)},\"version\":$version}") }
+                else { out("OK version=$version revision=${reply.header.revision}") }
+                EXIT_DONE
+            },
+            other => report(a, "put", other),
+        },
+        .Del { key } => match r.call(.Delete { session: 0, seq: 0, key: std.bytes.of_str(key) }) {
+            .Done(reply) => {
+                let deleted: bool = reply.body is .Delete { deleted: true }
+                if a.json { out("{\"ok\":true,${header_json(reply.header)},\"deleted\":$deleted}") }
+                else { out("OK deleted=$deleted revision=${reply.header.revision}") }
+                EXIT_DONE
+            },
+            other => report(a, "del", other),
+        },
+        .Cas { key, value, compare, version, expect, revision, delete } => match r.call(.Cas {
+            session: 0, seq: 0, key: std.bytes.of_str(key), compare, version, expect: std.bytes.of_str(expect), revision, value: std.bytes.of_str(value), delete,
+        }) {
+            .Done(reply) => match reply.body {
+                .Cas { succeeded, version: now, revision: at } => {
+                    if a.json { out("{\"ok\":true,${header_json(reply.header)},\"succeeded\":$succeeded,\"version\":$now,\"mod_revision\":$at}") }
+                    else if succeeded { out("OK version=$now revision=${reply.header.revision}") }
+                    else { out("NO version=$now mod_revision=$at") }
+                    if succeeded { EXIT_DONE } else { EXIT_NO }
+                },
+                _ => EXIT_REFUSED,
+            },
+            other => report(a, "cas", other),
+        },
+        .Range { prefix, from, to, limit, keys_only, serializable } => match r.call(.Range {
+            start: std.bytes.of_str(from), end: std.bytes.of_str(to), prefix: std.bytes.of_str(prefix), limit, serializable, keys_only,
+        }) {
+            .Done(reply) => match reply.body {
+                .Range { pairs, more, next } => {
+                    if a.json {
+                        let o = std.text.Builder.new()
+                        o.push_str("{\"ok\":true,${header_json(reply.header)},\"kvs\":[")
+                        for i in 0..pairs.len() {
+                            if i > 0 { o.push_str(",") }
+                            o.push_str(pair_json(pairs[i]))
+                        }
+                        o.push_str("],\"more\":$more,\"next\":${json_bytes(next)}}")
+                        out(o.to_str())
+                    } else {
+                        for p in pairs {
+                            if keys_only { out(text(p.key)) } else { out("${text(p.key)}\t${text(p.value)}") }
+                        }
+                        if more { std.sys.Stdio.eprintln("pactctl: range: there is more; go on with --from ${text(next)}") }
+                    }
+                    EXIT_DONE
+                },
+                _ => EXIT_REFUSED,
+            },
+            other => report(a, "range", other),
+        },
+        .MemberList => members(a, mut r, "member list", .MemberList { serializable: false }),
+        .MemberAdd { id, peer, client } => members(a, mut r, "member add", .MemberAdd { id, peer: peer.clone(), client: client.clone() }),
+        .MemberPromote { id } => members(a, mut r, "member promote", .MemberPromote { id }),
+        .MemberRemove { id } => members(a, mut r, "member remove", .MemberRemove { id }),
+        .Transfer { id } => match r.call(.Transfer { target: id }) {
+            .Done(reply) => {
+                if a.json { out("{\"ok\":true,${header_json(reply.header)}}") } else { out("OK leader=$id") }
+                EXIT_DONE
+            },
+            other => report(a, "transfer-leader", other),
+        },
+        _ => EXIT_USAGE,
+    }
+}
+
+priv fn members(a: Args, mut r: pact.kv.Remote, what: str, move call: pact.kv.Call) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    match r.call(move call) {
+        .Done(reply) => match reply.body {
+            .Members(ms) => {
+                if a.json { out("{\"ok\":true,${header_json(reply.header)},\"members\":${members_json(ms)}}") }
+                else { out(members_text(ms)) }
+                EXIT_DONE
+            },
+            _ => EXIT_REFUSED,
+        },
+        other => report(a, what, other),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let env: str = std.sys.Env.var("PACTCTL_ENDPOINTS") ?? ""
+        match (try parse(std.os.args(), env)) {
+            .Ok(a) => run(a),
+            .Err(BadArgs { message }) => {
+                std.sys.Stdio.eprintln("pactctl: $message")
+                std.sys.Stdio.eprintln("try: pactctl --help")
+                EXIT_USAGE
+            },
+        }
+    }
+}

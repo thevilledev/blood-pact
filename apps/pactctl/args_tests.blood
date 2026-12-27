@@ -1,0 +1,84 @@
+namespace pact.pactctl
+
+priv fn bad(args: [str]) -> str {
+    match (try parse(args, "")) {
+        .Ok(_) => "",
+        .Err(BadArgs { message }) => message,
+    }
+}
+
+test "args: every command" {
+    let a = parse(["get", "k"], "")?
+    assert a.endpoints == ["127.0.0.1:2379"] && a.timeout_ms == 10_000 && !a.json
+    assert a.command is .Get { serializable: false, .. }
+    assert parse(["--json", "get", "k", "--serializable", "--timeout", "500"], "")?.command is .Get { serializable: true, .. }
+    let p = parse(["--endpoints", "a:1, b:2", "put", "k", "v"], "")?
+    assert p.endpoints == ["a:1", "b:2"]
+    match p.command {
+        .Put { key, value } => assert key == "k" && value == "v",
+        _ => assert false,
+    }
+    // The environment names the endpoints unless the command line does.
+    assert parse(["del", "k"], "h:9")?.endpoints == ["h:9"]
+    assert parse(["--endpoints=x:1", "del", "k"], "h:9")?.endpoints == ["x:1"]
+    match parse(["cas", "k", "new", "--version", "3"], "")?.command {
+        .Cas { key, value, compare, version, delete, .. } => assert key == "k" && value == "new" && compare == pact.kv.Test.Version && version == 3 && !delete,
+        _ => assert false,
+    }
+    match parse(["cas", "k", "new", "--value", "old"], "")?.command {
+        .Cas { compare, expect, .. } => assert compare == pact.kv.Test.Value && expect == "old",
+        _ => assert false,
+    }
+    match parse(["cas", "k", "--delete", "--mod-revision=17"], "")?.command {
+        .Cas { compare, revision, delete, value, .. } => assert compare == pact.kv.Test.ModRevision && revision == 17 && delete && value == "",
+        _ => assert false,
+    }
+    match parse(["range", "--prefix", "p/", "--from", "p/b", "--to", "p/x", "--limit", "5", "--keys-only", "--serializable"], "")?.command {
+        .Range { prefix, from, to, limit, keys_only, serializable } => assert prefix == "p/" && from == "p/b" && to == "p/x" && limit == 5 && keys_only && serializable,
+        _ => assert false,
+    }
+    assert parse(["status", "--digest"], "")?.command is .Status { digest: true }
+    assert parse(["member", "list"], "")?.command is .MemberList
+    match parse(["member", "add", "4", "h4:2380", "h4:2379"], "")?.command {
+        .MemberAdd { id, peer, client } => assert id == 4 && peer == "h4:2380" && client == "h4:2379",
+        _ => assert false,
+    }
+    assert parse(["member", "promote", "4"], "")?.command is .MemberPromote { id: 4 }
+    assert parse(["member", "remove", "2"], "")?.command is .MemberRemove { id: 2 }
+    assert parse(["transfer-leader", "3"], "")?.command is .Transfer { id: 3 }
+    assert parse(["snapshot"], "")?.command is .Snapshot
+    assert parse(["--version"], "")?.command is .Version
+    assert parse(["version"], "")?.command is .Version
+    assert parse([], "")?.command is .Help
+    assert parse(["put", "--help"], "")?.command is .Help
+    // A key that begins with a dash goes after `--`.
+    match parse(["put", "--", "-k", "--v"], "")?.command {
+        .Put { key, value } => assert key == "-k" && value == "--v",
+        _ => assert false,
+    }
+}
+
+test "args: what is refused, and why" {
+    assert bad(["frob"]) == "unknown command frob"
+    assert bad(["get"]) == "usage: pactctl get KEY [--serializable]"
+    assert bad(["put", "k"]) == "usage: pactctl put KEY VALUE"
+    assert bad(["put", "k", "v", "--serializable"]) == "put does not take --serializable"
+    assert bad(["get", "k", "--frob"]) == "unknown option --frob"
+    assert bad(["cas", "k", "v"]) == "cas needs exactly one of --version, --value and --mod-revision"
+    assert bad(["cas", "k", "v", "--version", "1", "--value", "x"]) == "cas needs exactly one of --version, --value and --mod-revision"
+    assert bad(["cas", "k", "v", "--version", "x"]) == "--version: 'x' is not a number"
+    assert bad(["--endpoints", "nowhere", "get", "k"]) == "--endpoints: 'nowhere' is not host:port"
+    assert bad(["--timeout", "0", "get", "k"]) == "--timeout must not be 0"
+    assert bad(["get", "k", "--timeout"]) == "--timeout needs a value"
+    assert bad(["member"]) == "usage: pactctl member list | add ID PEER CLIENT | promote ID | remove ID"
+    assert bad(["member", "add", "0", "h:1", "h:2"]) == "a member's id must not be 0"
+    assert bad(["member", "add", "4", "h", "h:2"]) == "PEER: 'h' is not host:port"
+    assert bad(["member", "frob"]) == "member frob: not list, add, promote or remove"
+    assert bad(["--json=yes", "get", "k"]) == "--json takes no value"
+}
+
+test "args: JSON strings are escaped" {
+    assert json_str("plain") == "\"plain\""
+    assert json_str("a\"b\\c\nd\te") == "\"a\\\"b\\\\c\\nd\\te\""
+    assert json_str("\x01") == "\"\\u0001\""
+}

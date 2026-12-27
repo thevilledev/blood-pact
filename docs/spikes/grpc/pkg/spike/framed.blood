@@ -1,0 +1,69 @@
+/// Fallback transport: `[u32 big-endian length][payload]` frames on a plain TCP stream. Works on
+/// live sockets (blocking) and on `std.sim.SimNet` (whose `recv`/`accept` answer `WouldBlock`
+/// instead of blocking, so the caller passes a `pause` that parks its fiber).
+namespace spike
+
+pub const FRAME_MAX: u64 = 16_777_216
+
+pub enum FrameError {
+    Closed
+    TooLarge { len: u64 }
+    Io { err: std.sys.IoError }
+}
+
+/// Write one frame.
+pub fn frame_send(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { FrameError } {
+    if payload.len() > FRAME_MAX { fail FrameError.TooLarge { len: payload.len() } }
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 4)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    try { std.sys.Net.send(fd, out.view_of())? } catch { err => fail FrameError.Io { err } }
+}
+
+/// Read until `buf` holds `want` bytes; `pause` runs whenever the socket has nothing yet.
+priv fn frame_fill(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64, pause: () -> ())
+    needs { std.sys.Net } fails { FrameError } {
+    while buf.len() < want {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, want - buf.len())
+        match got {
+            .Ok(n) => if n == 0 { fail FrameError.Closed },
+            .Err(err) => if err.kind is std.sys.IoKind.WouldBlock { pause() } else { fail FrameError.Io { err } },
+        }
+    }
+}
+
+/// Read one frame's payload. `buf` is scratch space owned by the caller's connection.
+pub fn frame_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, pause: () -> ()) -> Vec<u8>
+    needs { std.sys.Net } fails { FrameError } {
+    buf.clear()
+    frame_fill(fd, mut buf, 4, pause)?
+    let len: u64 = std.bytes.load_u32_be(buf.view_of(), 0).to_u64()
+    if len > FRAME_MAX { fail FrameError.TooLarge { len } }
+    buf.clear()
+    frame_fill(fd, mut buf, len, pause)?
+    std.slice.to_vec(buf.view_of())
+}
+
+/// Accept one peer (pausing while none is pending) and echo `"ack:" + payload` for every frame
+/// until the peer closes. Returns the number of frames served.
+pub fn framed_echo_server(listener: std.os.Fd, pause: () -> ()) -> u64 needs { std.sys.Net } {
+    let peer: std.os.Fd = loop {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+        match move got {
+            .Some(fd) => break fd,
+            .None => pause(),
+        }
+    }
+    defer std.sys.Net.close_quiet(move peer)
+    let buf = std.bytes.Bytes.new()
+    let served: u64 = 0
+    loop {
+        let frame: Vec<u8> = try { frame_recv(peer, mut buf, pause)? } catch { _ => break }
+        let reply: Vec<u8> = std.bytes.of_str("ack:")
+        reply.push_bytes(frame.view_of())
+        let sent: bool = try { frame_send(peer, reply.view_of())?; true } catch { _ => false }
+        if !sent { break }
+        served += 1
+    }
+    served
+}

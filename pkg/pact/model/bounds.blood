@@ -1,0 +1,78 @@
+/// The bounds the proofs are stated for, by name. A bound is a `Config`
+/// without a mutant: the tests explore each one and, for most, prove that
+/// the real core refines the model within it.
+namespace pact.model
+
+/// One election timeout at any node, in term 1. No proposals: a log holds at
+/// most the new leader's empty entry.
+pub fn one_timeout() -> Config { Config { max_term: 1, max_log: 1, max_timeouts: 1 } }
+
+/// Two election timeouts at any nodes, terms up to 2, logs of at most one
+/// entry. No proposals.
+pub fn two_timeouts_short_log() -> Config { Config { max_term: 2, max_log: 1, max_timeouts: 2 } }
+
+/// The main bound: two election timeouts at any nodes, terms up to 2, logs
+/// of at most two entries, one client value. A log is a leader's empty entry
+/// followed by the value or by the next leader's empty entry.
+pub fn two_elections() -> Config { Config { max_term: 2, max_log: 2, max_values: 1, max_timeouts: 2 } }
+
+/// `two_elections` cut to the runs in which node `first` times out, then
+/// node `second`. The nine such bounds together are `two_elections`: every
+/// run of it times out at most two nodes in some order.
+pub fn two_elections_by(first: u8, second: u8) -> Config { two_elections().with_schedule([first, second]) }
+
+/// Node 1 times out, then node 2; terms up to 2, logs of at most two
+/// entries, and an append carries one entry at most. No proposals. A leader
+/// then replicates an entry of an earlier term on its own, which is where
+/// the rule against committing such an entry by counting matters.
+pub fn one_entry_appends() -> Config {
+    Config { max_term: 2, max_log: 2, entries_per_msg: 1 }.with_schedule([1, 2])
+}
+
+/// `one_entry_appends` with one client value.
+pub fn one_entry_appends_with_value() -> Config {
+    Config { max_term: 2, max_log: 2, max_values: 1, entries_per_msg: 1 }.with_schedule([1, 2])
+}
+
+/// `two_elections` with one entry per append.
+pub fn two_elections_one_entry() -> Config {
+    Config { max_term: 2, max_log: 2, max_values: 1, max_timeouts: 2, entries_per_msg: 1 }
+}
+
+/// `one_timeout` on a network that may lose one message and deliver one
+/// message twice.
+pub fn lossy_election() -> Config { Config { max_term: 1, max_log: 1, max_timeouts: 1, max_drops: 1, max_dups: 1 } }
+
+/// Node 1 times out once and is proposed one value, on a network that may
+/// lose one message and deliver one message twice.
+pub fn lossy_replication() -> Config {
+    Config { max_term: 1, max_log: 2, max_values: 1, max_timeouts: 1, may_time_out: 1, max_drops: 1, max_dups: 1 }
+}
+
+/// `two_elections` on a network that may lose one message.
+pub fn two_elections_lossy() -> Config {
+    Config { max_term: 2, max_log: 2, max_values: 1, max_timeouts: 2, max_drops: 1 }
+}
+
+/// Three election timeouts at any nodes, terms up to 2, logs of at most
+/// `max_log` entries, no proposals: three-way races for one term, and a
+/// second election after one.
+pub fn three_timeouts(max_log: u8) -> Config { Config { max_term: 2, max_log, max_timeouts: 3 } }
+
+/// Three elections in a fixed order of nodes, terms up to 3, logs of at most
+/// two entries, no proposals.
+pub fn three_elections_by(first: u8, second: u8, third: u8) -> Config {
+    Config { max_term: 3, max_log: 2 }.with_schedule([first, second, third])
+}
+
+/// Only node 1 times out, once, and is proposed one value. Every run ends,
+/// and no two nodes compete: the bound for the liveness properties.
+pub fn single_candidate() -> Config {
+    Config { max_term: 1, max_log: 2, max_values: 1, max_timeouts: 1, may_time_out: 1 }
+}
+
+/// Only node 1 times out, once; no proposals; any message may be delivered
+/// again any number of times. The only bound with runs that never end.
+pub fn duplicates_forever() -> Config {
+    Config { max_term: 1, max_log: 1, max_timeouts: 1, may_time_out: 1, max_dups: UNLIMITED }
+}

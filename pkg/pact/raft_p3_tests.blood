@@ -1,0 +1,831 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 raft_test.go: the tests from
+// TestLeaderAppResp to TestCampaignWhileLeader, in file order.
+//
+// Where the Blood form differs from Go:
+//
+// - Go reads `sm.trk.Progress[2]` through a pointer. Here `pr2` is the
+//   position of node 2 in the progress map, and `sm.trk.progress.vals[pr2]`
+//   is the progress.
+// - Go discards the error of `sm.Step` and of the storage calls in most of
+//   these tests. None is expected, so the port writes `?` and a refused call
+//   fails the test.
+// - Where Go expects a panic the port traps, and a test cannot catch a trap:
+//   those parts are left out and named where they would have been.
+
+@derive(Copy)
+priv struct P3LeaderAppRespCase {
+    index: u64
+    reject: bool
+    // progress
+    wmatch: u64
+    wnext: u64
+    // message
+    wmsg_num: u64
+    windex: u64
+    wcommitted: u64
+}
+
+test "TestLeaderAppResp" {
+    // initial progress: match = 0; next = 3
+    let tests: Vec<P3LeaderAppRespCase> = [
+        // stale resp; no replies
+        P3LeaderAppRespCase { index: 3, reject: true, wmatch: 0, wnext: 3, wmsg_num: 0, windex: 0, wcommitted: 0 },
+        // denied resp; leader does not commit; decrease next and send probing msg
+        P3LeaderAppRespCase { index: 2, reject: true, wmatch: 0, wnext: 2, wmsg_num: 1, windex: 1, wcommitted: 0 },
+        // accept resp; leader commits; broadcast with commit index
+        P3LeaderAppRespCase { index: 2, reject: false, wmatch: 2, wnext: 4, wmsg_num: 2, windex: 2, wcommitted: 2 },
+        // Follower is StateProbing at 0, it sends MsgAppResp for 0 (which
+        // matches the pr.Match) so it is moved to StateReplicate and as many
+        // entries as possible are sent to it (1, 2, and 3). Correspondingly the
+        // Next is then 4 (an Entry at 4 does not exist, indicating the follower
+        // will be up to date should it process the emitted MsgApp).
+        P3LeaderAppRespCase { index: 0, reject: false, wmatch: 0, wnext: 4, wmsg_num: 1, windex: 0, wcommitted: 0 },
+    ]
+
+    for tt in tests {
+        // sm term is 1 after it becomes the leader.
+        // thus the last log term must be 1 to be committed.
+        let sm = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+        sm.raft_log = RaftLog.new(MemoryStorage { ents: index_terms(0, [0, 1, 1]) })
+        sm.become_candidate()
+        sm.become_leader()
+        let _ = sm.read_messages()
+        sm.step(pb.Message {
+            from: .Some(2)
+            kind: .Some(.MsgAppResp)
+            index: .Some(tt.index)
+            term: .Some(sm.term)
+            reject: .Some(tt.reject)
+            reject_hint: .Some(tt.index)
+        })?
+
+        let pr2 = progress_index(sm, 2)
+        assert sm.trk.progress.vals[pr2].matched == tt.wmatch
+        assert sm.trk.progress.vals[pr2].next == tt.wnext
+
+        let msgs = sm.read_messages()
+
+        assert msgs.len() == tt.wmsg_num
+        for msg in msgs {
+            assert msg.index() == tt.windex
+            assert msg.commit() == tt.wcommitted
+        }
+    }
+}
+
+// TestBcastBeat is when the leader receives a heartbeat tick, it should
+// send a MsgHeartbeat with m.Index = 0, m.LogTerm=0 and empty entries.
+test "TestBcastBeat" {
+    let offset: u64 = 1000
+    // make a state machine with log.offset = 1000
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            index: .Some(offset)
+            term: .Some(1)
+            conf_state: .Some(pb.ConfState { voters: [1, 2, 3] })
+        })
+    }
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(s)?
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    sm.term = 1
+
+    sm.become_candidate()
+    sm.become_leader()
+    for i in 0..10u64 {
+        must_append_entry(mut sm, [pb.Entry { index: .Some(i + 1) }])
+    }
+    sm.advance_messages_after_append()
+
+    let pr2 = progress_index(sm, 2)
+    let pr3 = progress_index(sm, 3)
+    // slow follower
+    sm.trk.progress.vals[pr2].matched = 5
+    sm.trk.progress.vals[pr2].next = 6
+    // normal follower
+    sm.trk.progress.vals[pr3].matched = sm.raft_log.last_index()
+    sm.trk.progress.vals[pr3].next = sm.raft_log.last_index() + 1
+
+    sm.step(pb.Message { kind: .Some(.MsgBeat) })?
+    let msgs = sm.read_messages()
+    assert msgs.len() == 2
+
+    let want_commit_map: Map<u64, u64> = Map.new()
+    want_commit_map.insert(2, std.num.min(sm.raft_log.committed, sm.trk.progress.vals[pr2].matched))
+    want_commit_map.insert(3, std.num.min(sm.raft_log.committed, sm.trk.progress.vals[pr3].matched))
+    for m in msgs {
+        assert m.kind() is .MsgHeartbeat
+        assert m.index() == 0
+        assert m.log_term() == 0
+
+        // Go looks the receiver up and then deletes it; `remove` does both.
+        let commit = want_commit_map.remove(m.to())
+        assert commit is .Some(_)
+        assert (commit ?? 0) == m.commit()
+
+        assert m.entries.len() == 0
+    }
+}
+
+@derive(Copy)
+priv struct P3RecvMsgBeatCase {
+    state: StateType
+    wmsg: u64
+}
+
+// TestRecvMsgBeat tests the output of the state machine when receiving MsgBeat
+test "TestRecvMsgBeat" {
+    let tests: Vec<P3RecvMsgBeatCase> = [
+        P3RecvMsgBeatCase { state: .Leader, wmsg: 2 },
+        // candidate and follower should ignore MsgBeat
+        P3RecvMsgBeatCase { state: .Candidate, wmsg: 0 },
+        P3RecvMsgBeatCase { state: .Follower, wmsg: 0 },
+    ]
+
+    for tt in tests {
+        let sm = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+        sm.raft_log = RaftLog.new(MemoryStorage { ents: index_terms(0, [0, 1, 1]) })
+        sm.term = 1
+        // Go also sets `sm.step` to the state's step function. The port
+        // dispatches on `state`, so setting the state is all there is to do.
+        sm.state = tt.state
+        sm.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgBeat) })?
+
+        let msgs = sm.read_messages()
+        assert msgs.len() == tt.wmsg
+        for m in msgs {
+            assert m.kind() is .MsgHeartbeat
+        }
+    }
+}
+
+@derive(Copy)
+priv struct P3LeaderIncreaseNextCase {
+    // progress
+    state: tracker.StateType
+    next: u64
+
+    wnext: u64
+}
+
+test "TestLeaderIncreaseNext" {
+    let previous_ents = index_terms(1, [1, 2, 3])
+    let tests: Vec<P3LeaderIncreaseNextCase> = [
+        // state replicate, optimistically increase next
+        // previous entries + noop entry + propose + 1
+        P3LeaderIncreaseNextCase { state: .StateReplicate, next: 2, wnext: previous_ents.len() + 1 + 1 + 1 },
+        // state probe, not optimistically increase next
+        P3LeaderIncreaseNextCase { state: .StateProbe, next: 2, wnext: 2 },
+    ]
+
+    for tt in tests {
+        let sm = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+        let _ = sm.raft_log.append(mut sm.logger, previous_ents)
+        sm.become_candidate()
+        sm.become_leader()
+        let pr2 = progress_index(sm, 2)
+        sm.trk.progress.vals[pr2].state = tt.state
+        sm.trk.progress.vals[pr2].next = tt.next
+        sm.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }] })?
+
+        assert sm.trk.progress.vals[pr2].next == tt.wnext
+    }
+}
+
+test "TestSendAppendForProgressProbe" {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    r.become_candidate()
+    r.become_leader()
+    let _ = r.read_messages()
+    let pr2 = progress_index(r, 2)
+    r.trk.progress.vals[pr2].become_probe()
+
+    // each round is a heartbeat
+    for i in 0..3u64 {
+        if i == 0 {
+            // we expect that raft will only send out one msgAPP on the first
+            // loop. After that, the follower is paused until a heartbeat response is
+            // received.
+            must_append_entry(mut r, [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }])
+            r.send_append(2)
+            let msg = r.read_messages()
+            assert msg.len() == 1
+            assert msg[0].index() == 0
+        }
+
+        assert r.trk.progress.vals[pr2].msg_app_flow_paused
+        for _ in 0..10u64 {
+            must_append_entry(mut r, [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }])
+            r.send_append(2)
+            assert r.read_messages().len() == 0
+        }
+
+        // do a heartbeat
+        for _ in 0..r.heartbeat_timeout {
+            r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgBeat) })?
+        }
+        assert r.trk.progress.vals[pr2].msg_app_flow_paused
+
+        // consume the heartbeat
+        let msg = r.read_messages()
+        assert msg.len() == 1
+        assert msg[0].kind() is .MsgHeartbeat
+    }
+
+    // a heartbeat response will allow another message to be sent
+    r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgHeartbeatResp) })?
+    let msg = r.read_messages()
+    assert msg.len() == 1
+    assert msg[0].index() == 0
+    assert r.trk.progress.vals[pr2].msg_app_flow_paused
+}
+
+test "TestSendAppendForProgressReplicate" {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    r.become_candidate()
+    r.become_leader()
+    let _ = r.read_messages()
+    let pr2 = progress_index(r, 2)
+    r.trk.progress.vals[pr2].become_replicate()
+
+    for _ in 0..10u64 {
+        must_append_entry(mut r, [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }])
+        r.send_append(2)
+        let msgs = r.read_messages()
+        assert msgs.len() == 1
+    }
+}
+
+test "TestSendAppendForProgressSnapshot" {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    r.become_candidate()
+    r.become_leader()
+    let _ = r.read_messages()
+    let pr2 = progress_index(r, 2)
+    r.trk.progress.vals[pr2].become_snapshot(10)
+
+    for _ in 0..10u64 {
+        must_append_entry(mut r, [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }])
+        r.send_append(2)
+        let msgs = r.read_messages()
+        assert msgs.len() == 0
+    }
+}
+
+test "TestRecvMsgUnreachable" {
+    let previous_ents = index_terms(1, [1, 2, 3])
+    let s = new_test_memory_storage([with_peers([1, 2])])
+    s.append(previous_ents)
+    let r = new_test_raft(1, 10, 1, move s)?
+    r.become_candidate()
+    r.become_leader()
+    let _ = r.read_messages()
+    // set node 2 to state replicate
+    let pr2 = progress_index(r, 2)
+    r.trk.progress.vals[pr2].matched = 3
+    r.trk.progress.vals[pr2].become_replicate()
+    r.trk.progress.vals[pr2].next = 6
+
+    r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgUnreachable) })?
+
+    assert r.trk.progress.vals[pr2].state is .StateProbe
+    let wnext = r.trk.progress.vals[pr2].matched + 1
+    assert r.trk.progress.vals[pr2].next == wnext
+}
+
+test "TestRestore" {
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1, 2, 3] })
+        })
+    }
+
+    let storage = new_test_memory_storage([with_peers([1, 2])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    assert sm.restore(s)
+
+    assert sm.raft_log.last_index() == s.index()
+    assert sm.raft_log.term(s.index())? == s.term()
+    assert sm.trk.voter_nodes() == s.conf_state().voters
+
+    assert !sm.restore(s)
+    // Go reads the timeout on every round, so the port does too.
+    let i: u64 = 0
+    while i < sm.randomized_election_timeout {
+        sm.tick()
+        i += 1
+    }
+    assert sm.state is .Follower
+}
+
+// TestRestoreWithLearner restores a snapshot which contains learners.
+test "TestRestoreWithLearner" {
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1, 2], learners: [3] })
+        })
+    }
+
+    let storage = new_test_memory_storage([with_peers([1, 2]), with_learners([3])])
+    let sm = new_test_learner_raft(3, 8, 2, move storage)?
+    assert sm.restore(s)
+
+    assert sm.raft_log.last_index() == s.index()
+    assert sm.raft_log.term(s.index())? == s.term()
+
+    let sg = sm.trk.voter_nodes()
+    assert sg.len() == s.conf_state().voters.len()
+
+    let lns = sm.trk.learner_nodes()
+    assert lns.len() == s.conf_state().learners.len()
+
+    for n in s.conf_state().voters {
+        assert !sm.trk.progress.vals[progress_index(sm, n)].is_learner
+    }
+    for n in s.conf_state().learners {
+        assert sm.trk.progress.vals[progress_index(sm, n)].is_learner
+    }
+
+    assert !sm.restore(s)
+}
+
+// TestRestoreWithVotersOutgoing tests if outgoing voter can receive and apply snapshot correctly.
+test "TestRestoreWithVotersOutgoing" {
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [2, 3, 4], voters_outgoing: [1, 2, 3] })
+        })
+    }
+
+    let storage = new_test_memory_storage([with_peers([1, 2])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    assert sm.restore(s)
+
+    assert sm.raft_log.last_index() == s.index()
+    assert sm.raft_log.term(s.index())? == s.term()
+
+    let sg = sm.trk.voter_nodes()
+    assert sg == [1, 2, 3, 4]
+
+    assert !sm.restore(s)
+
+    // It should not campaign before actually applying data.
+    // Go reads the timeout on every round, so the port does too.
+    let i: u64 = 0
+    while i < sm.randomized_election_timeout {
+        sm.tick()
+        i += 1
+    }
+    assert sm.state is .Follower
+}
+
+// TestRestoreVoterToLearner verifies that a normal peer can be downgraded to a
+// learner through a snapshot. At the time of writing, we don't allow
+// configuration changes to do this directly, but note that the snapshot may
+// compress multiple changes to the configuration into one: the voter could have
+// been removed, then readded as a learner and the snapshot reflects both
+// changes. In that case, a voter receives a snapshot telling it that it is now
+// a learner. In fact, the node has to accept that snapshot, or it is
+// permanently cut off from the Raft log.
+test "TestRestoreVoterToLearner" {
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1, 2], learners: [3] })
+        })
+    }
+
+    let storage = new_test_memory_storage([with_peers([1, 2, 3])])
+    let sm = new_test_raft(3, 10, 1, move storage)?
+
+    assert !sm.is_learner
+    assert sm.restore(s)
+}
+
+// TestRestoreLearnerPromotion checks that a learner can become to a follower after
+// restoring snapshot.
+test "TestRestoreLearnerPromotion" {
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1, 2, 3] })
+        })
+    }
+
+    let storage = new_test_memory_storage([with_peers([1, 2]), with_learners([3])])
+    let sm = new_test_learner_raft(3, 10, 1, move storage)?
+
+    assert sm.is_learner
+    assert sm.restore(s)
+    assert !sm.is_learner
+}
+
+// TestLearnerReceiveSnapshot tests that a learner can receive a snpahost from leader
+test "TestLearnerReceiveSnapshot" {
+    // restore the state machine from a snapshot so it has a compacted log and a snapshot
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1], learners: [2] })
+        })
+    }
+
+    let store = new_test_memory_storage([with_peers([1]), with_learners([2])])
+    let n1 = new_test_learner_raft(1, 10, 1, move store)?
+    let n2 = new_test_learner_raft(2, 10, 1, new_test_memory_storage([with_peers([1]), with_learners([2])]))?
+
+    let _ = n1.restore(s)
+    // Go's `store` is the storage the node reads: `n1.raft_log.storage`.
+    let .Some(snap) = n1.raft_log.next_unstable_snapshot() else {
+        fatal("no unstable snapshot")
+        return
+    }
+    n1.raft_log.storage.apply_snapshot(snap)?
+    n1.applied_snap(snap)
+
+    // The nodes move into the network: Go's `n1` and `n2` are
+    // `nt.peers[1].raft` and `nt.peers[2].raft` from here on.
+    let nt = new_network([.Raft(move n1), .Raft(move n2)])?
+
+    let election_timeout = nt.peers[1].raft.election_timeout
+    set_randomized_election_timeout(mut nt.peers[1].raft, election_timeout)
+    for _ in 0..election_timeout {
+        nt.peers[1].raft.tick()
+    }
+
+    nt.send([pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgBeat) }])
+
+    assert nt.peers[2].raft.raft_log.committed == nt.peers[1].raft.raft_log.committed
+}
+
+test "TestRestoreIgnoreSnapshot" {
+    let previous_ents = index_terms(1, [1, 1, 1])
+    let commit: u64 = 1
+    let storage = new_test_memory_storage([with_peers([1, 2])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    let _ = sm.raft_log.append(mut sm.logger, previous_ents)
+    sm.raft_log.commit_to(commit)
+
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            index: .Some(commit)
+            term: .Some(1)
+            conf_state: .Some(pb.ConfState { voters: [1, 2] })
+        })
+    }
+
+    // ignore snapshot
+    assert !sm.restore(s)
+    assert sm.raft_log.committed == commit
+
+    // ignore snapshot and fast forward commit
+    // Go's `s.Metadata.Index = new(commit + 1)`: the same snapshot, one
+    // index further.
+    let s2 = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            index: .Some(commit + 1)
+            term: .Some(1)
+            conf_state: .Some(pb.ConfState { voters: [1, 2] })
+        })
+    }
+    assert !sm.restore(s2)
+    assert sm.raft_log.committed == commit + 1
+}
+
+test "TestProvideSnap" {
+    // restore the state machine from a snapshot so it has a compacted log and a snapshot
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1, 2] })
+        })
+    }
+    let storage = new_test_memory_storage([with_peers([1])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    let _ = sm.restore(s)
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    // force set the next of node 2, so that node 2 needs a snapshot
+    let pr2 = progress_index(sm, 2)
+    sm.trk.progress.vals[pr2].next = sm.raft_log.first_index()
+    sm.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgAppResp), index: .Some(sm.trk.progress.vals[pr2].next - 1), reject: .Some(true) })?
+
+    let msgs = sm.read_messages()
+    assert msgs.len() == 1
+    assert msgs[0].kind() is .MsgSnap
+}
+
+test "TestIgnoreProvidingSnap" {
+    // restore the state machine from a snapshot so it has a compacted log and a snapshot
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1, 2] })
+        })
+    }
+    let storage = new_test_memory_storage([with_peers([1])])
+    let sm = new_test_raft(1, 10, 1, move storage)?
+    let _ = sm.restore(s)
+
+    sm.become_candidate()
+    sm.become_leader()
+
+    // force set the next of node 2, so that node 2 needs a snapshot
+    // change node 2 to be inactive, expect node 1 ignore sending snapshot to 2
+    let pr2 = progress_index(sm, 2)
+    sm.trk.progress.vals[pr2].next = sm.raft_log.first_index() - 1
+    sm.trk.progress.vals[pr2].recent_active = false
+
+    sm.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry { data: .Some(std.bytes.of_str("somedata")) }] })?
+
+    let msgs = sm.read_messages()
+    assert msgs.len() == 0
+}
+
+test "TestRestoreFromSnapMsg" {
+    let s = pb.Snapshot {
+        metadata: .Some(pb.SnapshotMetadata {
+            // magic number
+            index: .Some(11)
+            // magic number
+            term: .Some(11)
+            conf_state: .Some(pb.ConfState { voters: [1, 2] })
+        })
+    }
+    let m = pb.Message { kind: .Some(.MsgSnap), from: .Some(1), term: .Some(2), snapshot: .Some(move s) }
+
+    let sm = new_test_raft(2, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    sm.step(move m)?
+
+    assert sm.lead == 1
+    // TODO(bdarnell): what should this test?
+}
+
+test "TestSlowNodeRestore" {
+    let nt = new_network([.Nil, .Nil, .Nil])?
+    nt.send([pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgHup) }])
+
+    nt.isolate(3)
+    for _ in 0..=100u64 {
+        nt.send([pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry {}] }])
+    }
+    // Go's `lead` is `nt.peers[1].raft`, and `nt.storage[1]` is its
+    // `raft_log.storage`.
+    let _ = next_ents(mut nt.peers[1].raft)
+    let applied = nt.peers[1].raft.raft_log.applied
+    let voters = nt.peers[1].raft.trk.voter_nodes()
+    let _ = nt.peers[1].raft.raft_log.storage.create_snapshot(applied, .Some(pb.ConfState { voters: move voters }), .None)?
+    nt.peers[1].raft.raft_log.storage.compact(applied)?
+
+    nt.recover()
+    // send heartbeats so that the leader can learn everyone is active.
+    // node 3 will only be considered as active when node 1 receives a reply from it.
+    let pr3 = progress_index(nt.peers[1].raft, 3)
+    while true {
+        nt.send([pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgBeat) }])
+        if nt.peers[1].raft.trk.progress.vals[pr3].recent_active { break }
+    }
+
+    // trigger a snapshot
+    nt.send([pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry {}] }])
+
+    // Go's `follower` is `nt.peers[3].raft`.
+
+    // trigger a commit
+    nt.send([pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry {}] }])
+    assert nt.peers[3].raft.raft_log.committed == nt.peers[1].raft.raft_log.committed
+}
+
+// TestStepConfig tests that when raft step msgProp in EntryConfChange type,
+// it appends the entry to log and sets pendingConf to be true.
+test "TestStepConfig" {
+    // a raft that cannot make progress
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    r.become_candidate()
+    r.become_leader()
+    let index = r.raft_log.last_index()
+    r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry { kind: .Some(.EntryConfChange) }] })?
+    assert r.raft_log.last_index() == index + 1
+    assert r.pending_conf_index == index + 1
+}
+
+// TestStepIgnoreConfig tests that if raft step the second msgProp in
+// EntryConfChange type when the first one is uncommitted, the node will set
+// the proposal to noop and keep its original state.
+test "TestStepIgnoreConfig" {
+    // a raft that cannot make progress
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    r.become_candidate()
+    r.become_leader()
+    r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry { kind: .Some(.EntryConfChange) }] })?
+    let index = r.raft_log.last_index()
+    let pending_conf_index = r.pending_conf_index
+    r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry { kind: .Some(.EntryConfChange) }] })?
+    let wents: Vec<pb.Entry> = [pb.Entry { kind: .Some(.EntryNormal), term: .Some(1), index: .Some(3) }]
+    let ents = r.raft_log.entries(index + 1, NO_LIMIT)?
+    assert ents == wents
+    assert r.pending_conf_index == pending_conf_index
+}
+
+@derive(Copy)
+priv struct P3NewLeaderPendingConfigCase {
+    add_entry: bool
+    wpending_index: u64
+}
+
+// TestNewLeaderPendingConfig tests that new leader sets its pendingConfigIndex
+// based on uncommitted entries.
+test "TestNewLeaderPendingConfig" {
+    let tests: Vec<P3NewLeaderPendingConfigCase> = [
+        P3NewLeaderPendingConfigCase { add_entry: false, wpending_index: 0 },
+        P3NewLeaderPendingConfigCase { add_entry: true, wpending_index: 1 },
+    ]
+    for tt in tests {
+        let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+        if tt.add_entry {
+            must_append_entry(mut r, [pb.Entry { kind: .Some(.EntryNormal) }])
+        }
+        r.become_candidate()
+        r.become_leader()
+        assert r.pending_conf_index == tt.wpending_index
+    }
+}
+
+// TestAddNode tests that addNode could update nodes correctly.
+test "TestAddNode" {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1])]))?
+    let _ = r.apply_conf_change(pb.ConfChange { node_id: .Some(2), kind: .Some(.ConfChangeAddNode) }.as_v2())
+    let nodes = r.trk.voter_nodes()
+    assert nodes == [1, 2]
+}
+
+// TestAddLearner tests that addLearner could update nodes correctly.
+test "TestAddLearner" {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1])]))?
+    // Add new learner peer.
+    let _ = r.apply_conf_change(pb.ConfChange { node_id: .Some(2), kind: .Some(.ConfChangeAddLearnerNode) }.as_v2())
+    assert !r.is_learner
+    let nodes = r.trk.learner_nodes()
+    assert nodes == [2]
+    assert r.trk.progress.vals[progress_index(r, 2)].is_learner
+
+    // Promote peer to voter.
+    let _ = r.apply_conf_change(pb.ConfChange { node_id: .Some(2), kind: .Some(.ConfChangeAddNode) }.as_v2())
+    assert !r.trk.progress.vals[progress_index(r, 2)].is_learner
+
+    // Demote r.
+    let _ = r.apply_conf_change(pb.ConfChange { node_id: .Some(1), kind: .Some(.ConfChangeAddLearnerNode) }.as_v2())
+    assert r.trk.progress.vals[progress_index(r, 1)].is_learner
+    assert r.is_learner
+
+    // Promote r again.
+    let _ = r.apply_conf_change(pb.ConfChange { node_id: .Some(1), kind: .Some(.ConfChangeAddNode) }.as_v2())
+    assert !r.trk.progress.vals[progress_index(r, 1)].is_learner
+    assert !r.is_learner
+}
+
+// TestAddNodeCheckQuorum tests that addNode does not trigger a leader election
+// immediately when checkQuorum is set.
+test "TestAddNodeCheckQuorum" {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1])]))?
+    r.check_quorum = true
+
+    r.become_candidate()
+    r.become_leader()
+
+    for _ in 0..r.election_timeout - 1 {
+        r.tick()
+    }
+
+    let _ = r.apply_conf_change(pb.ConfChange { node_id: .Some(2), kind: .Some(.ConfChangeAddNode) }.as_v2())
+
+    // This tick will reach electionTimeout, which triggers a quorum check.
+    r.tick()
+
+    // Node 1 should still be the leader after a single tick.
+    assert r.state is .Leader
+
+    // After another electionTimeout ticks without hearing from node 2,
+    // node 1 should step down.
+    for _ in 0..r.election_timeout {
+        r.tick()
+    }
+
+    assert r.state is .Follower
+}
+
+// TestRemoveNode tests that removeNode could update nodes and
+// removed list correctly.
+test "TestRemoveNode" {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2])]))?
+    let _ = r.apply_conf_change(pb.ConfChange { node_id: .Some(2), kind: .Some(.ConfChangeRemoveNode) }.as_v2())
+    let w: Vec<u64> = [1]
+    assert r.trk.voter_nodes() == w
+
+    // Skipped: removing the remaining voter (node 1), which panics in Go.
+}
+
+// TestRemoveLearner tests that removeNode could update nodes and
+// removed list correctly.
+test "TestRemoveLearner" {
+    let r = new_test_learner_raft(1, 10, 1, new_test_memory_storage([with_peers([1]), with_learners([2])]))?
+    let _ = r.apply_conf_change(pb.ConfChange { node_id: .Some(2), kind: .Some(.ConfChangeRemoveNode) }.as_v2())
+    let w: Vec<u64> = [1]
+    assert r.trk.voter_nodes() == w
+
+    // Go's `w = nil`.
+    w = []
+    assert r.trk.learner_nodes() == w
+
+    // Skipped: removing the remaining voter (node 1), which panics in Go.
+}
+
+priv struct P3PromotableCase {
+    peers: Vec<u64>
+    wp: bool
+}
+
+test "TestPromotable" {
+    let id: u64 = 1
+    let tests: Vec<P3PromotableCase> = [
+        P3PromotableCase { peers: [1], wp: true },
+        P3PromotableCase { peers: [1, 2, 3], wp: true },
+        P3PromotableCase { peers: [], wp: false },
+        P3PromotableCase { peers: [2, 3], wp: false },
+    ]
+    for tt in tests {
+        let r = new_test_raft(id, 5, 1, new_test_memory_storage([with_peers(tt.peers)]))?
+        assert r.promotable() == tt.wp
+    }
+}
+
+priv struct P3RaftNodesCase {
+    ids: Vec<u64>
+    wids: Vec<u64>
+}
+
+test "TestRaftNodes" {
+    let tests: Vec<P3RaftNodesCase> = [
+        P3RaftNodesCase { ids: [1, 2, 3], wids: [1, 2, 3] },
+        P3RaftNodesCase { ids: [3, 2, 1], wids: [1, 2, 3] },
+    ]
+    for tt in tests {
+        let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers(tt.ids)]))?
+        assert r.trk.voter_nodes() == tt.wids
+    }
+}
+
+test "TestCampaignWhileLeader" {
+    p3_test_campaign_while_leader(false)?
+}
+
+/// Go's `testCampaignWhileLeader`, which TestPreCampaignWhileLeader (in the
+/// next part of raft_test.go) shares.
+priv fn p3_test_campaign_while_leader(pre_vote: bool) fails { ConfigError, StepError } {
+    let cfg = new_test_config(1, 5, 1)
+    cfg.pre_vote = pre_vote
+    let r = Raft.new(cfg, new_test_memory_storage([with_peers([1])]))?
+    assert r.state is .Follower
+    // We don't call campaign() directly because it comes after the check
+    // for our current state.
+    r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgHup) })?
+    r.advance_messages_after_append()
+    assert r.state is .Leader
+
+    let term = r.term
+    r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgHup) })?
+    r.advance_messages_after_append()
+    assert r.state is .Leader
+    assert r.term == term
+}

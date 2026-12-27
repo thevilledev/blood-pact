@@ -1,0 +1,60 @@
+namespace toy
+
+// Question 4: fail-first mutation gates.
+
+priv fn explore_verdict(m: ElModel) -> verify.Proof<ElAct> {
+    verify.spec<ElModel, ElState, ElAct>(m).try_explore(.{ name: "election" }).verdict
+}
+
+priv fn conform_verdict(bug: bool) -> verify.Proof<ElAct> needs { std.test.Asserts } {
+    let sp = verify.spec<ElModel, ElState, ElAct>(ElModel { max_term: 1 })
+    let space = sp.explore(.{ name: "election" })
+    let sut: ConformSut = ConformSut { c: Cluster.new(true, bug), max_term: 1, bug, resets: 0, applies: 0 }
+    sp.try_conform(space, mut sut, .{ name: "election" })
+}
+
+test "q4 planted bugs are caught by the gate" {
+    // Mutant of the model, pinned to the exact invariant it must trip.
+    let double_vote = verify.breaks(
+        "model:double_vote",
+        explore_verdict(ElModel { max_term: 1, bug_double_vote: true }),
+        op: .Some("election"),
+        kind: .Some(verify.FailureKind.Custom("two-leaders-one-term")),
+    )
+    // Needs max_term >= 2 to be visible at all.
+    let stale_grant = verify.breaks("model:stale_grant", explore_verdict(ElModel { max_term: 2, bug_stale_grant: true }), .{})
+    // Mutant of the implementation, caught by conformance.
+    let impl_bug = verify.breaks("impl:double_vote", conform_verdict(true), kind: .Some(verify.FailureKind.ConformDrift))
+    dbg(double_vote.render())
+    dbg(stale_grant.render())
+    dbg(impl_bug.render())
+    double_vote.assert_caught()
+    verify.assert_all_break([double_vote, stale_grant, impl_bug])
+}
+
+test "q4 what survivors and wrong failures look like as values" {
+    // Same stale-grant bug, but max_term = 1 is too small a bound for it to matter.
+    let survived = verify.breaks("model:stale_grant@T=1", explore_verdict(ElModel { max_term: 1, bug_stale_grant: true }), .{})
+    dbg(survived.render())
+    assert survived is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Proved, .. }
+    // A bounded walk is never a catch either.
+    let bounded: verify.Proof<ElAct> = verify.spec<ElModel, ElState, ElAct>(ElModel { max_term: 2, bug_stale_grant: true })
+        .try_explore(.{ name: "election", max_states: .Some(100) }).verdict
+    let cut = verify.breaks("model:stale_grant@100 states", bounded, .{})
+    dbg(cut.render())
+    assert cut is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Bounded, .. }
+    // Caught, but not the failure we pinned.
+    let wrong = verify.breaks("model:double_vote", explore_verdict(ElModel { max_term: 1, bug_double_vote: true }), kind: .Some(verify.FailureKind.Deadlock))
+    dbg(wrong.render())
+    assert wrong is verify.BreakVerdict.WrongFailure { .. }
+    assert verify.all_break([survived]) is .Err(_)
+}
+
+/// Deliberately red: this is what an uncaught mutant looks like in `blood test` output.
+@tag("demo_fail")
+test "q4 DEMO uncaught mutant fails the gate" {
+    verify.assert_all_break([
+        verify.breaks("model:double_vote", explore_verdict(ElModel { max_term: 1, bug_double_vote: true }), .{}),
+        verify.breaks("model:stale_grant@T=1", explore_verdict(ElModel { max_term: 1, bug_stale_grant: true }), .{}),
+    ])
+}

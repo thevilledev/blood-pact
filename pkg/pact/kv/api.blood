@@ -1,0 +1,204 @@
+/// The client API as values: what a client asks ([[Call]]) and what a
+/// server answers ([[Reply]]). The gRPC messages of `proto/pact/v1/kv.proto`
+/// are these, field for field; the request handling and the client logic
+/// are written against these types and know nothing of gRPC.
+namespace pact.kv
+
+/// The version `pactd --version` and the status call report.
+pub const VERSION: str = "0.1.0"
+
+/// One request to a server.
+@derive(Eq)
+pub enum Call {
+    OpenSession
+    CloseSession { session: u64 }
+    Get { key: Vec<u8>, serializable: bool }
+    Put { session: u64, seq: u64, key: Vec<u8>, value: Vec<u8> }
+    Delete { session: u64, seq: u64, key: Vec<u8> }
+    Cas { session: u64, seq: u64, key: Vec<u8>, compare: Test, version: u64, expect: Vec<u8>, revision: u64, value: Vec<u8>, delete: bool }
+    Range { start: Vec<u8>, end: Vec<u8>, prefix: Vec<u8>, limit: u64, serializable: bool, keys_only: bool }
+    /// `digest`: also the checksum of the whole state, which walks the store.
+    Status { digest: bool }
+    MemberList { serializable: bool }
+    MemberAdd { id: u64, peer: str, client: str }
+    MemberPromote { id: u64 }
+    MemberRemove { id: u64 }
+    Transfer { target: u64 }
+    Snapshot
+}
+
+/// A short name for logs.
+pub fn Call.name(c: Call) -> str {
+    match c {
+        .OpenSession => "open-session",
+        .CloseSession { .. } => "close-session",
+        .Get { .. } => "get",
+        .Put { .. } => "put",
+        .Delete { .. } => "delete",
+        .Cas { .. } => "cas",
+        .Range { .. } => "range",
+        .Status { .. } => "status",
+        .MemberList { .. } => "member-list",
+        .MemberAdd { .. } => "member-add",
+        .MemberPromote { .. } => "member-promote",
+        .MemberRemove { .. } => "member-remove",
+        .Transfer { .. } => "transfer",
+        .Snapshot => "snapshot",
+    }
+}
+
+/// Whether the call changes the replicated state.
+pub fn Call.is_write(c: Call) -> bool {
+    match c {
+        .Get { .. } | .Range { .. } | .Status { .. } | .MemberList { .. } => false,
+        _ => true,
+    }
+}
+
+/// The session and sequence number a write carries; zeros for any other
+/// call and for a write outside a session.
+pub fn Call.session(c: Call) -> (u64, u64) {
+    match c {
+        .Put { session, seq, .. } | .Delete { session, seq, .. } | .Cas { session, seq, .. } => (session, seq),
+        _ => (0, 0),
+    }
+}
+
+/// Why a call failed. The comment says what the caller knows about a write.
+@derive(Copy, Eq, Show)
+pub enum Code {
+    /// This member does not lead. Nothing was done. The fault names the
+    /// leader and where it serves clients, if this member knows.
+    NotLeader,
+    /// The member cannot take the request now: it is stopping, overloaded,
+    /// busy with a leadership transfer or a membership change, or its
+    /// proposal was dropped by a change of leader. Nothing was done.
+    Unavailable,
+    /// The write was proposed and this member will never learn its fate.
+    /// It may have been done, or may still be.
+    UnknownOutcome,
+    /// The deadline passed. A write may have been done, or may still be.
+    TimedOut,
+    /// The request breaks a rule. Nothing was done.
+    Invalid,
+    /// A key, a value or the whole request is over a limit. Nothing was
+    /// done.
+    TooLarge,
+    /// The write's session does not exist: never opened, closed, or
+    /// evicted. This attempt did nothing.
+    SessionNotFound,
+    /// The session has already applied a later sequence number. This
+    /// attempt did nothing.
+    StaleSequence,
+    /// This member has been removed from the cluster. Nothing was done.
+    Removed,
+    /// The store is full. Nothing was done.
+    StoreFull,
+    /// A learner is too far behind to be promoted. Nothing was done.
+    NotReady,
+}
+
+/// Whether a write answered with this code may have been carried out by
+/// this attempt, or may still be.
+pub fn Code.maybe(c: Code) -> bool { c == .UnknownOutcome || c == .TimedOut }
+
+@derive(Eq)
+pub struct Fault {
+    pub code: Code
+    pub message: str
+    /// With `NotLeader`: the leader's id, zero if not known, and where it
+    /// serves clients, empty if not known.
+    pub leader: u64 = 0
+    pub address: str = ""
+}
+
+/// What every reply carries.
+@derive(Copy, Eq)
+pub struct Header {
+    pub cluster: u64
+    /// The member that answered.
+    pub member: u64
+    /// The term of the last entry that member had applied.
+    pub term: u64
+    /// The index of the log entry the answer is from: for a write, the
+    /// entry that carried it out; for a read, the last entry applied to
+    /// the state that was read.
+    pub revision: u64
+}
+
+/// One follower as the leader sees it.
+@derive(Copy, Eq)
+pub struct Progress {
+    pub id: u64
+    pub matched: u64
+    pub learner: bool
+    pub active: bool
+}
+
+/// A member's status.
+@derive(Eq)
+pub struct Info {
+    pub version: str = VERSION
+    /// `leader`, `follower`, `candidate` or `pre-candidate`.
+    pub role: str = ""
+    pub leader: u64 = 0
+    pub term: u64 = 0
+    pub commit: u64 = 0
+    pub applied: u64 = 0
+    pub snapshot: u64 = 0
+    pub first: u64 = 0
+    pub last: u64 = 0
+    pub removed: bool = false
+    pub boots: u64 = 0
+    pub keys: u64 = 0
+    pub bytes: u64 = 0
+    pub sessions: u64 = 0
+    /// Requests taken and not answered yet.
+    pub pending: u64 = 0
+    pub voters: Vec<u64> = []
+    pub learners: Vec<u64> = []
+    /// On the leader only.
+    pub progress: Vec<Progress> = []
+    pub store_writes: u64 = 0
+    pub snapshots: u64 = 0
+    pub installs: u64 = 0
+    pub ticks_skipped: u64 = 0
+    /// The checksum of the whole state as of `applied`; zero if not asked for.
+    pub digest: u64 = 0
+    /// Client connections open at the member. Filled in by the API
+    /// server, not by the node.
+    pub connections: u64 = 0
+}
+
+/// The payload of a reply.
+@derive(Eq)
+pub enum Body {
+    /// Nothing beyond the header: a closed session, a transfer, a failure.
+    Empty
+    Session { id: u64 }
+    Get(Option<Pair>)
+    Put { version: u64 }
+    Delete { deleted: bool }
+    Cas { succeeded: bool, version: u64, revision: u64 }
+    Range { pairs: Vec<Pair>, more: bool, next: Vec<u8> }
+    Status(Info)
+    Members(Vec<MemberInfo>)
+    Snapshot { index: u64 }
+}
+
+@derive(Eq)
+pub struct Reply {
+    pub header: Header
+    pub fault: Option<Fault> = .None
+    pub body: Body = .Empty
+}
+
+pub fn Reply.ok(r: Reply) -> bool { r.fault is .None }
+
+/// The fault's code, if the reply is one.
+pub fn Reply.code(r: Reply) -> Option<Code> {
+    match r.fault {
+        .Some(f) => .Some(f.code),
+        .None => .None,
+    }
+}

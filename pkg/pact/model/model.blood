@@ -1,0 +1,947 @@
+/// An abstract model of Raft as etcd-io/raft v3.7.0 implements it: three
+/// nodes, elections, log replication and commit, at the granularity of the
+/// core's inputs. One action is one input to a node (an election timeout, one
+/// delivered message, one proposal) followed by everything the node does in
+/// response, as an application with synchronous storage sees it.
+///
+/// The rules are written from etcd's raft.go (`campaign`, `Step`,
+/// `stepLeader`, `stepCandidate`, `stepFollower`, `handleAppendEntries`,
+/// `maybeSendAppend`, `becomeLeader`, `reset`, `poll`, `maybeCommit`), log.go
+/// and tracker/progress.go. They do not call the core. Pre-vote,
+/// check-quorum, heartbeats, ticks, snapshots, configuration changes,
+/// read-index and leader transfer are not modelled.
+///
+/// Everything is fixed-size and packed so that a state copies and hashes
+/// cheaply: see `State`.
+namespace pact.model
+
+// ---------------------------------------------------------------------------
+// Sizes and encodings
+// ---------------------------------------------------------------------------
+
+/// The number of nodes. Their ids are 1, 2, 3, as in etcd's tests; node `id`
+/// lives at array index `id - 1`.
+pub const NODES: u64 = 3
+/// The most entries a packed log can hold.
+pub const LOG_CAP: u8 = 6
+/// The largest term the packing can hold.
+pub const TERM_CAP: u8 = 7
+/// The largest client value the packing can hold.
+pub const VALUE_CAP: u8 = 3
+/// The most messages that can be in flight at once.
+pub const BAG_CAP: u64 = 16
+/// The term of the log's base: the entry the model's empty log stands on. The
+/// real nodes start from a snapshot at this term, while their own term is 0,
+/// as in etcd's interaction tests.
+pub const BASE_TERM: u8 = 1
+/// For `Config.max_dups`: no limit on duplicate deliveries.
+pub const UNLIMITED: u8 = 255
+
+pub const FOLLOWER: u8 = 0
+pub const CANDIDATE: u8 = 1
+pub const LEADER: u8 = 2
+
+/// Message kinds: etcd's MsgVote, MsgVoteResp, MsgApp, MsgAppResp.
+pub const VOTE: u8 = 0
+pub const VOTE_RESP: u8 = 1
+pub const APP: u8 = 2
+pub const APP_RESP: u8 = 3
+
+/// A step set this when two different nodes became leader in one term.
+pub const FAULT_TWO_LEADERS: u8 = 1
+/// A follower was asked to replace an entry it had committed. The core
+/// panics here.
+pub const FAULT_COMMIT_CONFLICT: u8 = 2
+/// More than `BAG_CAP` messages were in flight.
+pub const FAULT_BAG_FULL: u8 = 4
+/// The step needed a rule the model does not have (a snapshot, for example),
+/// or a value the packing cannot hold.
+pub const FAULT_UNMODELLED: u8 = 8
+/// Set only by a harness: the implementation is in a state the model cannot
+/// express.
+pub const FAULT_HARNESS: u8 = 16
+
+/// One log entry packed in five bits: the term in bits 0 to 2, the value in
+/// bits 3 and 4. Value 0 is the empty entry a new leader appends. A packed
+/// entry is never zero, because terms start at 1.
+pub fn entry(term: u8, val: u8) -> u32 { term.to_u32() | (val.to_u32() << 3u32) }
+
+pub fn entry_term(e: u32) -> u8 { (e & 7).to_u8() }
+
+pub fn entry_val(e: u32) -> u8 { ((e >> 3u32) & 3).to_u8() }
+
+/// Entry `k` of a packed log, counting from 1; zero where there is none.
+pub fn log_at(l: u32, k: u8) -> u32 {
+    if k == 0 || k > LOG_CAP { return 0 }
+    (l >> ((k - 1).to_u32() * 5)) & 31
+}
+
+pub fn log_len(l: u32) -> u8 {
+    let n: u8 = 0
+    while n < LOG_CAP && log_at(l, n + 1) != 0 { n += 1 }
+    n
+}
+
+/// The term of entry `k`. Index 0 is the base. Zero means the log has no
+/// such entry.
+pub fn term_at(l: u32, k: u8) -> u8 {
+    if k == 0 { BASE_TERM } else { entry_term(log_at(l, k)) }
+}
+
+/// The first `n` entries.
+pub fn log_prefix(l: u32, n: u8) -> u32 {
+    if n >= LOG_CAP { return l }
+    l & ((1u32 << (n.to_u32() * 5)) - 1)
+}
+
+/// The entries from index `k` on, moved down to start at position 1.
+pub fn log_from(l: u32, k: u8) -> u32 {
+    if k <= 1 { return l }
+    if k > LOG_CAP { return 0 }
+    l >> ((k - 1).to_u32() * 5)
+}
+
+/// `count` entries starting at index `k`, moved down to start at position 1.
+pub fn log_slice(l: u32, k: u8, count: u8) -> u32 { log_prefix(log_from(l, k), count) }
+
+/// `l` cut to `keep` entries and followed by `more`.
+pub fn log_splice(l: u32, keep: u8, more: u32) -> u32 {
+    if keep >= LOG_CAP { return l }
+    log_prefix(l, keep) | ((more << (keep.to_u32() * 5)) & 0x3fff_ffff)
+}
+
+/// A message, unpacked. Indexes are relative to the base. Which fields mean
+/// something depends on the kind, as in etcd:
+/// - MsgVote: `index` and `log_term` are the candidate's last entry.
+/// - MsgVoteResp: `reject`.
+/// - MsgApp: `index` and `log_term` are the entry before `entries`; `commit`.
+/// - MsgAppResp: `index`; on a rejection `hint` and `log_term`.
+@derive(Copy, Eq)
+pub struct Msg {
+    pub kind: u8
+    pub from: u8
+    pub to: u8
+    pub term: u8
+    pub index: u8 = 0
+    pub log_term: u8 = 0
+    pub commit: u8 = 0
+    pub reject: bool = false
+    pub hint: u8 = 0
+    pub entries: u32 = 0
+}
+
+/// A message in 52 bits. Never zero, because `from` is not.
+pub fn Msg.pack(m: Msg) -> u64 {
+    let w: u64 = m.kind.to_u64()
+    w = w | (m.from.to_u64() << 2u64)
+    w = w | (m.to.to_u64() << 4u64)
+    w = w | (m.term.to_u64() << 6u64)
+    w = w | (m.index.to_u64() << 9u64)
+    w = w | (m.log_term.to_u64() << 12u64)
+    w = w | (m.commit.to_u64() << 15u64)
+    if m.reject { w = w | (1u64 << 18u64) }
+    w = w | (m.hint.to_u64() << 19u64)
+    w | (m.entries.to_u64() << 22u64)
+}
+
+pub fn unpack(w: u64) -> Msg {
+    Msg {
+        kind: (w & 3).to_u8()
+        from: ((w >> 2u64) & 3).to_u8()
+        to: ((w >> 4u64) & 3).to_u8()
+        term: ((w >> 6u64) & 7).to_u8()
+        index: ((w >> 9u64) & 7).to_u8()
+        log_term: ((w >> 12u64) & 7).to_u8()
+        commit: ((w >> 15u64) & 7).to_u8()
+        reject: ((w >> 18u64) & 1) == 1
+        hint: ((w >> 19u64) & 7).to_u8()
+        entries: ((w >> 22u64) & 0x3fff_ffff).to_u32()
+    }
+}
+
+/// What a leader knows about one follower: etcd's `tracker.Progress`, without
+/// the fields that only matter with snapshots, check-quorum or a full
+/// in-flight window.
+@derive(Copy, Eq)
+pub struct Prog {
+    pub matched: u8 = 0
+    pub next: u8 = 0
+    /// StateReplicate if true, StateProbe if not.
+    pub replicate: bool = false
+    /// etcd's `MsgAppFlowPaused`.
+    pub paused: bool = false
+    pub sent_commit: u8 = 0
+}
+
+pub fn Prog.pack(p: Prog) -> u16 {
+    let w: u16 = p.matched.to_u16() | (p.next.to_u16() << 3u16) | (p.sent_commit.to_u16() << 8u16)
+    if p.replicate { w = w | 64 }
+    if p.paused { w = w | 128 }
+    w
+}
+
+pub fn unpack_prog(w: u16) -> Prog {
+    Prog {
+        matched: (w & 7).to_u8()
+        next: ((w >> 3u16) & 7).to_u8()
+        replicate: (w & 64) != 0
+        paused: (w & 128) != 0
+        sent_commit: ((w >> 8u16) & 7).to_u8()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, state, actions
+// ---------------------------------------------------------------------------
+
+/// A planted bug. Each breaks one rule of the model.
+@derive(Copy, Eq)
+pub enum Mutant {
+    None
+    /// A node grants a vote although it voted for someone else in the term.
+    DoubleVote
+    /// A vote is granted without checking that the candidate's log is up to
+    /// date.
+    SkipLogCheck
+    /// The leader commits whatever a quorum holds, even an entry of an
+    /// earlier term (the bug of Figure 8 in the Raft paper).
+    CommitOldTerm
+    /// A follower keeps its own entries where the leader's conflict, and
+    /// still acknowledges the append.
+    NoTruncate
+    /// A leader acts on an append response from an earlier term.
+    StaleAck
+    /// A candidate counts a vote response from an earlier term.
+    StaleVote
+    /// A follower takes the leader's commit index as it is, instead of
+    /// stopping at the last entry the append carried.
+    CommitAhead
+}
+
+/// The bounds of the model, the network faults it allows, and the planted
+/// bug, if any. The bounds are part of the model: an action beyond them is
+/// not legal, and a harness around the real core must refuse it too.
+@derive(Copy)
+pub struct Config {
+    /// No node campaigns once it is at this term.
+    pub max_term: u8 = 1
+    /// No node campaigns or accepts a proposal once its log is this long, so
+    /// no log grows past it.
+    pub max_log: u8 = 1
+    /// How many client values may be proposed. They are 1, 2, 3, in order.
+    pub max_values: u8 = 0
+    /// How many election timeouts may fire in total. Unused with a schedule.
+    pub max_timeouts: u8 = 1
+    /// Which nodes may time out: bit `id - 1`. Unused with a schedule.
+    pub may_time_out: u8 = 7
+    /// With `schedule_len > 0`: the node ids that time out, in this order,
+    /// and nothing else times out.
+    pub schedule: [u8; 8] = [0u8; 8]
+    pub schedule_len: u8 = 0
+    /// How many entries one append carries at most. 0 is etcd's `NoLimit`;
+    /// 1 is a `MaxSizePerMsg` smaller than any entry. Nothing else is
+    /// supported.
+    pub entries_per_msg: u8 = 0
+    /// How many messages may be lost.
+    pub max_drops: u8 = 0
+    /// How many times a message may be delivered and stay in flight;
+    /// `UNLIMITED` for any number of times.
+    pub max_dups: u8 = 0
+    pub mutant: Mutant = Mutant.None
+}
+
+/// The whole cluster. A node `id` is at index `id - 1` of every array.
+@derive(Copy, Eq, Hash)
+pub struct State {
+    pub term: [u8; 3]
+    /// The node voted for, or 0.
+    pub vote: [u8; 3]
+    pub role: [u8; 3]
+    /// The leader a node knows of, or 0.
+    pub lead: [u8; 3]
+    /// The commit index, relative to the base.
+    pub commit: [u8; 3]
+    /// The votes a candidate has recorded: two bits per voter, 0 for none,
+    /// 1 for granted, 2 for rejected. Zero unless the node is a candidate.
+    pub votes: [u8; 3]
+    /// The log after the base, packed five bits per entry.
+    pub log: [u32; 3]
+    /// The leader's progress for each follower, packed: leader `a`'s view of
+    /// node `b` is at `(a - 1) * 3 + (b - 1)`. Zero for the leader itself and
+    /// for every node that is not a leader: a node rebuilds its progress
+    /// whenever it changes role, before reading it.
+    pub prog: [u16; 9]
+    /// The messages in flight: a set, kept sorted, zero-padded at the end.
+    pub bag: [u64; 16]
+    /// How much of each budget is used.
+    pub timeouts: u8
+    pub proposed: u8
+    pub drops: u8
+    pub dups: u8
+    /// History: the longest prefix any node has ever committed.
+    pub chosen: u32
+    /// History: the term of the node that first committed each index of
+    /// `chosen`, three bits per index.
+    pub chosen_term: u32
+    /// History: the node elected in each term, two bits per term.
+    pub leaders: u32
+    /// `FAULT_*` bits.
+    pub fault: u8
+}
+
+/// One input to one node.
+@derive(Copy, Eq, Hash)
+pub enum Action {
+    /// The election timer of this node fires.
+    Timeout(u8)
+    /// This message is delivered and leaves the network.
+    Deliver(u64)
+    /// A client proposes this value at this node.
+    Propose { n: u8, v: u8 }
+    /// This message is lost.
+    Drop(u64)
+    /// This message is delivered and stays in the network.
+    Duplicate(u64)
+}
+
+pub fn init() -> State {
+    State {
+        term: [0u8; 3]
+        vote: [0u8; 3]
+        role: [FOLLOWER; 3]
+        lead: [0u8; 3]
+        commit: [0u8; 3]
+        votes: [0u8; 3]
+        log: [0u32; 3]
+        prog: [0u16; 9]
+        bag: [0u64; 16]
+        timeouts: 0
+        proposed: 0
+        drops: 0
+        dups: 0
+        chosen: 0
+        chosen_term: 0
+        leaders: 0
+        fault: 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bounds, as predicates a harness can share
+// ---------------------------------------------------------------------------
+
+/// Whether node `id` may time out now. A leader never does: etcd's leader
+/// ignores MsgHup.
+pub fn timeout_allowed(c: Config, used: u8, id: u8, role: u8, term: u8, len: u8) -> bool {
+    if id < 1 || id > 3 || role == LEADER || term >= c.max_term || len >= c.max_log { return false }
+    if c.schedule_len > 0 {
+        used < c.schedule_len && used < 8 && c.schedule[used.to_u64()] == id
+    } else {
+        used < c.max_timeouts && (c.may_time_out & (1u8 << (id - 1))) != 0
+    }
+}
+
+/// Whether value `v` may be proposed at a node now. Only a leader is asked:
+/// a follower would forward the proposal, which the model leaves out.
+pub fn propose_allowed(c: Config, proposed: u8, v: u8, role: u8, len: u8) -> bool {
+    role == LEADER && proposed < c.max_values && v == proposed + 1 && v <= VALUE_CAP && len < c.max_log
+}
+
+pub fn drop_allowed(c: Config, drops: u8) -> bool { drops < c.max_drops }
+
+pub fn duplicate_allowed(c: Config, dups: u8) -> bool { c.max_dups == UNLIMITED || dups < c.max_dups }
+
+/// The duplicate budget used after one more duplicate. Without a limit
+/// nothing is counted, so that a duplicate that changes nothing leaves the
+/// state as it was.
+pub fn duplicates_after(c: Config, dups: u8) -> u8 { if c.max_dups == UNLIMITED { dups } else { dups + 1 } }
+
+/// `c` with an ordered schedule of timeouts: these nodes time out, in this
+/// order, and no others. At most eight.
+pub fn Config.with_schedule(c: Config, ids: Vec<u8>) -> Config {
+    let out: Config = c
+    out.schedule = [0u8; 8]
+    out.schedule_len = 0
+    for id in ids {
+        if out.schedule_len < 8 {
+            out.schedule[out.schedule_len.to_u64()] = id
+            out.schedule_len += 1
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The network
+// ---------------------------------------------------------------------------
+
+pub fn bag_len(s: State) -> u64 {
+    let n: u64 = 0
+    while n < BAG_CAP && s.bag[n] != 0 { n += 1 }
+    n
+}
+
+pub fn bag_has(s: State, w: u64) -> bool {
+    if w == 0 { return false }
+    for i in 0..BAG_CAP {
+        if s.bag[i] == w { return true }
+        if s.bag[i] == 0 { return false }
+    }
+    false
+}
+
+/// Adds a message to the set. A message already in flight is not added
+/// twice.
+pub fn bag_add(mut s: State, w: u64) {
+    let at: u64 = 0
+    while at < BAG_CAP && s.bag[at] != 0 && s.bag[at] < w { at += 1 }
+    if at < BAG_CAP && s.bag[at] == w { return }
+    if at >= BAG_CAP || s.bag[BAG_CAP - 1] != 0 {
+        s.fault = s.fault | FAULT_BAG_FULL
+        return
+    }
+    let j: u64 = BAG_CAP - 1
+    while j > at {
+        s.bag[j] = s.bag[j - 1]
+        j -= 1
+    }
+    s.bag[at] = w
+}
+
+pub fn bag_remove(mut s: State, w: u64) {
+    let at: u64 = 0
+    while at < BAG_CAP && s.bag[at] != w { at += 1 }
+    if at >= BAG_CAP { return }
+    while at + 1 < BAG_CAP {
+        s.bag[at] = s.bag[at + 1]
+        at += 1
+    }
+    s.bag[BAG_CAP - 1] = 0
+}
+
+priv fn send(mut s: State, m: Msg) { bag_add(mut s, m.pack()) }
+
+// ---------------------------------------------------------------------------
+// The rules of one node
+// ---------------------------------------------------------------------------
+
+priv fn prog_at(s: State, i: u64, p: u64) -> Prog { unpack_prog(s.prog[i * 3 + p]) }
+
+priv fn set_prog(mut s: State, i: u64, p: u64, pr: Prog) { s.prog[i * 3 + p] = pr.pack() }
+
+/// etcd's `reset`: a new term forgets the vote; every role change forgets
+/// the leader, the votes received and the progress.
+priv fn reset(mut s: State, i: u64, term: u8) {
+    if s.term[i] != term {
+        s.term[i] = term
+        s.vote[i] = 0
+    }
+    s.lead[i] = 0
+    s.votes[i] = 0
+    for p in 0..NODES { s.prog[i * 3 + p] = 0 }
+}
+
+priv fn become_follower(mut s: State, i: u64, term: u8, lead: u8) {
+    reset(mut s, i, term)
+    s.lead[i] = lead
+    s.role[i] = FOLLOWER
+}
+
+/// etcd's `campaign` for a real election, with the candidate's own vote
+/// already counted: with synchronous storage the vote reaches the tally
+/// before the node takes its next input.
+priv fn campaign(mut s: State, i: u64) {
+    let id: u8 = i.to_u8() + 1
+    let term: u8 = s.term[i] + 1
+    reset(mut s, i, term)
+    s.vote[i] = id
+    s.role[i] = CANDIDATE
+    s.votes[i] = 1u8 << (i.to_u8() * 2)
+    let last: u8 = log_len(s.log[i])
+    let last_term: u8 = term_at(s.log[i], last)
+    for p in 0..NODES {
+        if p != i {
+            send(mut s, Msg { kind: VOTE, from: id, to: p.to_u8() + 1, term, index: last, log_term: last_term })
+        }
+    }
+}
+
+/// etcd's `maybeSendAppend`. Returns whether a message was sent.
+priv fn send_append(c: Config, mut s: State, i: u64, p: u64, send_if_empty: bool) -> bool {
+    let pr: Prog = prog_at(s, i, p)
+    if pr.paused { return false }
+    let last: u8 = log_len(s.log[i])
+    if pr.next == 0 || pr.next - 1 > last {
+        // The core would look for a snapshot here.
+        s.fault = s.fault | FAULT_UNMODELLED
+        return false
+    }
+    let prev: u8 = pr.next - 1
+    let n: u8 = last - prev
+    if c.entries_per_msg != 0 && n > c.entries_per_msg { n = c.entries_per_msg }
+    if n == 0 && !send_if_empty { return false }
+    let m: Msg = Msg {
+        kind: APP
+        from: i.to_u8() + 1
+        to: p.to_u8() + 1
+        term: s.term[i]
+        index: prev
+        log_term: term_at(s.log[i], prev)
+        commit: s.commit[i]
+        entries: log_slice(s.log[i], pr.next, n)
+    }
+    send(mut s, m)
+    // `Progress.SentEntries`: a replicating follower is sent the next entries
+    // before it answers; a probed one is sent nothing more until it does.
+    if pr.replicate {
+        pr.next += n
+    } else if n > 0 {
+        pr.paused = true
+    }
+    pr.sent_commit = s.commit[i]
+    set_prog(mut s, i, p, pr)
+    true
+}
+
+priv fn bcast_append(c: Config, mut s: State, i: u64) {
+    for p in 0..NODES {
+        if p != i {
+            let _ = send_append(c, mut s, i, p, true)
+        }
+    }
+}
+
+/// etcd's `becomeLeader` followed by `bcastAppend`.
+priv fn become_leader(c: Config, mut s: State, i: u64) {
+    let term: u8 = s.term[i]
+    reset(mut s, i, term)
+    s.lead[i] = i.to_u8() + 1
+    s.role[i] = LEADER
+    let last: u8 = log_len(s.log[i])
+    for p in 0..NODES {
+        if p != i { set_prog(mut s, i, p, Prog { matched: 0, next: last + 1 }) }
+    }
+    if last >= LOG_CAP {
+        s.fault = s.fault | FAULT_UNMODELLED
+        return
+    }
+    s.log[i] = log_splice(s.log[i], last, entry(term, 0))
+    bcast_append(c, mut s, i)
+}
+
+/// etcd's `poll`, and what a candidate does with the result.
+priv fn poll(c: Config, mut s: State, i: u64, from: u8, granted: bool) {
+    let shift: u8 = (from - 1) * 2
+    // A voter's first answer stands.
+    if ((s.votes[i] >> shift) & 3) == 0 {
+        let bits: u8 = if granted { 1 } else { 2 }
+        s.votes[i] = s.votes[i] | (bits << shift)
+    }
+    let yes: u8 = 0
+    let no: u8 = 0
+    for p in 0..NODES {
+        let v: u8 = (s.votes[i] >> (p.to_u8() * 2)) & 3
+        if v == 1 { yes += 1 }
+        if v == 2 { no += 1 }
+    }
+    if yes >= 2 {
+        become_leader(c, mut s, i)
+    } else if no >= 2 {
+        let term: u8 = s.term[i]
+        become_follower(mut s, i, term, 0)
+    }
+}
+
+/// etcd's vote rule, in `Step`.
+priv fn step_vote(c: Config, mut s: State, i: u64, m: Msg) {
+    let can_vote: bool = s.vote[i] == m.from || (s.vote[i] == 0 && s.lead[i] == 0) || c.mutant == Mutant.DoubleVote
+    let last: u8 = log_len(s.log[i])
+    let last_term: u8 = term_at(s.log[i], last)
+    let up_to_date: bool = m.log_term > last_term || (m.log_term == last_term && m.index >= last) || c.mutant == Mutant.SkipLogCheck
+    let id: u8 = i.to_u8() + 1
+    if can_vote && up_to_date {
+        // The answer carries the term of the request.
+        send(mut s, Msg { kind: VOTE_RESP, from: id, to: m.from, term: m.term })
+        s.vote[i] = m.from
+    } else {
+        let term: u8 = s.term[i]
+        send(mut s, Msg { kind: VOTE_RESP, from: id, to: m.from, term, reject: true })
+    }
+}
+
+/// etcd's `findConflictByTerm`: the largest index at or below `index` whose
+/// term is at most `term`, with that term. Gives up, with term zero, at an
+/// index the log does not have.
+pub fn find_conflict_by_term(l: u32, index: u8, term: u8) -> (u8, u8) {
+    loop (i: u8 = index) {
+        let t: u8 = term_at(l, i)
+        if t == 0 { break (i, 0u8) }
+        if t <= term { break (i, t) }
+        if i == 0 { break (0u8, 0u8) }
+        continue(i - 1)
+    }
+}
+
+/// etcd's `handleAppendEntries`.
+priv fn handle_append(c: Config, mut s: State, i: u64, m: Msg) {
+    let id: u8 = i.to_u8() + 1
+    let term: u8 = s.term[i]
+    if m.index < s.commit[i] {
+        let committed: u8 = s.commit[i]
+        send(mut s, Msg { kind: APP_RESP, from: id, to: m.from, term, index: committed })
+        return
+    }
+    let last: u8 = log_len(s.log[i])
+    if m.index <= last && term_at(s.log[i], m.index) == m.log_term {
+        let n: u8 = log_len(m.entries)
+        let last_new: u8 = m.index + n
+        // `findConflict`: the first entry that this log lacks or holds with
+        // another term. Everything from there on is replaced.
+        let conflict: u8 = 0
+        let k: u8 = 1
+        while k <= n && conflict == 0 {
+            if term_at(s.log[i], m.index + k) != entry_term(log_at(m.entries, k)) { conflict = m.index + k }
+            k += 1
+        }
+        if conflict != 0 {
+            if conflict <= s.commit[i] {
+                s.fault = s.fault | FAULT_COMMIT_CONFLICT
+                return
+            }
+            if c.mutant == Mutant.NoTruncate && conflict <= last {
+                // Keep what is here; take only what lies beyond the end.
+                if last_new > last {
+                    s.log[i] = log_splice(s.log[i], last, log_from(m.entries, last - m.index + 1))
+                }
+            } else {
+                s.log[i] = log_splice(s.log[i], conflict - 1, log_from(m.entries, conflict - m.index))
+            }
+        }
+        let to_commit: u8 = if m.commit < last_new || c.mutant == Mutant.CommitAhead { m.commit } else { last_new }
+        if to_commit > s.commit[i] { s.commit[i] = to_commit }
+        send(mut s, Msg { kind: APP_RESP, from: id, to: m.from, term, index: last_new })
+        return
+    }
+    // The logs differ at `m.index`. Tell the leader how far back to look.
+    let hint_index: u8 = if m.index < last { m.index } else { last }
+    let (hi, ht) = find_conflict_by_term(s.log[i], hint_index, m.log_term)
+    if ht == 0 { s.fault = s.fault | FAULT_UNMODELLED }
+    send(mut s, Msg { kind: APP_RESP, from: id, to: m.from, term, index: m.index, reject: true, hint: hi, log_term: ht })
+}
+
+/// etcd's `maybeCommit`: the leader commits the highest index a quorum
+/// holds, if that entry is from its own term. Returns whether the commit
+/// index moved.
+priv fn min8(a: u8, b: u8) -> u8 { if a < b { a } else { b } }
+
+priv fn max8(a: u8, b: u8) -> u8 { if a > b { a } else { b } }
+
+priv fn maybe_commit(c: Config, mut s: State, i: u64) -> bool {
+    // The leader's own entries count as soon as they are appended: its
+    // acknowledgement to itself arrives before its next input.
+    let own_last: u8 = log_len(s.log[i])
+    let a: u8 = prog_at(s, i, (i + 1) % NODES).matched
+    let b: u8 = prog_at(s, i, (i + 2) % NODES).matched
+    // Of three values, the quorum index is the second largest.
+    let quorum: u8 = max8(max8(min8(own_last, a), min8(own_last, b)), min8(a, b))
+    if quorum <= s.commit[i] { return false }
+    if term_at(s.log[i], quorum) != s.term[i] {
+        if c.mutant != Mutant.CommitOldTerm { return false }
+        if quorum > own_last {
+            s.fault = s.fault | FAULT_UNMODELLED
+            return false
+        }
+    }
+    s.commit[i] = quorum
+    true
+}
+
+/// etcd's `stepLeader` for MsgAppResp.
+priv fn leader_app_resp(c: Config, mut s: State, i: u64, m: Msg) {
+    let p: u64 = (m.from - 1).to_u64()
+    if p == i { return }
+    let pr: Prog = prog_at(s, i, p)
+    if m.reject {
+        let next_probe: u8 = m.hint
+        if m.log_term > 0 {
+            let (idx, _) = find_conflict_by_term(s.log[i], m.hint, m.log_term)
+            next_probe = idx
+        }
+        // `Progress.MaybeDecrTo`.
+        let moved: bool = false
+        if pr.replicate {
+            if m.index > pr.matched {
+                pr.next = pr.matched + 1
+                moved = true
+            }
+        } else if pr.next == m.index + 1 {
+            let n: u8 = if m.index < next_probe + 1 { m.index } else { next_probe + 1 }
+            pr.next = if n > pr.matched + 1 { n } else { pr.matched + 1 }
+            pr.paused = false
+            moved = true
+        }
+        if !moved { return }
+        if pr.replicate {
+            // `BecomeProbe`.
+            pr.replicate = false
+            pr.paused = false
+            pr.next = pr.matched + 1
+        }
+        if pr.sent_commit > pr.next - 1 { pr.sent_commit = pr.next - 1 }
+        set_prog(mut s, i, p, pr)
+        let _ = send_append(c, mut s, i, p, true)
+        return
+    }
+    // `Progress.MaybeUpdate`.
+    let updated: bool = m.index > pr.matched
+    if updated {
+        pr.matched = m.index
+        if pr.next < m.index + 1 { pr.next = m.index + 1 }
+        pr.paused = false
+    }
+    if !updated && !(pr.matched == m.index && !pr.replicate) { return }
+    if !pr.replicate {
+        // `BecomeReplicate`.
+        pr.replicate = true
+        pr.paused = false
+        pr.next = pr.matched + 1
+    }
+    set_prog(mut s, i, p, pr)
+    if maybe_commit(c, mut s, i) {
+        bcast_append(c, mut s, i)
+    } else if s.commit[i] > pr.sent_commit && pr.sent_commit + 1 < pr.next {
+        // `CanBumpCommit`: this follower has not been told the commit index.
+        let _ = send_append(c, mut s, i, p, true)
+    }
+    while send_append(c, mut s, i, p, false) {}
+}
+
+/// etcd's `Step`: one message arrives at its destination.
+priv fn handle(c: Config, mut s: State, m: Msg) {
+    if m.to < 1 || m.to > 3 || m.from < 1 || m.from > 3 { return }
+    let i: u64 = (m.to - 1).to_u64()
+    let stale: bool = false
+    if m.term > s.term[i] {
+        // A higher term makes the node a follower. Only an append names the
+        // leader.
+        let lead: u8 = if m.kind == APP { m.from } else { 0 }
+        become_follower(mut s, i, m.term, lead)
+    } else if m.term < s.term[i] {
+        // Ignored without an answer: check-quorum and pre-vote are off.
+        let counted: bool = (c.mutant == Mutant.StaleAck && m.kind == APP_RESP) || (c.mutant == Mutant.StaleVote && m.kind == VOTE_RESP)
+        if !counted { return }
+        stale = true
+    }
+    if m.kind == VOTE {
+        step_vote(c, mut s, i, m)
+    } else if m.kind == VOTE_RESP {
+        if s.role[i] == CANDIDATE { poll(c, mut s, i, m.from, !m.reject) }
+    } else if m.kind == APP {
+        if s.role[i] == LEADER || stale { return }
+        if s.role[i] == CANDIDATE {
+            become_follower(mut s, i, m.term, m.from)
+        } else {
+            s.lead[i] = m.from
+        }
+        handle_append(c, mut s, i, m)
+    } else {
+        if s.role[i] == LEADER { leader_app_resp(c, mut s, i, m) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+pub fn chosen_term_at(s: State, k: u8) -> u8 {
+    if k == 0 || k > LOG_CAP { return 0 }
+    ((s.chosen_term >> ((k - 1).to_u32() * 3)) & 7).to_u8()
+}
+
+/// The node elected in `term`, or 0.
+pub fn leader_of(s: State, term: u8) -> u8 {
+    if term == 0 || term > TERM_CAP { return 0 }
+    ((s.leaders >> ((term - 1).to_u32() * 2)) & 3).to_u8()
+}
+
+/// Brings the history variables of `next` up to date, given the state it
+/// came from. A harness calls this on the states it observes, so that the
+/// history is derived the same way on both sides.
+pub fn note_history(prev: State, mut next: State) {
+    for i in 0..NODES {
+        let id: u8 = i.to_u8() + 1
+        // Elections. A node holds a term as leader at most once.
+        let elected: bool = next.role[i] == LEADER && !(prev.role[i] == LEADER && prev.term[i] == next.term[i])
+        if elected && next.term[i] >= 1 && next.term[i] <= TERM_CAP {
+            let who: u8 = leader_of(next, next.term[i])
+            if who == 0 {
+                next.leaders = next.leaders | (id.to_u32() << ((next.term[i] - 1).to_u32() * 2))
+            } else if who != id {
+                next.fault = next.fault | FAULT_TWO_LEADERS
+            }
+        }
+        // Commits. The history grows when a node commits beyond it and
+        // agrees with it so far; a node that disagrees is left for the
+        // invariant to report.
+        let have: u8 = log_len(next.chosen)
+        let c: u8 = next.commit[i]
+        if c > have && c <= log_len(next.log[i]) && log_prefix(next.log[i], have) == next.chosen {
+            next.chosen = log_prefix(next.log[i], c)
+            let k: u8 = have + 1
+            while k <= c {
+                next.chosen_term = next.chosen_term | (next.term[i].to_u32() << ((k - 1).to_u32() * 3))
+                k += 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The model
+// ---------------------------------------------------------------------------
+
+/// The state after `a`, or `.None` if `a` is not legal in `s`.
+pub fn step(c: Config, s: State, a: Action) -> Option<State> {
+    let n: State = s
+    match a {
+        Action.Timeout(id) => {
+            if id < 1 || id > 3 { return .None }
+            let i: u64 = (id - 1).to_u64()
+            if !timeout_allowed(c, s.timeouts, id, s.role[i], s.term[i], log_len(s.log[i])) { return .None }
+            n.timeouts += 1
+            campaign(mut n, i)
+        },
+        Action.Deliver(w) => {
+            if !bag_has(s, w) { return .None }
+            bag_remove(mut n, w)
+            handle(c, mut n, unpack(w))
+        },
+        Action.Propose { n: id, v } => {
+            if id < 1 || id > 3 { return .None }
+            let i: u64 = (id - 1).to_u64()
+            let len: u8 = log_len(s.log[i])
+            if !propose_allowed(c, s.proposed, v, s.role[i], len) { return .None }
+            n.proposed += 1
+            n.log[i] = log_splice(s.log[i], len, entry(s.term[i], v))
+            bcast_append(c, mut n, i)
+        },
+        Action.Drop(w) => {
+            if !drop_allowed(c, s.drops) || !bag_has(s, w) { return .None }
+            n.drops += 1
+            bag_remove(mut n, w)
+        },
+        Action.Duplicate(w) => {
+            if !duplicate_allowed(c, s.dups) || !bag_has(s, w) { return .None }
+            n.dups = duplicates_after(c, s.dups)
+            handle(c, mut n, unpack(w))
+        },
+    }
+    note_history(s, mut n)
+    .Some(n)
+}
+
+/// Every action that is legal in `s`.
+pub fn actions(c: Config, s: State, mut out: Vec<Action>) {
+    for i in 0..NODES {
+        let id: u8 = i.to_u8() + 1
+        let len: u8 = log_len(s.log[i])
+        if timeout_allowed(c, s.timeouts, id, s.role[i], s.term[i], len) { out.push(Action.Timeout(id)) }
+        if propose_allowed(c, s.proposed, s.proposed + 1, s.role[i], len) {
+            out.push(Action.Propose { n: id, v: s.proposed + 1 })
+        }
+    }
+    for k in 0..BAG_CAP {
+        let w: u64 = s.bag[k]
+        if w == 0 { break }
+        out.push(Action.Deliver(w))
+        if drop_allowed(c, s.drops) { out.push(Action.Drop(w)) }
+        if duplicate_allowed(c, s.dups) { out.push(Action.Duplicate(w)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariants
+// ---------------------------------------------------------------------------
+
+pub const BROKEN_ELECTION_SAFETY: u8 = 1
+pub const BROKEN_LOG_MATCHING: u8 = 2
+pub const BROKEN_LEADER_COMPLETENESS: u8 = 4
+pub const BROKEN_STATE_MACHINE_SAFETY: u8 = 8
+pub const BROKEN_OUTSIDE_MODEL: u8 = 16
+
+/// The name a broken invariant is reported under.
+pub fn broken_name(bit: u8) -> str {
+    if bit == BROKEN_ELECTION_SAFETY { return "election-safety" }
+    if bit == BROKEN_LOG_MATCHING { return "log-matching" }
+    if bit == BROKEN_LEADER_COMPLETENESS { return "leader-completeness" }
+    if bit == BROKEN_STATE_MACHINE_SAFETY { return "state-machine-safety" }
+    "outside-model"
+}
+
+/// Election safety: at most one leader per term. The history catches two
+/// leaders of one term even when they never lead at the same moment.
+pub fn election_safety(s: State) -> bool {
+    if (s.fault & FAULT_TWO_LEADERS) != 0 { return false }
+    for a in 0..NODES {
+        for b in (a + 1)..NODES {
+            if s.role[a] == LEADER && s.role[b] == LEADER && s.term[a] == s.term[b] { return false }
+        }
+    }
+    true
+}
+
+/// Log matching: if two logs hold an entry with the same index and term, the
+/// logs are identical up to that index.
+pub fn log_matching(s: State) -> bool {
+    for a in 0..NODES {
+        for b in (a + 1)..NODES {
+            let k: u8 = LOG_CAP
+            while k >= 1 {
+                let ta: u8 = term_at(s.log[a], k)
+                if ta != 0 && ta == term_at(s.log[b], k) && log_prefix(s.log[a], k) != log_prefix(s.log[b], k) { return false }
+                k -= 1
+            }
+        }
+    }
+    true
+}
+
+/// Leader completeness: an entry committed in some term is in the log of
+/// every leader of a later term.
+pub fn leader_completeness(s: State) -> bool {
+    let have: u8 = log_len(s.chosen)
+    for i in 0..NODES {
+        if s.role[i] == LEADER {
+            let k: u8 = 1
+            while k <= have {
+                if chosen_term_at(s, k) < s.term[i] && log_at(s.log[i], k) != log_at(s.chosen, k) { return false }
+                k += 1
+            }
+        }
+    }
+    true
+}
+
+/// State machine safety: no two nodes commit different entries at the same
+/// index, now or ever, and no node commits past the end of its log.
+pub fn state_machine_safety(s: State) -> bool {
+    if (s.fault & FAULT_COMMIT_CONFLICT) != 0 { return false }
+    for i in 0..NODES {
+        let c: u8 = s.commit[i]
+        if c > log_len(s.log[i]) { return false }
+        // Every committed prefix is a prefix of the history, so any two agree.
+        if log_prefix(s.log[i], c) != log_prefix(s.chosen, c) { return false }
+    }
+    true
+}
+
+/// The invariants `s` breaks, as `BROKEN_*` bits.
+pub fn broken(s: State) -> u8 {
+    let out: u8 = 0
+    if !election_safety(s) { out = out | BROKEN_ELECTION_SAFETY }
+    if !log_matching(s) { out = out | BROKEN_LOG_MATCHING }
+    if !leader_completeness(s) { out = out | BROKEN_LEADER_COMPLETENESS }
+    if !state_machine_safety(s) { out = out | BROKEN_STATE_MACHINE_SAFETY }
+    if (s.fault & (FAULT_BAG_FULL | FAULT_UNMODELLED | FAULT_HARNESS)) != 0 { out = out | BROKEN_OUTSIDE_MODEL }
+    out
+}

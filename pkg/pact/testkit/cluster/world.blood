@@ -1,0 +1,571 @@
+/// The simulated world around the nodes: the plan of a run, the network,
+/// the clients' history and the bookkeeping the nemesis and the sometimes
+/// sites need.
+namespace pact.testkit.cluster
+
+/// Node ids are `1..MAX_ID`. An id is used once: a removed node's id never
+/// comes back, as etcd requires.
+pub const MAX_ID: u64 = 11
+
+priv const SLOTS: u64 = 12
+
+/// The situations a sweep must reach at least once. `run` reports each to
+/// the `verify.ReachTracker` as a `sometimes` site.
+pub const SITE_LEADER_CRASH: str = "a leader crashed and another was elected"
+pub const SITE_REAPPLIED: str = "a node restarted and re-applied entries"
+pub const SITE_SNAPSHOT: str = "a follower was caught up by snapshot"
+pub const SITE_INSTALL_AFTER_CRASH: str = "a snapshot was installed after a crash in the middle of the install"
+pub const SITE_DEPOSED: str = "a partitioned leader was deposed"
+pub const SITE_LOST: str = "a stale leader's proposal was lost"
+pub const SITE_DUPLICATED: str = "a message was duplicated"
+pub const SITE_DROPPED: str = "a message was dropped"
+pub const SITE_REORDERED: str = "a message was delivered out of order"
+pub const SITE_UNSYNCED: str = "a power cut lost an unsynced write"
+pub const SITE_REPAIR: str = "the store repaired a holed WAL tail"
+pub const SITE_CONF: str = "a conf change was applied"
+pub const SITE_JOINT: str = "a joint configuration was entered and left"
+pub const SITE_LEADER_REMOVED: str = "a node was removed while leader"
+pub const SITE_PROMOTED: str = "a learner was promoted"
+pub const SITE_READ: str = "a read was served"
+pub const SITE_TRANSFER: str = "leadership was transferred"
+pub const SITE_SPLIT: str = "two candidates split a vote"
+// Beyond the required ones.
+pub const SITE_RECOVERY_CRASH: str = "a node crashed while recovering"
+pub const SITE_WRITE_CRASH: str = "a node crashed inside a write"
+pub const SITE_FOLLOWER_READ: str = "a read was served by a follower"
+pub const SITE_REPEAT: str = "a retried write was recognised as a repeat"
+pub const SITE_JOINED: str = "an added node caught up and applied entries"
+pub const SITE_ONE_WAY: str = "a one-way partition was made"
+pub const SITE_KV_FLUSH: str = "the store's engine flushed its memtable"
+pub const SITE_STALLED_CAMPAIGN: str = "a node with a stalled disk timed out"
+
+/// Not a site a sweep must reach: a run that ended in the one state from
+/// which no leader can be elected although nothing is broken. See
+/// `stranded` in run.blood and docs/node.md, "Removing a node".
+pub const SITE_STRANDED: str = "a removed node with the longest log stranded the cluster (upstream hazard)"
+
+/// Not a site a sweep must reach either: the operator of the quiet period
+/// removed a learner that could not catch up. A voter demoted to learner
+/// while it was behind refuses the snapshot that would make it a learner
+/// (`restore` in raft.go: "can't become learner when restores snapshot"),
+/// and one that campaigns in a stale configuration ignores the leader's
+/// lower term unless pre-vote or check-quorum is on. Upstream behaviour.
+pub const SITE_STUCK_LEARNER: str = "a demoted voter could not catch up and was removed (upstream hazard)"
+
+/// Not required either: the cluster did not settle in two hundred quiet
+/// rounds without pre-vote, and did once every node was restarted with it.
+/// Members left behind in old configurations stand for election in ever
+/// higher terms and cannot win; they ignore the vote requests of the
+/// members that could, and the appends of a leader they are needed by,
+/// because those carry a lower term, and do not answer them, so the lower
+/// terms never catch up (`Step` in raft.go, the `m.Term < r.Term` branch:
+/// without `PreVote` or `CheckQuorum` nothing gets a reply). Upstream
+/// behaviour, and the reason etcd recommends `PreVote`.
+pub const SITE_NEEDED_PREVOTE: str = "the cluster did not settle until pre-vote was switched on (upstream hazard)"
+
+/// The hazards: states of upstream Raft the simulation steps around
+/// instead of failing on. Counted, not required.
+pub fn hazards() -> Vec<str> { [SITE_STRANDED, SITE_STUCK_LEARNER, SITE_NEEDED_PREVOTE] }
+
+/// Every site, the required ones first.
+pub fn sites() -> Vec<str> {
+    [
+        SITE_LEADER_CRASH, SITE_REAPPLIED, SITE_SNAPSHOT, SITE_INSTALL_AFTER_CRASH, SITE_DEPOSED, SITE_LOST,
+        SITE_DUPLICATED, SITE_DROPPED, SITE_REORDERED, SITE_UNSYNCED, SITE_REPAIR, SITE_CONF, SITE_JOINT,
+        SITE_LEADER_REMOVED, SITE_PROMOTED, SITE_READ, SITE_TRANSFER, SITE_SPLIT,
+        SITE_RECOVERY_CRASH, SITE_WRITE_CRASH, SITE_FOLLOWER_READ, SITE_REPEAT, SITE_JOINED, SITE_ONE_WAY,
+        SITE_KV_FLUSH, SITE_STALLED_CAMPAIGN,
+    ]
+}
+
+/// What a caller may fix about a run. Everything else is drawn from the
+/// seed.
+@derive(Copy)
+pub struct Config {
+    /// Scheduler steps under the nemesis, before the quiet period.
+    pub steps: u64 = 5000
+    /// Rounds the quiet period may take to converge. One round ticks every
+    /// node once.
+    pub quiet_rounds: u64 = 400
+    /// No faults at all: the workload on a healthy cluster.
+    pub calm: bool = false
+    /// Keep every event, not only the last ones.
+    pub trace: bool = false
+    /// A fault of the simulation itself, to show that the checkers and the
+    /// failure report work: see `Sabotage`.
+    pub sabotage: Sabotage = .None
+}
+
+/// Ways to make the simulated world break a promise the nodes rely on. A
+/// sweep with one of these must fail.
+@derive(Copy, Eq)
+pub enum Sabotage {
+    None
+    /// A disk sometimes comes back empty after a restart.
+    Amnesia
+}
+
+/// The knobs of one run, drawn from its seed.
+pub struct Plan {
+    pub seed: u64
+    pub initial: u64
+    pub pre_vote: bool
+    pub check_quorum: bool
+    pub step_down_on_removal: bool
+    pub heartbeat_tick: u64
+    pub snapshot_every: u64
+    pub keep_entries: u64
+    pub max_size_per_msg: u64
+    pub max_inflight_msgs: u64
+    pub tiny_kv: bool
+    /// Largest padding of a command, in bytes.
+    pub pad: u64
+    // Which fault classes this run has (swarm testing: a run without some
+    // class goes deeper into the others).
+    pub crashes: bool
+    pub partitions: bool
+    pub loss: bool
+    pub duplication: bool
+    pub reordering: bool
+    pub membership: bool
+    pub transfers: bool
+    pub stalls: bool
+    pub skew: bool
+    pub campaigns: bool
+    /// The cluster starts as one node that takes a snapshot of itself
+    /// early and never by itself again, and grows from there: its stored
+    /// configuration stays the one-voter one, far behind its log. Messages
+    /// are small, so a restarted node gets its committed entries a few per
+    /// `Ready` and is, for a while, a node that has applied less of the
+    /// configuration than it knows to be committed. One run in eight.
+    pub grow: bool
+}
+
+pub fn Plan.draw(seed: u64, config: Config, mut r: Rng) -> Plan {
+    let pick = r.below(20)
+    let initial: u64 = if pick < 12 { 3 } else if pick < 17 { 5 } else if pick < 19 { 4 } else { 1 }
+    let snaps: [u64; 6] = [4, 8, 16, 32, 64, 0]
+    let keeps: [u64; 4] = [0, 2, 8, 16]
+    let sizes: [u64; 4] = [pact.NO_LIMIT, pact.NO_LIMIT, 2048, 256]
+    let flights: [u64; 3] = [256, 4, 1]
+    let pads: [u64; 4] = [0, 0, 700, 1800]
+    let p = Plan {
+        seed, initial,
+        pre_vote: r.chance(1, 2),
+        check_quorum: r.chance(1, 2),
+        step_down_on_removal: r.chance(1, 2),
+        heartbeat_tick: r.span(1, 3),
+        snapshot_every: snaps[r.below(6)],
+        keep_entries: keeps[r.below(4)],
+        max_size_per_msg: sizes[r.below(4)],
+        max_inflight_msgs: flights[r.below(3)],
+        tiny_kv: r.chance(1, 4),
+        pad: pads[r.below(4)],
+        crashes: r.chance(4, 5),
+        partitions: r.chance(4, 5),
+        loss: r.chance(3, 4),
+        duplication: r.chance(3, 4),
+        reordering: r.chance(3, 4),
+        membership: r.chance(3, 4),
+        transfers: r.chance(3, 4),
+        stalls: r.chance(1, 2),
+        skew: r.chance(3, 4),
+        campaigns: r.chance(1, 2),
+        grow: r.chance(1, 8),
+    }
+    if p.grow {
+        p.initial = 1
+        p.snapshot_every = 0
+        p.max_size_per_msg = 256
+        p.membership = true
+        p.crashes = true
+        p.stalls = true
+    }
+    if config.calm {
+        p.grow = false
+        p.crashes = false
+        p.partitions = false
+        p.loss = false
+        p.duplication = false
+        p.reordering = false
+        p.membership = false
+        p.transfers = false
+        p.stalls = false
+        p.skew = false
+        p.campaigns = false
+    }
+    p
+}
+
+pub fn Plan.to_str(p: Plan) -> str {
+    let s = "nodes ${p.initial}"
+    if p.pre_vote { s.push(" prevote") }
+    if p.check_quorum { s.push(" checkquorum") }
+    if p.step_down_on_removal { s.push(" stepdown") }
+    s.push(" heartbeat ${p.heartbeat_tick}")
+    s.push(" snapshot-every ${p.snapshot_every} keep ${p.keep_entries} inflight ${p.max_inflight_msgs} pad ${p.pad}")
+    if p.max_size_per_msg != pact.NO_LIMIT { s.push(" msg-bytes ${p.max_size_per_msg}") }
+    if p.tiny_kv { s.push(" tiny-kv") }
+    s.push("; faults:")
+    if p.crashes { s.push(" crash") }
+    if p.partitions { s.push(" partition") }
+    if p.loss { s.push(" loss") }
+    if p.duplication { s.push(" dup") }
+    if p.reordering { s.push(" reorder") }
+    if p.membership { s.push(" membership") }
+    if p.transfers { s.push(" transfer") }
+    if p.stalls { s.push(" stall") }
+    if p.skew { s.push(" skew") }
+    if p.campaigns { s.push(" campaign") }
+    if p.grow { s.push("; grows from one node") }
+    s
+}
+
+/// The store options of a run: the engine's defaults, or a memtable small
+/// enough that the engine rolls its log, flushes and compacts.
+pub fn Plan.store(p: Plan) -> pact.store.Options {
+    if p.tiny_kv {
+        return pact.store.Options { kv: kv.Config { memtable_bytes: 2048, l0_trigger: 2, l1_max_bytes: 8192, level_ratio: 2, target_file_bytes: 4096, blob_threshold: 0 } }
+    }
+    pact.store.Options {}
+}
+
+/// The options node `id` is opened with. `peers` is empty for a node that
+/// joins later.
+pub fn Plan.options(p: Plan, id: u64, peers: Vec<u64>) -> pact.node.Options {
+    pact.node.Options {
+        raft: pact.Config {
+            id, election_tick: 10, heartbeat_tick: p.heartbeat_tick,
+            max_size_per_msg: p.max_size_per_msg, max_inflight_msgs: p.max_inflight_msgs,
+            check_quorum: p.check_quorum, pre_vote: p.pre_vote,
+            step_down_on_removal: p.step_down_on_removal,
+            seed: p.seed.wrapping_mul(31).wrapping_add(id),
+        },
+        store: p.store(),
+        peers: peers.clone(),
+        snapshot_every: p.snapshot_every,
+        keep_entries: p.keep_entries,
+    }
+}
+
+/// The network: one queue per directed link, and which links are cut.
+pub struct Net {
+    pub queues: Vec<Vec<pact.pb.Message>> = []
+    pub blocked: Vec<bool> = []
+    pub queued: u64 = 0
+}
+
+pub fn Net.new() -> Net {
+    let n = Net {}
+    for _ in 0..SLOTS * SLOTS {
+        n.queues.push([])
+        n.blocked.push(false)
+    }
+    n
+}
+
+pub fn link(from: u64, to: u64) -> u64 { from * SLOTS + to }
+
+pub fn Net.is_blocked(n: Net, from: u64, to: u64) -> bool { n.blocked[link(from, to)] }
+
+/// Cuts the link. What was on it is lost and handed back, so that the
+/// senders can be told.
+pub fn Net.block(mut n: Net, from: u64, to: u64) -> Vec<pact.pb.Message> {
+    let l = link(from, to)
+    n.blocked[l] = true
+    n.queued -= n.queues[l].len()
+    let lost = n.queues[l].clone()
+    n.queues[l] = []
+    lost
+}
+
+pub fn Net.heal(mut n: Net) {
+    for l in 0..n.blocked.len() { n.blocked[l] = false }
+}
+
+pub fn Net.any_blocked(n: Net) -> bool {
+    for b in n.blocked {
+        if b { return true }
+    }
+    false
+}
+
+pub fn Net.push(mut n: Net, move m: pact.pb.Message) {
+    let l = link(m.from(), m.to())
+    n.queues[l].push(move m)
+    n.queued += 1
+}
+
+/// The `k`th queued message counting across links, as `(link, 0)`: a
+/// uniform choice among the messages picks a link in proportion to its
+/// backlog.
+pub fn Net.pick(n: Net, k: u64) -> u64 {
+    let left = k
+    for l in 0..n.queues.len() {
+        let len = n.queues[l].len()
+        if left < len { return l }
+        left -= len
+    }
+    0
+}
+
+/// One simulated node id.
+@derive(Copy)
+pub struct Member {
+    pub id: u64
+    /// The id was started at some point.
+    pub used: bool = false
+    /// It has a running node, at `pos` in the node list.
+    pub up: bool = false
+    pub pos: u64 = 0
+    /// How many times it was opened.
+    pub life: u64 = 0
+    /// Its `Ready` processing is suspended until this step: a slow disk.
+    pub stalled_until: u64 = 0
+    /// It was given input since its last `advance_ready`.
+    pub dirty: bool = false
+    /// A power cut is armed on its disk.
+    pub armed: bool = false
+    /// Ticks it gets relative to the others: clock skew.
+    pub rate: u64 = 2
+    /// How much of this life's journal the checker has seen.
+    pub journal_at: u64 = 0
+    /// The highest index it ever applied, in any life.
+    pub high: u64 = 0
+    /// What its store held when it went down.
+    pub claim: Claim = Claim {}
+    /// It went down inside a write.
+    pub in_flight: bool = false
+    /// It went down while saving a snapshot from the leader.
+    pub mid_install: bool = false
+    /// Stopped for good: it is no longer a member.
+    pub retired: bool = false
+    /// It joined after the start and has not applied anything yet.
+    pub joining: bool = false
+    pub term: u64 = 0
+    /// Ticks it got while stalled since it last handled a `Ready`.
+    pub stalled_ticks: u64 = 0
+    /// It has been part of a configuration some node applied.
+    pub was_member: bool = false
+    /// The last term it was seen standing as a candidate in.
+    pub cand_term: u64 = 0
+    /// The highest index it applied in earlier lives.
+    pub high_before: u64 = 0
+    /// On the small side of a partition.
+    pub cut: bool = false
+}
+
+/// How a client's write stands.
+@derive(Copy, Eq)
+pub enum WriteState {
+    /// Appended at a leader that is still running: the outcome will come.
+    Pending
+    /// No outcome will come from where it was proposed: it may or may not
+    /// be applied. The client may propose it again.
+    Open
+    /// Acknowledged.
+    Done
+    /// The client gave up; the write may still be applied.
+    Abandoned
+}
+
+pub struct Write {
+    pub cmd: Command
+    pub state: WriteState
+    /// The highest finished position when the client first invoked it.
+    pub floor: u64
+    pub invoked: u64
+    // The attempt in flight: where it was appended.
+    pub node: u64 = 0
+    pub life: u64 = 0
+    pub index: u64 = 0
+    pub term: u64 = 0
+    pub attempts: u64 = 0
+}
+
+pub struct ReadOp {
+    pub node: u64
+    pub life: u64
+    pub key: u64
+    pub floor: u64
+    pub invoked: u64
+    pub done: bool = false
+}
+
+@derive(Copy)
+pub struct Client {
+    pub seq: u64 = 0
+    /// Its current write, as an index into the history.
+    pub current: Option<u64> = .None
+}
+
+/// Counters of one run.
+@derive(Copy)
+pub struct Counts {
+    pub steps: u64 = 0
+    pub delivered: u64 = 0
+    pub dropped: u64 = 0
+    pub duplicated: u64 = 0
+    pub reordered: u64 = 0
+    pub ticks: u64 = 0
+    pub readies: u64 = 0
+    pub crashes: u64 = 0
+    pub restarts: u64 = 0
+    pub partitions: u64 = 0
+    pub writes: u64 = 0
+    pub acked: u64 = 0
+    pub reads: u64 = 0
+    pub reads_served: u64 = 0
+    pub conf_changes: u64 = 0
+    pub installs: u64 = 0
+    pub leaders: u64 = 0
+    pub applied: u64 = 0
+    pub quiet_rounds: u64 = 0
+    /// Runs that ended stranded: see `SITE_STRANDED`.
+    pub stranded: u64 = 0
+    /// Learners removed because they could not catch up: `SITE_STUCK_LEARNER`.
+    pub stuck_learners: u64 = 0
+    /// Runs that needed pre-vote switched on: `SITE_NEEDED_PREVOTE`.
+    pub needed_prevote: u64 = 0
+}
+
+pub fn Counts.add(mut a: Counts, b: Counts) {
+    a.steps += b.steps
+    a.delivered += b.delivered
+    a.dropped += b.dropped
+    a.duplicated += b.duplicated
+    a.reordered += b.reordered
+    a.ticks += b.ticks
+    a.readies += b.readies
+    a.crashes += b.crashes
+    a.restarts += b.restarts
+    a.partitions += b.partitions
+    a.writes += b.writes
+    a.acked += b.acked
+    a.reads += b.reads
+    a.reads_served += b.reads_served
+    a.conf_changes += b.conf_changes
+    a.installs += b.installs
+    a.leaders += b.leaders
+    a.applied += b.applied
+    a.quiet_rounds += b.quiet_rounds
+    a.stranded += b.stranded
+    a.stuck_learners += b.stuck_learners
+    a.needed_prevote += b.needed_prevote
+}
+
+/// Events: everything that happened, as scheduler steps plus what they did.
+pub fn Counts.events(c: Counts) -> u64 {
+    c.delivered + c.dropped + c.ticks + c.readies + c.crashes + c.restarts + c.partitions + c.writes + c.reads + c.quiet_rounds
+}
+
+priv const RECENT: u64 = 60
+
+/// Everything outside the nodes.
+pub struct World {
+    pub plan: Plan
+    pub config: Config
+    pub rng: Rng
+    pub step: u64 = 0
+    pub members: Vec<Member> = []
+    /// Ids of the running nodes, in the order of the node list.
+    pub order: Vec<u64> = []
+    pub next_id: u64 = 1
+    pub net: Net
+    pub check: Checker
+    pub writes: Vec<Write> = []
+    pub reads: Vec<ReadOp> = []
+    /// Every proposal a node accepted as leader: `(node, life, index)` to
+    /// the term it was appended in. What a node reports about its own
+    /// proposals is checked against this.
+    pub attempts: Map<(u64, u64, u64), u64> = Map.new()
+    pub clients: Vec<Client> = []
+    pub counts: Counts = Counts {}
+    /// The last events, oldest first once `recent_at` is taken into
+    /// account; all of them with `Config.trace`.
+    pub recent: Vec<str> = []
+    pub recent_at: u64 = 0
+    /// The quiet period has begun: no more faults.
+    pub quiet: bool = false
+    // What the sometimes sites wait for.
+    /// Leaders that crashed: `(id, term)`.
+    pub crashed_leaders: Vec<(u64, u64)> = []
+    /// A leader cut off from everyone: `(id, term)`.
+    pub isolated: Option<(u64, u64)> = .None
+    /// A transfer asked for: `(to, term)`.
+    pub transfer: Option<(u64, u64)> = .None
+    /// Candidates seen per term: `(term, id)`.
+    pub candidates: Vec<(u64, u64)> = []
+    pub joint_entered: bool = false
+    /// The last value a client wrote: every write has its own.
+    pub value: u64 = 0
+    /// Writes of the quiet period's background client so far.
+    pub background: u64 = 0
+    /// In a `Plan.grow` run: node 1 has taken its early snapshot.
+    pub grown: bool = false
+}
+
+pub fn World.new(seed: u64, config: Config) -> World {
+    let rng = Rng.new(seed)
+    let plan = Plan.draw(seed, config, mut rng)
+    let w = World { plan, config, rng, net: Net.new(), check: Checker.new(0) }
+    for id in 0..SLOTS { w.members.push(Member { id }) }
+    for _ in 0..4 { w.clients.push(Client {}) }
+    w
+}
+
+/// Remembers an event for the failure report.
+pub fn World.note(mut w: World, move what: str) {
+    let line = "${w.step}: $what"
+    if w.config.trace || w.recent.len() < RECENT {
+        w.recent.push(move line)
+    } else {
+        w.recent[w.recent_at] = move line
+        w.recent_at = (w.recent_at + 1) % RECENT
+    }
+}
+
+/// The remembered events, oldest first.
+pub fn World.history(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = w.recent.len()
+    let start = if w.config.trace || n < RECENT { 0 } else { w.recent_at }
+    for i in 0..n { out.push(w.recent[(start + i) % n].clone()) }
+    out
+}
+
+/// Ids of the running nodes that are not stopped for good.
+pub fn World.up_ids(w: World) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in w.members {
+        if m.up { out.push(m.id) }
+    }
+    out
+}
+
+pub fn World.down_ids(w: World) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in w.members {
+        if m.used && !m.up && !m.retired { out.push(m.id) }
+    }
+    out
+}
+
+pub fn has_id(ids: [u64], id: u64) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+/// Every id the configuration names.
+pub fn conf_ids(c: pact.pb.ConfState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for group in [c.voters.view_of(), c.voters_outgoing.view_of(), c.learners.view_of(), c.learners_next.view_of()] {
+        for id in group {
+            if !has_id(out, id) { out.push(id) }
+        }
+    }
+    out.sort()
+    out
+}

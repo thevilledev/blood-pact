@@ -1,0 +1,43 @@
+log-level none
+----
+ok
+
+add-nodes 2 voters=(1,2,3) index=3 inflight=1 prevote=true step-down-on-removal=true async-storage-writes=true
+----
+ok
+
+campaign 2
+----
+ok
+
+add-nodes 1 voters=(1,2,3) index=3 async-storage-writes=true prevote=true inflight=1 step-down-on-removal=true
+----
+ok
+
+campaign 2
+----
+ok
+
+raft-log 3
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+stabilize
+----
+ok
+
+stabilize
+----
+ok
+
+raft-state
+----
+ok

@@ -1,0 +1,352 @@
+/// One run of the simulation from its seed to its verdict, and sweeps over
+/// many seeds.
+namespace pact.testkit.cluster
+
+/// How a run ended.
+pub struct Outcome {
+    pub seed: u64
+    /// The invariant that broke, if one did.
+    pub violation: Option<Violation> = .None
+    /// The step it broke at, or the last step.
+    pub step: u64 = 0
+    pub plan: str = ""
+    pub counts: Counts = Counts {}
+    /// The last events before the end, oldest first.
+    pub history: Vec<str> = []
+}
+
+pub fn Outcome.ok(o: Outcome) -> bool { o.violation is .None }
+
+/// The name of the test that runs one seed: `Outcome.report` prints the
+/// command that replays a failure through it.
+pub const SEED_TEST: str = "cluster: one run per seed holds every invariant"
+
+/// The failure, for a person: the seed, the step, what broke, the last
+/// events, and the command that runs exactly this run again.
+pub fn Outcome.report(o: Outcome) -> str {
+    let s = "cluster simulation: seed ${o.seed} "
+    match o.violation {
+        .Some(v) => s.push("broke ${v.property} at step ${o.step}\n  ${v.detail}\n"),
+        .None => s.push("passed, ${o.step} steps\n"),
+    }
+    s.push("  plan: ${o.plan}\n")
+    let full = "pact.testkit.cluster.$SEED_TEST"
+    s.push("  replay: blood test --replay 'bt1_${full.len()}_${full}_${o.seed}' --engine native\n")
+    s.push("      or: blood test pkg/pact/testkit/cluster/ -k '$SEED_TEST' --seed ${o.seed}\n")
+    s.push("  last events (step: event):\n")
+    for line in o.history { s.push("    $line\n") }
+    s
+}
+
+priv fn close_all(move nodes: Vec<pact.node.Node<Kv>>) needs { std.sys.Fs } {
+    nodes.drain_with { move n => pact.node.Node.close_quiet(move n) }
+}
+
+/// Whether the cluster has settled: one leader, and every member of the
+/// configuration is up, follows it, and has applied everything any node
+/// ever applied.
+priv fn converged(w: World, nodes: Vec<pact.node.Node<Kv>>) -> bool {
+    let conf = w.check.conf()
+    if conf.voters_outgoing.len() > 0 { return false }
+    let ids = conf_ids(conf)
+    if ids.len() == 0 { return false }
+    let .Some(leader) = a_leader(w, nodes) else { return false }
+    let term = nodes[w.members[leader].pos].term()
+    let want = w.check.applied()
+    for id in ids {
+        let m = w.members[id]
+        if !m.up { return false }
+        let n = nodes[m.pos]
+        if n.applied() != want || n.term() != term { return false }
+        if id != leader && (n.is_leader() || n.leader() != leader) { return false }
+    }
+    // A leader demoted to learner goes on leading unless it is configured
+    // to step down, as in etcd; one that was removed is taken away first.
+    has_id(ids, leader)
+}
+
+/// Where every node stands, for a liveness failure.
+priv fn standing(w: World, nodes: Vec<pact.node.Node<Kv>>) -> str {
+    let s = "configuration ${conf_str(w.check.conf())}, applied up to ${w.check.applied()};"
+    for id in 1..MAX_ID + 1 {
+        let m = w.members[id]
+        if !m.used { continue }
+        if m.retired {
+            s.push(" $id: retired;")
+        } else if !m.up {
+            s.push(" $id: down;")
+        } else {
+            let st = nodes[m.pos].status()
+            s.push(" $id: ${st.role.name()} term ${st.term} leader ${st.leader} commit ${st.commit} applied ${st.applied} last ${st.last} ${conf_str(st.conf)};")
+        }
+    }
+    s
+}
+
+/// Whether the cluster is in the one state it cannot leave although every
+/// node is up and every message arrives: a node that is no longer in the
+/// configuration holds a longer log than every voter, and some voter has
+/// not learned that the change is committed. That voter still counts votes
+/// in the old configuration and needs the removed node's vote; the removed
+/// node refuses it, because its own log is longer, and cannot stand itself,
+/// because it applied its own removal. This is upstream behaviour (etcd's
+/// raft does the same), reached when a leader is removed, appends once
+/// more, and its last messages are lost.
+priv fn stranded(w: World, nodes: Vec<pact.node.Node<Kv>>) -> bool {
+    let conf = w.check.conf()
+    let ids = conf_ids(conf)
+    let at = w.check.conf_index()
+    let behind = false
+    for v in conf.voters {
+        if w.members[v].up && nodes[w.members[v].pos].applied() < at { behind = true }
+    }
+    if !behind { return false }
+    for id in 1..MAX_ID + 1 {
+        let m = w.members[id]
+        if !m.up || !m.was_member || has_id(ids, id) { continue }
+        let mine = nodes[m.pos].durable()
+        if nodes[m.pos].applied() < at { continue }
+        let longest = true
+        for v in conf.voters {
+            if !w.members[v].up { continue }
+            let d = nodes[w.members[v].pos].durable()
+            if d.last_term > mine.last_term || (d.last_term == mine.last_term && d.last >= mine.last) { longest = false }
+        }
+        if longest { return true }
+    }
+    false
+}
+
+/// One round of the quiet period: everyone is up, every clock ticks once,
+/// every message arrives.
+priv fn quiet_round(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    w.step += 1
+    w.counts.quiet_rounds += 1
+    retire(mut w, mut nodes, true, mut rt)?
+    for id in 1..MAX_ID + 1 {
+        let m = w.members[id]
+        if m.used && !m.up && !m.retired { start(mut w, mut nodes, id, false, mut rt)? }
+    }
+    let conf = w.check.conf()
+    if conf.voters_outgoing.len() > 0 && !conf.auto_leave() && w.counts.quiet_rounds % 8 == 1 { leave_joint(mut w, mut nodes, mut rt)? }
+    // A learner that has not even applied the latest configuration after
+    // sixty rounds of a perfect network will not: the operator removes it.
+    if w.counts.quiet_rounds >= 60 && w.counts.quiet_rounds % 20 == 0 && conf.voters_outgoing.len() == 0 {
+        for l in conf.learners {
+            if w.members[l].up && nodes[w.members[l].pos].applied() < w.check.conf_index() {
+                let _ = rt.sometimes(SITE_STUCK_LEARNER, true)
+                w.counts.stuck_learners += 1
+                remove_node(mut w, mut nodes, l, mut rt)?
+                break
+            }
+        }
+    }
+    // Without pre-vote, members left in old configurations can keep
+    // everyone from being elected for good: the operator restarts every
+    // node with pre-vote on.
+    if w.counts.quiet_rounds == 200 && !w.plan.pre_vote {
+        w.plan.pre_vote = true
+        let _ = rt.sometimes(SITE_NEEDED_PREVOTE, true)
+        w.counts.needed_prevote += 1
+        w.note("not settled in 200 quiet rounds: every node restarts with pre-vote")
+        let up = w.order.clone()
+        for id in up { take_down(mut w, mut nodes, id, .Stop, mut rt) }
+        for id in up { start(mut w, mut nodes, id, false, mut rt)? }
+    }
+    // The clients go on writing: a trickle, through the leader.
+    if w.counts.quiet_rounds % 8 == 4 {
+        if a_leader(w, nodes) is .Some(leader) {
+            w.value += 1
+            w.background += 1
+            let cmd = Command { client: 99, seq: w.background, key: w.rng.below(KEYS), value: w.value }
+            w.writes.push(Write { cmd, state: .Open, floor: w.check.floor(), invoked: w.step })
+            w.counts.writes += 1
+            propose_write(mut w, mut nodes, w.writes.len() - 1, leader, mut rt)?
+        }
+    }
+    let ids = w.order.clone()
+    for id in ids {
+        if w.members[id].up { tick_node(mut w, mut nodes, id, mut rt)? }
+    }
+    let budget: u64 = 4000
+    while w.net.queued > 0 && budget > 0 {
+        budget -= 1
+        let l = w.net.pick(w.rng.below(w.net.queued))
+        let .Some(m) = (try w.net.queues[l].remove(0)).ok() else { break }
+        w.net.queued -= 1
+        w.note("deliver ${msg_str(m)}")
+        hand(mut w, mut nodes, move m, mut rt)?
+    }
+    let rest = w.order.clone()
+    for id in rest {
+        if w.members[id].up && w.members[id].dirty { ready(mut w, mut nodes, id, mut rt)? }
+    }
+}
+
+/// The end of a run: no more faults. The network heals, everyone restarts,
+/// removed nodes are taken away, and the cluster must settle; then a fresh
+/// write must go through and reach every member.
+priv fn quiet(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    w.quiet = true
+    heal(mut w)
+    for id in 1..MAX_ID + 1 {
+        w.members[id].stalled_until = 0
+        if w.members[id].armed {
+            Current.select(id)
+            let _ = disk(.Cut { at: 0, before: false })
+            w.members[id].armed = false
+        }
+    }
+    w.note("the quiet period begins")
+    let rounds: u64 = 0
+    while !converged(w, nodes) {
+        if rounds >= 100 && rounds % 20 == 0 && stranded(w, nodes) {
+            let _ = rt.sometimes(SITE_STRANDED, true)
+            w.counts.stranded += 1
+            w.note("stranded: ${standing(w, nodes)}")
+            return
+        }
+        if rounds >= w.config.quiet_rounds { fail broke("liveness", "the cluster did not settle in $rounds quiet rounds: ${standing(w, nodes)}") }
+        quiet_round(mut w, mut nodes, mut rt)?
+        rounds += 1
+    }
+    w.value += 1
+    let cmd = Command { client: 100, seq: 1, key: 0, value: w.value }
+    w.writes.push(Write { cmd, state: .Open, floor: w.check.floor(), invoked: w.step })
+    let at = w.writes.len() - 1
+    let more: u64 = 0
+    while !(w.writes[at].state is .Done && converged(w, nodes)) {
+        if more >= w.config.quiet_rounds { fail broke("liveness", "a fresh write did not reach every member in $more quiet rounds: ${standing(w, nodes)}") }
+        if !(w.writes[at].state is .Done) && !(w.writes[at].state is .Pending) {
+            if a_leader(w, nodes) is .Some(leader) { propose_write(mut w, mut nodes, at, leader, mut rt)? }
+        }
+        quiet_round(mut w, mut nodes, mut rt)?
+        more += 1
+    }
+    // Every member holds the same state and the same configuration.
+    let conf = w.check.conf()
+    let want = w.check.applied()
+    for id in conf_ids(conf) {
+        let n = nodes[w.members[id].pos]
+        w.check.state(id, n.applied(), n.state_machine().digest())?
+        if n.applied() != want { fail broke("liveness", "node $id ended at index ${n.applied()}, the log was applied up to $want") }
+        if !same_conf(n.status().conf, conf) { fail broke("membership", "node $id ended with ${conf_str(n.status().conf)}, the log gives ${conf_str(conf)}") }
+    }
+    // Two candidates in one term and no leader for it: a split vote.
+    for i in 0..w.candidates.len() {
+        let c = w.candidates[i]
+        if w.check.leader_of(c.0) is .Some(_) { continue }
+        for j in 0..i {
+            if w.candidates[j].0 == c.0 && w.candidates[j].1 != c.1 { let _ = rt.sometimes(SITE_SPLIT, true) }
+        }
+    }
+}
+
+priv fn drive(mut w: World, mut nodes: Vec<pact.node.Node<Kv>>, mut rt: verify.ReachTracker) needs { Current, std.sim.Disk, std.sys.Fs } fails { Violation } {
+    for id in 1..w.plan.initial + 1 {
+        w.members[id].rate = if w.plan.skew { w.rng.span(1, 4) } else { 2 }
+        start(mut w, mut nodes, id, false, mut rt)?
+    }
+    w.next_id = w.plan.initial + 1
+    while w.step < w.config.steps { step_once(mut w, mut nodes, mut rt)? }
+    quiet(mut w, mut nodes, mut rt)?
+}
+
+/// Runs seed `seed` on the disks in scope, which it empties first. Sites
+/// reached are recorded in `rt`.
+pub fn run(seed: u64, config: Config, mut rt: verify.ReachTracker) -> Outcome needs { Current, std.sim.Disk, std.sys.Fs } {
+    for id in 0..MAX_ID + 1 {
+        Current.select(id)
+        let _ = disk(.Reset)
+    }
+    let w = World.new(seed, config)
+    w.check = Checker.new(w.plan.initial)
+    let nodes: Vec<pact.node.Node<Kv>> = Vec.new_linear()
+    let got = try drive(mut w, mut nodes, mut rt)
+    close_all(move nodes)
+    let o = Outcome { seed, step: w.step, plan: w.plan.to_str(), counts: w.counts }
+    if got is .Err(v) {
+        o.violation = .Some(v)
+        o.history = w.history()
+    } else if config.trace {
+        o.history = w.history()
+    }
+    o
+}
+
+/// Runs seed `seed` on fresh disks.
+pub fn run_seed(seed: u64, config: Config, mut rt: verify.ReachTracker) -> Outcome {
+    provide { Current.Cell, Disks, std.sys.SimFs } {
+        run(seed, config, mut rt)
+    }
+}
+
+/// Declares every site, so that one never reached fails `check_all`.
+pub fn expect_sites(mut rt: verify.ReachTracker) {
+    for name in sites() { rt.expect(.Sometimes, name) }
+}
+
+/// What a sweep did.
+pub struct Sweep {
+    pub runs: u64 = 0
+    pub counts: Counts = Counts {}
+    /// The seeds that failed, in order.
+    pub failed: Vec<u64> = []
+    /// One line per failed seed: what broke.
+    pub lines: Vec<str> = []
+    /// The first run that failed.
+    pub first: Option<Outcome> = .None
+}
+
+/// Runs the seeds `from..to`, all of them, also after a failure: how many
+/// seeds catch a bug is worth knowing.
+pub fn sweep(from: u64, to: u64, config: Config, mut rt: verify.ReachTracker) -> Sweep {
+    let s = Sweep {}
+    s.extend(from, to, config, mut rt)
+    s
+}
+
+/// Adds the seeds `from..to` to the sweep.
+pub fn Sweep.extend(mut s: Sweep, from: u64, to: u64, config: Config, mut rt: verify.ReachTracker) {
+    for seed in from..to {
+        let o = run_seed(seed, config, mut rt)
+        s.runs += 1
+        s.counts.add(o.counts)
+        if !o.ok() {
+            s.failed.push(seed)
+            if o.violation is .Some(v) {
+                let detail = if v.detail.len() > 100 { "${v.detail[0..100]}..." } else { v.detail.clone() }
+                s.lines.push("seed $seed, step ${o.step}: ${v.property}: $detail")
+            }
+            if s.first is .None { s.first = .Some(o) }
+        }
+    }
+}
+
+/// The failures of a sweep, for a person: how many seeds, which, and the
+/// first one in full.
+pub fn Sweep.failures(s: Sweep) -> str {
+    let out = "${s.failed.len()} of ${s.runs} seeds failed: ${ids_str(s.failed)}\n"
+    for line in s.lines { out.push("  $line\n") }
+    out.push("the first:\n")
+    if s.first is .Some(o) { out.push(o.report()) }
+    out
+}
+
+/// The sites of `rt` that were never reached.
+pub fn unreached(rt: verify.ReachTracker) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in sites() {
+        let hit = match rt.site(name) {
+            .Some(s) => s.hits > 0,
+            .None => false,
+        }
+        if !hit { out.push(name.clone()) }
+    }
+    out
+}
+
+pub fn Sweep.summary(s: Sweep) -> str {
+    let c = s.counts
+    "${s.runs} runs, ${c.events()} events (${c.events() / (if s.runs == 0 { 1 } else { s.runs })} per run): ${c.steps} steps, ${c.delivered} messages delivered, ${c.dropped} lost, ${c.duplicated} duplicated, ${c.reordered} out of order, ${c.ticks} ticks, ${c.readies} readies, ${c.crashes} crashes, ${c.restarts} starts, ${c.partitions} partitions, ${c.writes} writes (${c.acked} acknowledged), ${c.reads} reads (${c.reads_served} served), ${c.conf_changes} conf changes, ${c.installs} snapshots installed, ${c.leaders} leaders, ${c.applied} entries applied, ${c.quiet_rounds} quiet rounds, ${c.stranded} runs stranded, ${c.stuck_learners} stuck learners removed, ${c.needed_prevote} runs needed pre-vote"
+}

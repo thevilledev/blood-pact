@@ -1,0 +1,44 @@
+log-level none
+----
+ok
+
+add-nodes 3 voters=(2) learners=(1,3) index=2 async-storage-writes=false max-committed-size-per-ready=1 disable-conf-change-validation=false
+----
+ok
+
+campaign 2
+----
+ok
+
+stabilize
+----
+ok
+
+propose-conf-change 2
+u1 l4
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+transfer-leadership from=2 to=2
+----
+ok
+
+stabilize
+----
+ok
+
+raft-state
+----
+ok
+
+raft-log 1
+----
+ok

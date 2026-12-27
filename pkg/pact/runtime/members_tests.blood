@@ -1,0 +1,56 @@
+namespace pact.runtime
+
+priv fn member(id: u64, address: str) -> Member { Member { id, address: address.clone() } }
+
+priv fn conf(voters: Vec<u64>, learners: Vec<u64>, outgoing: Vec<u64>) -> pact.pb.ConfState {
+    pact.pb.ConfState { voters: voters.clone(), learners: learners.clone(), voters_outgoing: outgoing.clone() }
+}
+
+test "unit: a context round-trips; other bytes are not a context" {
+    let ms: Vec<Member> = [member(1, "10.0.0.1:2380"), member(0xffff_ffff_ffff_fff0, "[::1]:9"), member(3, "")]
+    assert decode_context(encode_context(ms)) == .Some(ms.clone())
+    assert decode_context(encode_context([])) == .Some([])
+    assert decode_context([]) is .None
+    assert decode_context(b"etcd member record") is .None
+    // Cut short anywhere, it is refused whole.
+    let bytes = encode_context(ms)
+    for cut in 5..bytes.len() {
+        let got = decode_context(bytes[0..cut])
+        assert got is .None || cut == 4 + 9 + 13 || cut == 4 + 9 + 13 + 9 + 7
+    }
+}
+
+test "unit: the book follows adds, re-addressing, joint changes and removals" {
+    let b = Book {}
+    b.apply(encode_context([member(1, "a:1")]), conf([1, 2], [], []))
+    // Node 2 is named by the configuration before its entry is applied.
+    assert b.members == [member(1, "a:1"), member(2, "")]
+    b.apply(encode_context([member(2, "b:2")]), conf([1, 2], [], []))
+    b.apply(encode_context([member(3, "c:3")]), conf([1, 2], [3], []))
+    assert b.members == [member(1, "a:1"), member(2, "b:2"), member(3, "c:3")]
+    // Promotion without a context keeps the address.
+    b.apply([], conf([1, 2, 3], [], []))
+    assert b.address(3) == "c:3"
+    // Re-addressing.
+    b.apply(encode_context([member(2, "b:22")]), conf([1, 2, 3], [], []))
+    assert b.address(2) == "b:22"
+    // An address for an id the configuration does not name is not taken.
+    b.apply(encode_context([member(9, "x:9")]), conf([1, 2, 3], [], []))
+    assert !b.contains(9) && !b.was_removed(9)
+    // A joint change that replaces 3 by 4: 3 stays until the joint
+    // configuration is left.
+    b.apply(encode_context([member(4, "d:4")]), conf([1, 2, 4], [], [1, 2, 3]))
+    assert b.address(3) == "c:3" && b.address(4) == "d:4" && b.removed.len() == 0
+    b.apply([], conf([1, 2, 4], [], []))
+    assert !b.contains(3) && b.was_removed(3) && b.address(3) == ""
+    assert b.members.len() == 3
+    // A plain removal.
+    b.apply([], conf([1, 4], [], []))
+    assert b.removed == [2, 3]
+    // An id that comes back is a member again.
+    b.apply(encode_context([member(2, "b:222")]), conf([1, 2, 4], [], []))
+    assert b.removed == [3] && b.address(2) == "b:222"
+    assert Book.decode(b.encode()) == .Some(b.clone())
+    let bytes = b.encode()
+    for cut in 0..bytes.len() { assert Book.decode(bytes[0..cut]) is .None }
+}

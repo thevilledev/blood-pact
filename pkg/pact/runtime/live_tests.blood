@@ -1,0 +1,534 @@
+/// The runtime as a server would run it: `serve` per node on native
+/// threads, real sockets on 127.0.0.1, real directories, the real clock.
+///
+/// Nothing here waits a fixed time for something to have happened: every
+/// wait is for a condition, with a deadline. The only sleeps are the pauses
+/// of a client before it tries again.
+namespace pact.runtime
+
+priv const LIVE_CLUSTER: u64 = 0xB100D_5
+
+priv fn live_config(id: u64) -> Config {
+    let net = pact.net.Config.new(LIVE_CLUSTER, id)
+    net.backoff_base_ms = 20
+    net.backoff_cap_ms = 200
+    Config {
+        cluster_id: LIVE_CLUSTER, id, tick_ms: 50, election_ticks: 10, heartbeat_ticks: 1, seed: id,
+        // Small, so that a node that was away, or is new, needs a snapshot.
+        snapshot_every: 100, keep_entries: 20,
+        net: .Some(net), pump_slice_ms: 20,
+    }
+}
+
+/// A block of loopback ports that belongs to one test: the first is held
+/// open as a guard for as long as the test runs, so that no other test takes
+/// the block, and the rest are below the range the kernel gives out by itself
+/// (to `bind` with port 0 and to outgoing connections). Asking for a free
+/// port and closing it does not do: now and then the kernel gives the same
+/// port twice, to two tests or to one, and a port a stopped node has freed
+/// can be another test's a moment later.
+priv struct Ports {
+    guard: pact.net.Listener
+    base: u64
+    taken: u64 = 0
+}
+
+priv const PORT_BLOCK: u64 = 16
+
+priv fn Ports.reserve() -> Ports needs { std.sys.Net, std.sys.Clock } fails { pact.net.ConfigError } {
+    let blocks: u64 = (32_000 - 12_000) / PORT_BLOCK
+    let at: u64 = (std.sys.Clock.now() / 1_000) % blocks
+    for i in 0..blocks {
+        let base: u64 = 12_000 + ((at + i * 7) % blocks) * PORT_BLOCK
+        let .Some(guard) = (try pact.net.listen("127.0.0.1:${base}")).ok() else { continue }
+        let free: bool = true
+        for k in 1..PORT_BLOCK {
+            match (try pact.net.listen("127.0.0.1:${base + k}")) {
+                .Ok(l) => { l.close() },
+                .Err(_) => { free = false },
+            }
+        }
+        if free { return Ports { guard, base } }
+        guard.close()
+    }
+    fail pact.net.ConfigError { message: "no free block of ports on the loopback" }
+}
+
+/// The next address of the block. Nobody listens on it unless this test does.
+priv fn Ports.take(mut p: Ports) -> str {
+    p.taken += 1
+    assert p.taken < PORT_BLOCK
+    "127.0.0.1:${p.base + p.taken}"
+}
+
+priv fn Ports.close(move p: Ports) needs { std.sys.Net } {
+    let Ports { guard, .. } = move p
+    guard.close()
+}
+
+priv fn port_of(address: str) -> u16 {
+    match (try pact.net.HostPort.parse(address)) {
+        .Ok(hp) => hp.port,
+        .Err(_) => 0,
+    }
+}
+
+/// Whether something accepts connections on `port`.
+priv fn port_open(port: u16) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// How many entries `dir` has: `/dev/fd` lists this process's descriptors,
+/// `/proc/self/task` its threads. Zero when it cannot be read.
+priv fn entries(dir: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(list) => list.len(),
+        .Err(_) => 0,
+    }
+}
+
+/// One life of a node: listens on `address`, serves until stopped, closes
+/// the listener. Says how it ended.
+priv fn live_node(dir: str, config: Config, start: Start, address: str, port: Port) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    let tries: u64 = 0
+    loop {
+        match move (try pact.net.listen(address)) {
+            .Ok(l) => {
+                let how: str = node_task(dir, config, start, l, port)
+                l.close()
+                return how
+            },
+            .Err(e) => {
+                // The address may still be held by the node's earlier life.
+                tries += 1
+                if tries > 100 {
+                    abandon(port)
+                    return "cannot listen on ${address}: ${e.message}"
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+            },
+        }
+    }
+}
+
+/// What one client was told.
+struct ClientReport {
+    acked: Vec<u64> = []
+    /// Timed out or unknown: may be there, at most once.
+    open: Vec<u64> = []
+    wrong: Vec<str> = []
+    attempts: u64 = 0
+    redirected: u64 = 0
+}
+
+/// A client: proposes commands `first..first + count` one after another, at
+/// the node it believes leads among `1..=nodes`. It follows "not leader" to
+/// the node named, tries again after an answer that says nothing was done,
+/// and never repeats a command whose fate it does not know.
+priv fn live_client(p1: Port, p2: Port, p3: Port, p4: Port, nodes: u64, first: u64, count: u64) -> ClientReport needs { std.sys.Clock } {
+    let r = ClientReport {}
+    let target: u64 = 1 + first % nodes
+    // A cluster that takes nothing for a minute has failed; say so instead
+    // of trying until the test's own time is up.
+    let give_up: u64 = std.sys.Clock.now() + 60_000_000_000
+    let last: str = "nothing"
+    for i in 0..count {
+        let cmd: u64 = first + i
+        loop {
+            r.attempts += 1
+            if std.sys.Clock.now() > give_up {
+                r.wrong.push("client ${first}: gave up at command ${cmd}; the last answer was ${last}")
+                return r
+            }
+            let a: Answer = call4(p1, p2, p3, p4, target, .Propose { data: command(cmd) }, 10_000)
+            last = a.name()
+            match a {
+                .Applied { .. } => {
+                    r.acked.push(cmd)
+                    break
+                },
+                .NotLeader { leader, .. } => {
+                    if leader != 0 && leader != target && leader <= nodes {
+                        target = leader
+                        r.redirected += 1
+                    } else {
+                        target = target % nodes + 1
+                        std.sys.Clock.sleep(std.time.millis(20))
+                    }
+                },
+                .Lost | .ShuttingDown | .Refused(_) => {
+                    target = target % nodes + 1
+                    std.sys.Clock.sleep(std.time.millis(20))
+                },
+                .Unknown | .TimedOut => {
+                    r.open.push(cmd)
+                    break
+                },
+                _ => {
+                    r.wrong.push("command ${cmd} was answered ${a.name()}")
+                    break
+                },
+            }
+        }
+    }
+    r
+}
+
+priv fn ClientReport.add(mut r: ClientReport, other: ClientReport) {
+    for x in other.acked { r.acked.push(x) }
+    for x in other.open { r.open.push(x) }
+    for x in other.wrong { r.wrong.push(x.clone()) }
+    r.attempts += other.attempts
+    r.redirected += other.redirected
+}
+
+/// `clients` clients (six at most) at once, `count` commands each, numbered
+/// from `base`, `base + 10_000` and so on; what they saw is added to `all`.
+priv fn live_clients(p1: Port, p2: Port, p3: Port, p4: Port, nodes: u64, base: u64, clients: u64, count: u64, mut all: ClientReport) needs { std.sys.Clock, std.tasks.Tasks } {
+    let n2: u64 = if clients >= 2 { count } else { 0 }
+    let n3: u64 = if clients >= 3 { count } else { 0 }
+    let n4: u64 = if clients >= 4 { count } else { 0 }
+    let n5: u64 = if clients >= 5 { count } else { 0 }
+    let n6: u64 = if clients >= 6 { count } else { 0 }
+    scope {
+        let c1 = fork { live_client(p1, p2, p3, p4, nodes, base, count) }
+        let c2 = fork { live_client(p1, p2, p3, p4, nodes, base + 10_000, n2) }
+        let c3 = fork { live_client(p1, p2, p3, p4, nodes, base + 20_000, n3) }
+        let c4 = fork { live_client(p1, p2, p3, p4, nodes, base + 30_000, n4) }
+        let c5 = fork { live_client(p1, p2, p3, p4, nodes, base + 40_000, n5) }
+        let c6 = fork { live_client(p1, p2, p3, p4, nodes, base + 50_000, n6) }
+        all.add(std.tasks.Task.join_ok(move c1))
+        all.add(std.tasks.Task.join_ok(move c2))
+        all.add(std.tasks.Task.join_ok(move c3))
+        all.add(std.tasks.Task.join_ok(move c4))
+        all.add(std.tasks.Task.join_ok(move c5))
+        all.add(std.tasks.Task.join_ok(move c6))
+    }
+}
+
+/// Node `id` in one line, for the report of a failure.
+priv fn live_describe(p1: Port, p2: Port, p3: Port, p4: Port, id: u64) -> str needs { std.sys.Clock } {
+    match status4(p1, p2, p3, p4, id) {
+        .Some(s) => "node ${id}: leader ${s.node.leader}, term ${s.node.term}, applied ${s.node.applied} of ${s.node.last}, ${s.peers.len()} peers, ${s.waiting} waiting, sent ${s.stats.sent}, events ${s.stats.events}, ticks ${s.stats.ticks} (+${s.stats.ticks_skipped} skipped)",
+        .None => "node ${id}: no status",
+    }
+}
+
+/// Waits until nodes `ids` name the same leader and it says so itself.
+/// Zero after `budget_ms`.
+priv fn live_leader(p1: Port, p2: Port, p3: Port, p4: Port, ids: [u64], budget_ms: u64) -> u64 needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        let lead: u64 = 0
+        let agreed: bool = true
+        for id in ids {
+            match status4(p1, p2, p3, p4, id) {
+                .Some(s) => {
+                    if s.node.leader == 0 || (lead != 0 && s.node.leader != lead) { agreed = false }
+                    lead = s.node.leader
+                    if s.node.id == s.node.leader && !(s.node.role is .Leader) { agreed = false }
+                },
+                .None => agreed = false,
+            }
+        }
+        if agreed && lead != 0 { return lead }
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { return 0 }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Waits until node `id` has applied `index`.
+priv fn live_applied(p1: Port, p2: Port, p3: Port, p4: Port, id: u64, index: u64, budget_ms: u64) -> bool needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        if status4(p1, p2, p3, p4, id) is .Some(s) {
+            if s.node.applied >= index { return true }
+        }
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Waits for the node behind `port` to have closed its store. A node that
+/// has not after `budget_ms` is stuck in its shutdown: say how far it came,
+/// in the log and on standard error, which the test runner shows even if
+/// joining the node's task then runs into the test's time limit.
+priv fn live_closed(port: Port, id: u64, budget_ms: u64, mut log: Vec<str>) needs { std.sys.Clock, std.sys.Stdio } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        if port.stage() == Stage.Closed { return }
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let line: str = "node ${id} did not end within ${budget_ms} ms of its stop: its port is at stage ${port.stage()} with ${port.queued()} requests queued"
+    std.sys.Stdio.eprintln(line)
+    log.push(line)
+}
+
+/// Makes a membership change at whoever leads among `ids`, following the
+/// leader until it is applied. False after `budget_ms`.
+priv fn live_change(p1: Port, p2: Port, p3: Port, p4: Port, ids: [u64], change: Change, budget_ms: u64) -> bool needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        let lead: u64 = live_leader(p1, p2, p3, p4, ids, budget_ms)
+        if lead == 0 { return false }
+        let a: Answer = call4(p1, p2, p3, p4, lead, .Change(change.clone()), 10_000)
+        if a is .Applied { .. } { return true }
+        // Unknown or timed out: it may be applied all the same; asking
+        // again is harmless for these changes, the second is refused.
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// The whole story. Answers what went wrong, and a line of numbers.
+priv fn live_story(base: str, mut numbers: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    fails { pact.net.ConfigError } {
+    let ports = Ports.reserve()?
+    defer ports.close()
+    let a1 = ports.take()
+    let a2 = ports.take()
+    let a3 = ports.take()
+    let a4 = ports.take()
+    let first: Vec<Member> = [Member { id: 1, address: a1.clone() }, Member { id: 2, address: a2.clone() }, Member { id: 3, address: a3.clone() }]
+    let p1 = Port.new(256)
+    let p2 = Port.new(256)
+    let p3 = Port.new(256)
+    // Node 3's second life has a port of its own: a port serves one loop.
+    let p3b = Port.new(256)
+    let p4 = Port.new(256)
+    let d1 = "${base}/n1"
+    let d2 = "${base}/n2"
+    let d3 = "${base}/n3"
+    let d4 = "${base}/n4"
+    let log: Vec<str> = scope {
+        let log: Vec<str> = []
+        let all = ClientReport {}
+        let n1 = fork { live_node(d1, live_config(1), Start.New { members: first.clone() }, a1, p1) }
+        let n2 = fork { live_node(d2, live_config(2), Start.New { members: first.clone() }, a2, p2) }
+        let n3 = fork { live_node(d3, live_config(3), Start.New { members: first.clone() }, a3, p3) }
+
+        // Each stage runs only if nothing went wrong before it: a failure
+        // is reported with the state of the nodes, not after every later
+        // wait has run out as well.
+
+        // 1. A leader. Node 3 will be stopped as a follower: if it leads,
+        //    it hands leadership over first.
+        let lead: u64 = live_leader(p1, p2, p3, p4, [1, 2, 3], 30_000)
+        expect(mut log, lead != 0, "no leader within 30 s")
+        if log.len() == 0 && lead == 3 {
+            let moved: Answer = p3.call(.Transfer { to: 1 }, 10_000)
+            expect(mut log, moved is .Done, "transfer from 3 to 1: ${moved.name()}")
+            lead = live_leader(p1, p2, p3, p4, [1, 2, 3], 30_000)
+            expect(mut log, lead == 1, "leader after the transfer: ${lead}")
+        }
+        let writes: u64 = 0
+        if log.len() == 0 {
+            // A client at a follower is told where the leader listens.
+            let follower: u64 = if lead == 1 { 2 } else { 1 }
+            match move call4(p1, p2, p3, p4, follower, .Propose { data: command(7) }, 5000) {
+                .NotLeader { leader, address: where } => {
+                    let want: str = if leader == 1 { a1.clone() } else if leader == 2 { a2.clone() } else { a3.clone() }
+                    expect(mut log, where == want, "the leader's address: ${where}, not ${want}")
+                },
+                other => expect(mut log, false, "a follower answered ${other.name()}"),
+            }
+
+            // 2. Three hundred commands from six clients at once.
+            let w0: u64 = match status4(p1, p2, p3, p4, lead) {
+                .Some(s) => s.driver.writes,
+                .None => 0,
+            }
+            live_clients(p1, p2, p3, p4, 3, 10_000, 6, 50, mut all)
+            writes = match status4(p1, p2, p3, p4, lead) {
+                .Some(s) => s.driver.writes - w0,
+                .None => 0,
+            }
+            for line in all.wrong { log.push(line.clone()) }
+            expect(mut log, all.acked.len() + all.open.len() == 300, "300 commands: ${all.acked.len()} acknowledged, ${all.open.len()} open")
+        }
+        if log.len() > 0 { log.push("at stage 2: ${live_describe(p1, p2, p3, p4, 1)}; ${live_describe(p1, p2, p3, p4, 2)}; ${live_describe(p1, p2, p3, p4, 3)}") }
+
+        // 3. Node 3 stops. Its clients are told, and the others go on.
+        let stopped: Answer = p3.stop(10_000)
+        expect(mut log, stopped is .Done, "stop of node 3: ${stopped.name()}")
+        live_closed(p3, 3, 30_000, mut log)
+        let e3: str = std.tasks.Task.join_ok(move n3)
+        expect(mut log, e3 == "stopped", "node 3 ended: ${e3}")
+        let after: Answer = p3.propose(command(8), 1000)
+        expect(mut log, after is .ShuttingDown, "a request to a stopped node: ${after.name()}")
+        if log.len() == 0 {
+            live_clients(p1, p2, p3, p4, 3, 110_000, 4, 30, mut all)
+            for line in all.wrong { log.push(line.clone()) }
+            expect(mut log, all.acked.len() + all.open.len() == 420, "420 commands: ${all.acked.len()} acknowledged, ${all.open.len()} open")
+            if log.len() > 0 { log.push("at stage 3: ${live_describe(p1, p2, p3, p4, 1)}; ${live_describe(p1, p2, p3, p4, 2)}") }
+        }
+
+        // 4. Node 3 comes back with nothing but its directory and its
+        //    address, and catches up.
+        let n3b = fork { live_node(d3, live_config(3), Start.Restart, a3, p3b) }
+        if log.len() == 0 {
+            lead = live_leader(p1, p2, p3b, p4, [1, 2, 3], 30_000)
+            expect(mut log, lead != 0, "no leader after node 3 came back")
+            let target: u64 = match status4(p1, p2, p3b, p4, lead) {
+                .Some(s) => s.node.last,
+                .None => 0,
+            }
+            expect(mut log, target > 420, "the leader's log ends at ${target}")
+            expect(mut log, live_applied(p1, p2, p3b, p4, 3, target, 30_000), "node 3 did not catch up to ${target}")
+            let boots: u64 = match status4(p1, p2, p3b, p4, 3) {
+                .Some(s) => s.boots,
+                .None => 0,
+            }
+            expect(mut log, boots == 2, "node 3 counts ${boots} starts")
+            if log.len() > 0 { log.push("at stage 4: ${live_describe(p1, p2, p3b, p4, 1)}; ${live_describe(p1, p2, p3b, p4, 2)}; ${live_describe(p1, p2, p3b, p4, 3)}") }
+        }
+
+        // 5. A fourth node: added, then started empty.
+        if log.len() == 0 {
+            expect(mut log, live_change(p1, p2, p3b, p4, [1, 2, 3], .AddVoter { id: 4, address: a4.clone() }, 30_000), "node 4 was not added")
+        }
+        let n4 = fork { live_node(d4, live_config(4), Start.Join { peers: first.clone() }, a4, p4) }
+        if log.len() == 0 {
+            live_clients(p1, p2, p3b, p4, 4, 210_000, 2, 40, mut all)
+            for line in all.wrong { log.push(line.clone()) }
+            expect(mut log, all.acked.len() + all.open.len() == 500, "500 commands: ${all.acked.len()} acknowledged, ${all.open.len()} open")
+        }
+
+        // 6. Everyone holds the same, and what was acknowledged is there
+        //    exactly once.
+        if log.len() == 0 {
+            lead = live_leader(p1, p2, p3b, p4, [1, 2, 3, 4], 30_000)
+            expect(mut log, lead != 0, "the four do not agree on a leader")
+        }
+        if log.len() == 0 {
+            let end: u64 = match status4(p1, p2, p3b, p4, lead) {
+                .Some(s) => s.node.last,
+                .None => std.u64.MAX,
+            }
+            for id in 1u64..5 {
+                expect(mut log, live_applied(p1, p2, p3b, p4, id, end, 30_000), "node ${id} did not apply ${end}")
+            }
+        }
+        if log.len() == 0 {
+            let d: Vec<u8> = digest4(p1, p2, p3b, p4, 1)
+            expect(mut log, d.len() == 16, "node 1 gave no digest")
+            for id in 2u64..5 {
+                expect(mut log, digest4(p1, p2, p3b, p4, id) == d, "node ${id} holds something else than node 1")
+            }
+            let total: u64 = number_of(d)
+            expect(mut log, total >= all.acked.len() && total <= all.acked.len() + all.open.len(), "${total} commands held, ${all.acked.len()} acknowledged, ${all.open.len()} open")
+            let once: u64 = 0
+            for cmd in all.acked {
+                if count4(p1, p2, p3b, p4, lead, cmd) == 1 { once += 1 }
+            }
+            expect(mut log, once == all.acked.len(), "${once} of ${all.acked.len()} acknowledged commands are there exactly once")
+            for cmd in all.open {
+                expect(mut log, count4(p1, p2, p3b, p4, lead, cmd) <= 1, "command ${cmd} is there more than once")
+            }
+            expect(mut log, count4(p1, p2, p3b, p4, 4, 7) == 0 && count4(p1, p2, p3b, p4, 4, 8) == 0, "a refused command was applied")
+            // The newcomer was behind the leader's log and needed a
+            // snapshot; the addresses came with it.
+            match status4(p1, p2, p3b, p4, 4) {
+                .Some(s) => {
+                    expect(mut log, s.driver.installs >= 1, "node 4 installed ${s.driver.installs} snapshots")
+                    expect(mut log, s.members.len() == 4 && s.members[3].address == a4 && s.members[0].address == a1, "node 4's members are wrong")
+                    expect(mut log, s.peers.len() == 3, "node 4 has ${s.peers.len()} peers")
+                },
+                .None => expect(mut log, false, "node 4 gave no status"),
+            }
+        }
+        if log.len() > 0 {
+            for id in 1u64..5 { log.push(live_describe(p1, p2, p3b, p4, id)) }
+        }
+        numbers = "acknowledged ${all.acked.len()}, open ${all.open.len()}, attempts ${all.attempts}, redirects ${all.redirected}, leader writes for the first 300: ${writes}"
+
+        // 7. Everyone stops.
+        let s1: Answer = p1.stop(10_000)
+        let s2: Answer = p2.stop(10_000)
+        let s3: Answer = p3b.stop(10_000)
+        let s4: Answer = p4.stop(10_000)
+        expect(mut log, s1 is .Done && s2 is .Done && s3 is .Done && s4 is .Done, "the stops were answered ${s1.name()}, ${s2.name()}, ${s3.name()}, ${s4.name()}")
+        live_closed(p1, 1, 30_000, mut log)
+        live_closed(p2, 2, 30_000, mut log)
+        live_closed(p3b, 3, 30_000, mut log)
+        live_closed(p4, 4, 30_000, mut log)
+        let e1: str = std.tasks.Task.join_ok(move n1)
+        let e2: str = std.tasks.Task.join_ok(move n2)
+        let e3b: str = std.tasks.Task.join_ok(move n3b)
+        let e4: str = std.tasks.Task.join_ok(move n4)
+        expect(mut log, e1 == "stopped" && e2 == "stopped" && e3b == "stopped" && e4 == "stopped", "nodes ended: ${e1}; ${e2}; ${e3b}; ${e4}")
+        log
+    }
+    p1.close()
+    p2.close()
+    p3.close()
+    p3b.close()
+    p4.close()
+    for a in [a1, a2, a3, a4] {
+        expect(mut log, !port_open(port_of(a)), "something still listens on ${a}")
+    }
+    log
+}
+
+/// One more node's whole life, alone: a cluster of one that elects itself,
+/// takes five commands and stops.
+priv fn live_solo(dir: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    fails { pact.net.ConfigError } {
+    let ports = Ports.reserve()?
+    defer ports.close()
+    let at = ports.take()
+    let port = Port.new(16)
+    let unused = Port.new(1)
+    let log: Vec<str> = scope {
+        let log: Vec<str> = []
+        let node = fork { live_node(dir, live_config(1), Start.New { members: [Member { id: 1, address: at.clone() }] }, at, port) }
+        expect(mut log, live_leader(port, unused, unused, unused, [1], 30_000) == 1, "the lone node does not lead")
+        for c in 1u64..6 {
+            let a: Answer = port.propose(command(c), 10_000)
+            expect(mut log, a is .Applied { .. }, "command ${c}: ${a.name()}")
+        }
+        let _ = port.stop(10_000)
+        live_closed(port, 1, 30_000, mut log)
+        let how: str = std.tasks.Task.join_ok(move node)
+        expect(mut log, how == "stopped", "the lone node ended: ${how}")
+        log
+    }
+    port.close()
+    unused.close()
+    log
+}
+
+@timeout(ms: 300000)
+test "live: three nodes on localhost: clients, a stop and a restart, a fourth node, a clean end" {
+    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("pact-runtime")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.join("cluster")?
+        let fds_before: u64 = entries("/dev/fd")
+        let numbers: str = ""
+        let wrong: Vec<str> = live_story(base, mut numbers)?
+        assert told(wrong) == ""
+        // Nothing is left: no descriptor (sockets, files, the stores'
+        // locks), and every task was joined by its scope.
+        assert fds_before > 0
+        assert entries("/dev/fd") == fds_before
+        // The task pool keeps its threads. One more node's life must not
+        // add any: a thread left behind per node would.
+        let threads: u64 = entries("/proc/self/task")
+        let again: Vec<str> = live_solo(tmp.join("solo")?)?
+        assert told(again) == ""
+        assert entries("/proc/self/task") <= threads
+        assert entries("/dev/fd") == fds_before
+        assert numbers.len() > 0
+    }
+}

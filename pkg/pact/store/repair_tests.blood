@@ -1,0 +1,320 @@
+/// The WAL repair on deliberately built disk images: every way a power cut
+/// can hole the last frame, and damage that must stay refused.
+namespace pact.store
+
+/// Four appends of three 600-byte entries each: four WAL frames of about
+/// 2000 bytes, each over five sectors.
+priv fn repair_script() -> Vec<Step> {
+    [
+        Step.Save { hs: .Some(hard_state(1, 1, 0)), ents: entries(1, 3, 1, 600), snap: .None, sync: true },
+        Step.Save { hs: .Some(hard_state(1, 1, 3)), ents: entries(4, 6, 1, 600), snap: .None, sync: true },
+        Step.Save { hs: .Some(hard_state(2, 2, 6)), ents: entries(7, 9, 2, 600), snap: .None, sync: true },
+        Step.Save { hs: .Some(hard_state(2, 2, 9)), ents: entries(10, 12, 2, 600), snap: .None, sync: true },
+    ]
+}
+
+priv fn disk_files() -> Vec<(str, Vec<u8>)> needs { std.sim.Disk } fails { std.sys.IoError } {
+    match std.sim.Disk.run(std.sim.SimOp.Dump)? {
+        std.sim.SimOut.Files { files } => files.clone(),
+        _ => [],
+    }
+}
+
+/// What is on disk when power fails right after the first `k` steps of
+/// `script` were acknowledged.
+priv fn image_after(script: [Step], k: u64) -> Vec<(str, Vec<u8>)> needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+    let files: Vec<(str, Vec<u8>)> = []
+    let ran: Result<(), Error> = try {
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        for i in 0..k { store_step(mut st, mut log, script[i])? }
+        files = (try disk_files()).ok() ?? []
+    }
+    assert ran is .Ok(_)
+    files
+}
+
+/// A disk holding exactly `files`.
+priv fn load_image(files: [(str, Vec<u8>)]) needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+    std.sys.Fs.make_dir_all("${DIR}/db")?
+    std.sys.Fs.make_dir_all("${DIR}/snap")?
+    for (path, bytes) in files { std.sys.Fs.write(path, bytes)? }
+}
+
+/// Which of `files` is the WAL.
+priv fn wal_index(files: [(str, Vec<u8>)]) -> u64 {
+    for i in 0..files.len() {
+        if files[i].0.ends_with(".log") { return i }
+    }
+    assert false
+    0
+}
+
+/// The frames of a sound WAL file, as byte ranges of the file.
+priv fn frames_of(file: [u8]) -> Vec<(u64, u64)> {
+    let seg = kv.internal.WAL_SEG_HEADER_LEN
+    let out: Vec<(u64, u64)> = []
+    let .Some(body) = wal_unmark(file[seg..]) else { return out }
+    let at: u64 = 0
+    while kv.internal.wal_frame_at(body, at) is .Some(f) {
+        out.push((seg + wal_phys_at(at), seg + wal_phys_end(f.end)))
+        at = f.end
+    }
+    out
+}
+
+/// Zeroes the part of sector `sector` of `file` that lies in `[from, to)`:
+/// that sector's share of a write that covered `[from, to)` did not land.
+priv fn lose_sector(mut file: Vec<u8>, sector: u64, from: u64, to: u64) {
+    let a = std.num.max(sector * 512, from)
+    let b = std.num.min((sector + 1) * 512, to)
+    for i in a..b { file[i] = 0 }
+}
+
+/// How an open ended.
+@derive(Copy, Eq, Show)
+priv enum Opened {
+    /// At the state after this many steps. `repaired`: the WAL was cut.
+    At { step: u64, repaired: bool }
+    /// Refused as corrupt, by `kv`.
+    Corrupt
+    Other
+}
+
+priv fn open_image(files: [(str, Vec<u8>)], script: [Step], options: Options) -> Opened needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    load_image(files)?
+    let opened: Result<Opened, Error> = try {
+        let (st, log) = Store.open(DIR, options)?
+        defer Store.close_quiet(move st)
+        let got = show(log)
+        let at: Opened = .Other
+        for k in 0..=script.len() {
+            let model = (try model_after(script, k)).ok()
+            if model is .Some(m) {
+                if show(m) == got && invariants_hold(got) { at = .At { step: k, repaired: st.repaired_bytes() > 0 } }
+            }
+        }
+        at
+    }
+    match opened {
+        .Ok(at) => at,
+        .Err(e) => if e == Error.Corrupt(.Kv) { .Corrupt } else { .Other },
+    }
+}
+
+/// Whether the mask of lost sectors has a lost one before one that landed.
+priv fn mask_has_hole(mask: u64, sectors: u64) -> bool {
+    let lost_before = false
+    for i in 0..sectors {
+        if mask & (1 << i) != 0 { lost_before = true } else if lost_before { return true }
+    }
+    false
+}
+
+test "repair: every way a power cut can hole the last frame is recovered" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = repair_script()
+        let image = image_after(script, 2)?
+        let w = wal_index(image)
+        let frames = frames_of(image[w].1)
+        assert frames.len() == 2
+        // The second frame was in flight: any of its sectors may be lost.
+        let (from, to) = frames[1]
+        assert to == image[w].1.len()
+        let first = from / 512
+        let sectors = (to - 1) / 512 - first + 1
+        assert sectors >= 5
+        let repaired: u64 = 0
+        let holed: u64 = 0
+        for mask in 0u64..(1 << sectors) {
+            let files = image.clone()
+            for i in 0..sectors {
+                if mask & (1 << i) != 0 { lose_sector(mut files[w].1, first + i, from, to) }
+            }
+            let want_step: u64 = if mask == 0 { 2 } else { 1 }
+            let hole = mask_has_hole(mask, sectors)
+            if hole { holed += 1 }
+            // With the repair: always the state before the frame, or with
+            // it when nothing was lost. Never refused.
+            let got = open_image(files, script, Options {})?
+            assert got == Opened.At { step: want_step, repaired: hole }
+            if got is .At { repaired: true, .. } { repaired += 1 }
+            // Without it kv refuses exactly the patterns with a hole.
+            let bare = open_image(files, script, Options { repair_wal_tail: false })?
+            assert bare == (if hole { Opened.Corrupt } else { Opened.At { step: want_step, repaired: false } })
+        }
+        assert holed > 0 && repaired == holed
+    }
+}
+
+test "repair: lost sectors in a frame with a whole frame after it are refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = repair_script()
+        let image = image_after(script, 4)?
+        let w = wal_index(image)
+        let frames = frames_of(image[w].1)
+        assert frames.len() == 4
+        // The second frame was synced long before the fourth was written.
+        // Every set of its sectors, lost whole (so the tail of the first
+        // frame and the head of the third can go with them): damage, not a
+        // power cut, and the whole fourth frame after it shows it.
+        let (from, to) = frames[1]
+        let first = from / 512
+        let sectors = (to - 1) / 512 - first + 1
+        for mask in 1u64..(1 << sectors) {
+            let files = image.clone()
+            for i in 0..sectors {
+                if mask & (1 << i) != 0 { lose_sector(mut files[w].1, first + i, 0, files[w].1.len()) }
+            }
+            assert open_image(files, script, Options {})? == Opened.Corrupt
+            // Refused means untouched.
+            let after = disk_files()?
+            let seen = false
+            for (path, bytes) in after {
+                assert !path.contains(".holed-") && !path.contains(".torn-")
+                if path == files[w].0 {
+                    seen = true
+                    assert bytes == files[w].1
+                }
+            }
+            assert seen
+        }
+    }
+}
+
+test "repair: a changed byte in a synced frame is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = repair_script()
+        let image = image_after(script, 3)?
+        let w = wal_index(image)
+        let len = image[w].1.len()
+        assert frames_of(image[w].1).len() == 3
+        // One byte changed in every sector of the log in turn, the last
+        // frame's included: nothing was lost, so nothing is a torn write.
+        let at: u64 = 40
+        let n: u64 = 0
+        while at < len {
+            let files = image.clone()
+            files[w].1[at] = files[w].1[at] ^ 0x40
+            assert open_image(files, script, Options {})? == Opened.Corrupt
+            at += 512
+            n += 1
+        }
+        assert n >= 11
+    }
+}
+
+test "repair: a holed last frame with more after it is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = repair_script()
+        let image = image_after(script, 2)?
+        let w = wal_index(image)
+        let frames = frames_of(image[w].1)
+        let (from, to) = frames[1]
+        // A hole in the last frame, and then bytes past its end: the frame
+        // was not the last thing written.
+        let files = image.clone()
+        lose_sector(mut files[w].1, from / 512 + 2, from, to)
+        while files[w].1.len() % 512 != 0 { files[w].1.push(0) }
+        files[w].1.push(0xa5)
+        for i in 0u64..300 { files[w].1.push((i % 250 + 1).to_u8()) }
+        assert open_image(files, script, Options {})? == Opened.Corrupt
+    }
+}
+
+test "repair: the cut bytes are kept beside the log" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = repair_script()
+        let image = image_after(script, 2)?
+        let w = wal_index(image)
+        let (from, to) = frames_of(image[w].1)[1]
+        let files = image.clone()
+        lose_sector(mut files[w].1, from / 512 + 1, from, to)
+        load_image(files)?
+        {
+            let (st, log) = Store.open(DIR, Options {})?
+            defer Store.close_quiet(move st)
+            assert st.repaired_bytes() == to - from
+            assert log.last_index() == 3
+        }
+        let kept: u64 = 0
+        for (path, bytes) in disk_files()? {
+            if path.contains(".holed-") {
+                kept += 1
+                assert path == "${files[w].0}.holed-6"
+                assert bytes == files[w].1.view_of()[from..].to_vec()
+            }
+        }
+        assert kept == 1
+        // The next open has nothing to repair, and the store takes writes.
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        assert st.repaired_bytes() == 0
+        store_step(mut st, mut log, script[1])?
+        assert log.last_index() == 6
+    }
+}
+
+// A limit, stated as a test. A sector that reads back as zeros after it was
+// synced looks exactly like a sector a power cut never wrote. The store
+// promises nothing when a completed sync is not durable, and no log can
+// tell the two apart at its tail without a second synced write per batch:
+// - a zeroed sector inside the last frame is taken for a torn write, as
+//   etcd's WAL takes it (`decoder.isTornEntry`, wal/decoder.go: any all-zero
+//   sector chunk in the last record) and as `kv` takes lost sectors at the
+//   very end;
+// - so are zeroed sectors that hold the header of every frame after some
+//   point, since without a header nothing shows where a frame ends. etcd's
+//   WAL reads a zeroed record length as the end of the log wherever it is.
+test "repair: zeroed sectors at the tail of the log are taken for a torn write" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = repair_script()
+        let image = image_after(script, 2)?
+        let w = wal_index(image)
+        let (from, to) = frames_of(image[w].1)[1]
+        let files = image.clone()
+        lose_sector(mut files[w].1, from / 512 + 2, from, to)
+        assert open_image(files, script, Options {})? == Opened.At { step: 1, repaired: true }
+
+        // The header of the second frame and the header of the third.
+        let image = image_after(script, 3)?
+        let w = wal_index(image)
+        let frames = frames_of(image[w].1)
+        let files = image.clone()
+        let len = files[w].1.len()
+        lose_sector(mut files[w].1, (frames[1].0 + 31) / 512, 0, len)
+        lose_sector(mut files[w].1, (frames[2].0 + 31) / 512, 0, len)
+        assert open_image(files, script, Options {})? == Opened.At { step: 1, repaired: true }
+    }
+}
+
+test "repair: classify_wal leaves alone what is not a holed last frame" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = repair_script()
+        let image = image_after(script, 2)?
+        let file = image[wal_index(image)].1.clone()
+        let (from, to) = frames_of(file)[1]
+        let manifest = kv.internal.manifest_load("${DIR}/db")? ?? fail std.sys.io(std.sys.IoKind.NotFound, "manifest")
+        let (id, flushed) = (manifest.wal_id, manifest.flushed_seq)
+        // A sound log.
+        assert classify_wal(file, id, flushed) == WalTail.Leave
+        // A prefix of the last frame, and lost sectors at the very end: kv
+        // cuts those itself.
+        assert classify_wal(file[0..from + 700], id, flushed) == WalTail.Leave
+        let tail = file.clone()
+        lose_sector(mut tail, (to - 1) / 512, from, to)
+        assert classify_wal(tail, id, flushed) == WalTail.Leave
+        // A hole.
+        let holed = file.clone()
+        lose_sector(mut holed, from / 512 + 1, from, to)
+        assert classify_wal(holed, id, flushed) == WalTail.Holed { keep: from, next_seq: 6 }
+        // The same bytes as another log, or of a database flushed further.
+        assert classify_wal(holed, id + 1, flushed) == WalTail.Leave
+        assert classify_wal(holed, id, flushed + 1) == WalTail.Leave
+        // No log at all.
+        assert classify_wal([], id, flushed) == WalTail.Leave
+        assert classify_wal(holed[0..20], id, flushed) == WalTail.Leave
+    }
+}

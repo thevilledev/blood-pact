@@ -1,0 +1,1208 @@
+add-nodes 3 voters=(1,2,3,4,5) index=8 inflight=1
+----
+INFO 1 switched to configuration voters=(1 2 3 4 5)
+INFO 1 became follower at term 0
+INFO newRaft 1 [peers: [1,2,3,4,5], term: 0, commit: 8, applied: 8, lastindex: 8, lastterm: 1]
+INFO 2 switched to configuration voters=(1 2 3 4 5)
+INFO 2 became follower at term 0
+INFO newRaft 2 [peers: [1,2,3,4,5], term: 0, commit: 8, applied: 8, lastindex: 8, lastterm: 1]
+INFO 3 switched to configuration voters=(1 2 3 4 5)
+INFO 3 became follower at term 0
+INFO newRaft 3 [peers: [1,2,3,4,5], term: 0, commit: 8, applied: 8, lastindex: 8, lastterm: 1]
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-election 2
+----
+INFO 2 is starting a new election at term 0
+INFO 2 became candidate at term 1
+INFO 2 [logterm: 1, index: 8] sent MsgVote request to 1 at term 1
+INFO 2 [logterm: 1, index: 8] sent MsgVote request to 3 at term 1
+INFO 2 [logterm: 1, index: 8] sent MsgVote request to 4 at term 1
+INFO 2 [logterm: 1, index: 8] sent MsgVote request to 5 at term 1
+
+process-ready 2
+----
+Ready MustSync=true:
+Lead:0 State:StateCandidate
+HardState Term:1 Vote:2 Commit:8
+Messages:
+2->1 MsgVote Term:1 Log:1/8
+2->3 MsgVote Term:1 Log:1/8
+2->4 MsgVote Term:1 Log:1/8
+2->5 MsgVote Term:1 Log:1/8
+INFO 2 received MsgVoteResp from 2 at term 1
+INFO 2 has received 1 MsgVoteResp votes and 0 vote rejections
+
+deliver-msgs drop=(1)
+----
+dropped: 2->1 MsgVote Term:1 Log:1/8
+
+propose 1 prop_1_bcdefghijklmnopqrstuvwxyz01234567
+----
+INFO 1 no leader at term 0; dropping proposal
+raft proposal dropped
+
+stabilize 2 3
+----
+> 3 receiving messages
+  2->3 MsgVote Term:1 Log:1/8
+  INFO 3 [term: 0] received a MsgVote message with higher term from 2 [term: 1]
+  INFO 3 became follower at term 1
+  INFO 3 [logterm: 1, index: 8, vote: 0] cast MsgVote for 2 [logterm: 1, index: 8] at term 1
+> 3 handling Ready
+  Ready MustSync=true:
+  HardState Term:1 Vote:2 Commit:8
+  Messages:
+  3->2 MsgVoteResp Term:1 Log:0/0
+> 2 receiving messages
+  3->2 MsgVoteResp Term:1 Log:0/0
+  INFO 2 received MsgVoteResp from 3 at term 1
+  INFO 2 has received 2 MsgVoteResp votes and 0 vote rejections
+
+propose 2 prop_2
+----
+INFO 2 no leader at term 1; dropping proposal
+raft proposal dropped
+
+stabilize 2 3
+----
+ok
+
+propose 3 prop_3_defghijklmnopqrstuvwxyz0
+----
+INFO 3 no leader at term 1; dropping proposal
+raft proposal dropped
+
+stabilize 2
+----
+ok
+
+add-nodes 1 checkquorum=false inflight=1
+----
+INFO 4 switched to configuration voters=()
+INFO 4 became follower at term 0
+INFO newRaft 4 [peers: [], term: 0, commit: 0, applied: 0, lastindex: 0, lastterm: 0]
+
+log-level DEBUG
+----
+ok
+
+set-randomized-election-timeout 3 timeout=3
+----
+ok
+
+tick-election 3
+----
+INFO 3 is starting a new election at term 1
+INFO 3 became candidate at term 2
+INFO 3 [logterm: 1, index: 8] sent MsgVote request to 1 at term 2
+INFO 3 [logterm: 1, index: 8] sent MsgVote request to 2 at term 2
+INFO 3 [logterm: 1, index: 8] sent MsgVote request to 4 at term 2
+INFO 3 [logterm: 1, index: 8] sent MsgVote request to 5 at term 2
+
+process-ready 3
+----
+Ready MustSync=true:
+Lead:0 State:StateCandidate
+HardState Term:2 Vote:3 Commit:8
+Messages:
+3->1 MsgVote Term:2 Log:1/8
+3->2 MsgVote Term:2 Log:1/8
+3->4 MsgVote Term:2 Log:1/8
+3->5 MsgVote Term:2 Log:1/8
+INFO 3 received MsgVoteResp from 3 at term 2
+INFO 3 has received 1 MsgVoteResp votes and 0 vote rejections
+
+campaign 2
+----
+INFO 2 is starting a new election at term 1
+INFO 2 became candidate at term 2
+INFO 2 [logterm: 1, index: 8] sent MsgVote request to 1 at term 2
+INFO 2 [logterm: 1, index: 8] sent MsgVote request to 3 at term 2
+INFO 2 [logterm: 1, index: 8] sent MsgVote request to 4 at term 2
+INFO 2 [logterm: 1, index: 8] sent MsgVote request to 5 at term 2
+
+deliver-msgs drop=(4)
+----
+dropped: 2->4 MsgVote Term:1 Log:1/8
+dropped: 3->4 MsgVote Term:2 Log:1/8
+
+campaign 1
+----
+INFO 1 is starting a new election at term 0
+INFO 1 became candidate at term 1
+INFO 1 [logterm: 1, index: 8] sent MsgVote request to 2 at term 1
+INFO 1 [logterm: 1, index: 8] sent MsgVote request to 3 at term 1
+INFO 1 [logterm: 1, index: 8] sent MsgVote request to 4 at term 1
+INFO 1 [logterm: 1, index: 8] sent MsgVote request to 5 at term 1
+
+stabilize 1 2 3
+----
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:1 Vote:1 Commit:8
+  Messages:
+  1->2 MsgVote Term:1 Log:1/8
+  1->3 MsgVote Term:1 Log:1/8
+  1->4 MsgVote Term:1 Log:1/8
+  1->5 MsgVote Term:1 Log:1/8
+  INFO 1 received MsgVoteResp from 1 at term 1
+  INFO 1 has received 1 MsgVoteResp votes and 0 vote rejections
+> 2 handling Ready
+  Ready MustSync=true:
+  HardState Term:2 Vote:2 Commit:8
+  Messages:
+  2->1 MsgVote Term:2 Log:1/8
+  2->3 MsgVote Term:2 Log:1/8
+  2->4 MsgVote Term:2 Log:1/8
+  2->5 MsgVote Term:2 Log:1/8
+  INFO 2 received MsgVoteResp from 2 at term 2
+  INFO 2 has received 1 MsgVoteResp votes and 0 vote rejections
+> 1 receiving messages
+  3->1 MsgVote Term:2 Log:1/8
+  INFO 1 [term: 1] received a MsgVote message with higher term from 3 [term: 2]
+  INFO 1 became follower at term 2
+  INFO 1 [logterm: 1, index: 8, vote: 0] cast MsgVote for 3 [logterm: 1, index: 8] at term 2
+  2->1 MsgVote Term:2 Log:1/8
+  INFO 1 [logterm: 1, index: 8, vote: 3] rejected MsgVote from 2 [logterm: 1, index: 8] at term 2
+> 2 receiving messages
+  3->2 MsgVote Term:2 Log:1/8
+  INFO 2 [logterm: 1, index: 8, vote: 2] rejected MsgVote from 3 [logterm: 1, index: 8] at term 2
+  1->2 MsgVote Term:1 Log:1/8
+  INFO 2 [term: 2] ignored a MsgVote message with lower term from 1 [term: 1]
+> 3 receiving messages
+  1->3 MsgVote Term:1 Log:1/8
+  INFO 3 [term: 2] ignored a MsgVote message with lower term from 1 [term: 1]
+  2->3 MsgVote Term:2 Log:1/8
+  INFO 3 [logterm: 1, index: 8, vote: 3] rejected MsgVote from 2 [logterm: 1, index: 8] at term 2
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:2 Vote:3 Commit:8
+  Messages:
+  1->3 MsgVoteResp Term:2 Log:0/0
+  1->2 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->3 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+> 3 handling Ready
+  Ready MustSync=false:
+  Messages:
+  3->2 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+> 2 receiving messages
+  1->2 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+  INFO 2 received MsgVoteResp rejection from 1 at term 2
+  INFO 2 has received 1 MsgVoteResp votes and 1 vote rejections
+  3->2 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+  INFO 2 received MsgVoteResp rejection from 3 at term 2
+  INFO 2 has received 1 MsgVoteResp votes and 2 vote rejections
+> 3 receiving messages
+  1->3 MsgVoteResp Term:2 Log:0/0
+  INFO 3 received MsgVoteResp from 1 at term 2
+  INFO 3 has received 2 MsgVoteResp votes and 0 vote rejections
+  2->3 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+  INFO 3 received MsgVoteResp rejection from 2 at term 2
+  INFO 3 has received 2 MsgVoteResp votes and 1 vote rejections
+
+deliver-msgs drop=(4)
+----
+dropped: 1->4 MsgVote Term:1 Log:1/8
+dropped: 2->4 MsgVote Term:2 Log:1/8
+
+stabilize
+----
+ok
+
+add-nodes 1 voters=(1,2,3,4,5) index=8 checkquorum=false inflight=1
+----
+INFO 5 switched to configuration voters=(1 2 3 4 5)
+INFO 5 became follower at term 0
+INFO newRaft 5 [peers: [1,2,3,4,5], term: 0, commit: 8, applied: 8, lastindex: 8, lastterm: 1]
+
+stabilize
+----
+> 5 receiving messages
+  2->5 MsgVote Term:1 Log:1/8
+  INFO 5 [term: 0] received a MsgVote message with higher term from 2 [term: 1]
+  INFO 5 became follower at term 1
+  INFO 5 [logterm: 1, index: 8, vote: 0] cast MsgVote for 2 [logterm: 1, index: 8] at term 1
+  3->5 MsgVote Term:2 Log:1/8
+  INFO 5 [term: 1] received a MsgVote message with higher term from 3 [term: 2]
+  INFO 5 became follower at term 2
+  INFO 5 [logterm: 1, index: 8, vote: 0] cast MsgVote for 3 [logterm: 1, index: 8] at term 2
+  1->5 MsgVote Term:1 Log:1/8
+  INFO 5 [term: 2] ignored a MsgVote message with lower term from 1 [term: 1]
+  2->5 MsgVote Term:2 Log:1/8
+  INFO 5 [logterm: 1, index: 8, vote: 3] rejected MsgVote from 2 [logterm: 1, index: 8] at term 2
+> 5 handling Ready
+  Ready MustSync=true:
+  HardState Term:2 Vote:3 Commit:8
+  Messages:
+  5->2 MsgVoteResp Term:1 Log:0/0
+  5->3 MsgVoteResp Term:2 Log:0/0
+  5->2 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+> 2 receiving messages
+  5->2 MsgVoteResp Term:1 Log:0/0
+  INFO 2 [term: 2] ignored a MsgVoteResp message with lower term from 5 [term: 1]
+  5->2 MsgVoteResp Term:2 Log:0/0 Rejected (Hint: 0)
+  INFO 2 received MsgVoteResp rejection from 5 at term 2
+  INFO 2 has received 1 MsgVoteResp votes and 3 vote rejections
+  INFO 2 became follower at term 2
+> 3 receiving messages
+  5->3 MsgVoteResp Term:2 Log:0/0
+  INFO 3 received MsgVoteResp from 5 at term 2
+  INFO 3 has received 3 MsgVoteResp votes and 1 vote rejections
+  INFO 3 became leader at term 2
+> 2 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StateFollower
+> 3 handling Ready
+  Ready MustSync=true:
+  Lead:3 State:StateLeader
+  Entries:
+  2/9 EntryNormal ""
+  Messages:
+  3->1 MsgApp Term:2 Log:1/8 Commit:8 Entries:[2/9 EntryNormal ""]
+  3->2 MsgApp Term:2 Log:1/8 Commit:8 Entries:[2/9 EntryNormal ""]
+  3->4 MsgApp Term:2 Log:1/8 Commit:8 Entries:[2/9 EntryNormal ""]
+  3->5 MsgApp Term:2 Log:1/8 Commit:8 Entries:[2/9 EntryNormal ""]
+> 1 receiving messages
+  3->1 MsgApp Term:2 Log:1/8 Commit:8 Entries:[2/9 EntryNormal ""]
+> 2 receiving messages
+  3->2 MsgApp Term:2 Log:1/8 Commit:8 Entries:[2/9 EntryNormal ""]
+> 4 receiving messages
+  3->4 MsgApp Term:2 Log:1/8 Commit:8 Entries:[2/9 EntryNormal ""]
+  INFO 4 [term: 0] received a MsgApp message with higher term from 3 [term: 2]
+  INFO 4 became follower at term 2
+  DEBUG 4 [logterm: 0, index: 8] rejected MsgApp [logterm: 1, index: 8] from 3
+> 5 receiving messages
+  3->5 MsgApp Term:2 Log:1/8 Commit:8 Entries:[2/9 EntryNormal ""]
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:3 State:StateFollower
+  Entries:
+  2/9 EntryNormal ""
+  Messages:
+  1->3 MsgAppResp Term:2 Log:0/9
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:3 State:StateFollower
+  Entries:
+  2/9 EntryNormal ""
+  Messages:
+  2->3 MsgAppResp Term:2 Log:0/9
+> 4 handling Ready
+  Ready MustSync=true:
+  Lead:3 State:StateFollower
+  HardState Term:2 Commit:0
+  Messages:
+  4->3 MsgAppResp Term:2 Log:0/8 Rejected (Hint: 0)
+> 5 handling Ready
+  Ready MustSync=true:
+  Lead:3 State:StateFollower
+  Entries:
+  2/9 EntryNormal ""
+  Messages:
+  5->3 MsgAppResp Term:2 Log:0/9
+> 3 receiving messages
+  1->3 MsgAppResp Term:2 Log:0/9
+  2->3 MsgAppResp Term:2 Log:0/9
+  4->3 MsgAppResp Term:2 Log:0/8 Rejected (Hint: 0)
+  DEBUG 3 received MsgAppResp(rejected, hint: (index 0, term 0)) from 4 for index 8
+  DEBUG 3 decreased progress of 4 to [StateProbe match=0 next=1]
+  DEBUG 3 [firstindex: 9, commit: 9] sent snapshot[index: 8, term: 1] to 4 [StateProbe match=0 next=1]
+  DEBUG 3 paused sending replication messages to 4 [StateSnapshot match=0 next=9 paused pendingSnap=8]
+  5->3 MsgAppResp Term:2 Log:0/9
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:3 Commit:9
+  CommittedEntries:
+  2/9 EntryNormal ""
+  Messages:
+  3->1 MsgApp Term:2 Log:2/9 Commit:9
+  3->2 MsgApp Term:2 Log:2/9 Commit:9
+  3->4 MsgSnap Term:2 Log:0/0
+    Snapshot: Index:8 Term:1 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+  3->5 MsgApp Term:2 Log:2/9 Commit:9
+> 1 receiving messages
+  3->1 MsgApp Term:2 Log:2/9 Commit:9
+> 2 receiving messages
+  3->2 MsgApp Term:2 Log:2/9 Commit:9
+> 4 receiving messages
+  3->4 MsgSnap Term:2 Log:0/0
+    Snapshot: Index:8 Term:1 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+  INFO log [committed=0, applied=0, applying=0, unstable.offset=1, unstable.offsetInProgress=1, len(unstable.Entries)=0] starts to restore snapshot [index: 8, term: 1]
+  INFO 4 switched to configuration voters=(1 2 3 4 5)
+  INFO 4 [commit: 8, lastindex: 8, lastterm: 1] restored snapshot [index: 8, term: 1]
+  INFO 4 [commit: 8] restored snapshot [index: 8, term: 1]
+> 5 receiving messages
+  3->5 MsgApp Term:2 Log:2/9 Commit:9
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:3 Commit:9
+  CommittedEntries:
+  2/9 EntryNormal ""
+  Messages:
+  1->3 MsgAppResp Term:2 Log:0/9
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:2 Commit:9
+  CommittedEntries:
+  2/9 EntryNormal ""
+  Messages:
+  2->3 MsgAppResp Term:2 Log:0/9
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Commit:8
+  Snapshot Index:8 Term:1 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+  Messages:
+  4->3 MsgAppResp Term:2 Log:0/8
+> 5 handling Ready
+  Ready MustSync=false:
+  HardState Term:2 Vote:3 Commit:9
+  CommittedEntries:
+  2/9 EntryNormal ""
+  Messages:
+  5->3 MsgAppResp Term:2 Log:0/9
+> 3 receiving messages
+  1->3 MsgAppResp Term:2 Log:0/9
+  2->3 MsgAppResp Term:2 Log:0/9
+  4->3 MsgAppResp Term:2 Log:0/8
+  DEBUG 3 recovered from needing snapshot, resumed sending replication messages to 4 [StateSnapshot match=8 next=9 paused pendingSnap=8]
+  5->3 MsgAppResp Term:2 Log:0/9
+> 3 handling Ready
+  Ready MustSync=false:
+  Messages:
+  3->4 MsgApp Term:2 Log:1/8 Commit:9 Entries:[2/9 EntryNormal ""]
+> 4 receiving messages
+  3->4 MsgApp Term:2 Log:1/8 Commit:9 Entries:[2/9 EntryNormal ""]
+> 4 handling Ready
+  Ready MustSync=true:
+  HardState Term:2 Commit:9
+  Entries:
+  2/9 EntryNormal ""
+  CommittedEntries:
+  2/9 EntryNormal ""
+  Messages:
+  4->3 MsgAppResp Term:2 Log:0/9
+> 3 receiving messages
+  4->3 MsgAppResp Term:2 Log:0/9
+
+campaign 2
+----
+INFO 2 is starting a new election at term 2
+INFO 2 became candidate at term 3
+INFO 2 [logterm: 2, index: 9] sent MsgVote request to 1 at term 3
+INFO 2 [logterm: 2, index: 9] sent MsgVote request to 3 at term 3
+INFO 2 [logterm: 2, index: 9] sent MsgVote request to 4 at term 3
+INFO 2 [logterm: 2, index: 9] sent MsgVote request to 5 at term 3
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:3 Vote:2 Commit:9
+  Messages:
+  2->1 MsgVote Term:3 Log:2/9
+  2->3 MsgVote Term:3 Log:2/9
+  2->4 MsgVote Term:3 Log:2/9
+  2->5 MsgVote Term:3 Log:2/9
+  INFO 2 received MsgVoteResp from 2 at term 3
+  INFO 2 has received 1 MsgVoteResp votes and 0 vote rejections
+> 1 receiving messages
+  2->1 MsgVote Term:3 Log:2/9
+  INFO 1 [term: 2] received a MsgVote message with higher term from 2 [term: 3]
+  INFO 1 became follower at term 3
+  INFO 1 [logterm: 2, index: 9, vote: 0] cast MsgVote for 2 [logterm: 2, index: 9] at term 3
+> 3 receiving messages
+  2->3 MsgVote Term:3 Log:2/9
+  INFO 3 [term: 2] received a MsgVote message with higher term from 2 [term: 3]
+  INFO 3 became follower at term 3
+  INFO 3 [logterm: 2, index: 9, vote: 0] cast MsgVote for 2 [logterm: 2, index: 9] at term 3
+> 4 receiving messages
+  2->4 MsgVote Term:3 Log:2/9
+  INFO 4 [term: 2] received a MsgVote message with higher term from 2 [term: 3]
+  INFO 4 became follower at term 3
+  INFO 4 [logterm: 2, index: 9, vote: 0] cast MsgVote for 2 [logterm: 2, index: 9] at term 3
+> 5 receiving messages
+  2->5 MsgVote Term:3 Log:2/9
+  INFO 5 [term: 2] received a MsgVote message with higher term from 2 [term: 3]
+  INFO 5 became follower at term 3
+  INFO 5 [logterm: 2, index: 9, vote: 0] cast MsgVote for 2 [logterm: 2, index: 9] at term 3
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:3 Vote:2 Commit:9
+  Messages:
+  1->2 MsgVoteResp Term:3 Log:0/0
+> 3 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:3 Vote:2 Commit:9
+  Messages:
+  3->2 MsgVoteResp Term:3 Log:0/0
+> 4 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:3 Vote:2 Commit:9
+  Messages:
+  4->2 MsgVoteResp Term:3 Log:0/0
+> 5 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:3 Vote:2 Commit:9
+  Messages:
+  5->2 MsgVoteResp Term:3 Log:0/0
+> 2 receiving messages
+  1->2 MsgVoteResp Term:3 Log:0/0
+  INFO 2 received MsgVoteResp from 1 at term 3
+  INFO 2 has received 2 MsgVoteResp votes and 0 vote rejections
+  3->2 MsgVoteResp Term:3 Log:0/0
+  INFO 2 received MsgVoteResp from 3 at term 3
+  INFO 2 has received 3 MsgVoteResp votes and 0 vote rejections
+  INFO 2 became leader at term 3
+  4->2 MsgVoteResp Term:3 Log:0/0
+  5->2 MsgVoteResp Term:3 Log:0/0
+> 2 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateLeader
+  Entries:
+  3/10 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:3 Log:2/9 Commit:9 Entries:[3/10 EntryNormal ""]
+  2->3 MsgApp Term:3 Log:2/9 Commit:9 Entries:[3/10 EntryNormal ""]
+  2->4 MsgApp Term:3 Log:2/9 Commit:9 Entries:[3/10 EntryNormal ""]
+  2->5 MsgApp Term:3 Log:2/9 Commit:9 Entries:[3/10 EntryNormal ""]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:2/9 Commit:9 Entries:[3/10 EntryNormal ""]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:2/9 Commit:9 Entries:[3/10 EntryNormal ""]
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:2/9 Commit:9 Entries:[3/10 EntryNormal ""]
+> 5 receiving messages
+  2->5 MsgApp Term:3 Log:2/9 Commit:9 Entries:[3/10 EntryNormal ""]
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  Entries:
+  3/10 EntryNormal ""
+  Messages:
+  1->2 MsgAppResp Term:3 Log:0/10
+> 3 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  Entries:
+  3/10 EntryNormal ""
+  Messages:
+  3->2 MsgAppResp Term:3 Log:0/10
+> 4 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  Entries:
+  3/10 EntryNormal ""
+  Messages:
+  4->2 MsgAppResp Term:3 Log:0/10
+> 5 handling Ready
+  Ready MustSync=true:
+  Lead:2 State:StateFollower
+  Entries:
+  3/10 EntryNormal ""
+  Messages:
+  5->2 MsgAppResp Term:3 Log:0/10
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/10
+  3->2 MsgAppResp Term:3 Log:0/10
+  4->2 MsgAppResp Term:3 Log:0/10
+  5->2 MsgAppResp Term:3 Log:0/10
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:10
+  CommittedEntries:
+  3/10 EntryNormal ""
+  Messages:
+  2->1 MsgApp Term:3 Log:3/10 Commit:10
+  2->3 MsgApp Term:3 Log:3/10 Commit:10
+  2->4 MsgApp Term:3 Log:3/10 Commit:10
+  2->5 MsgApp Term:3 Log:3/10 Commit:10
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/10 Commit:10
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/10 Commit:10
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/10 Commit:10
+> 5 receiving messages
+  2->5 MsgApp Term:3 Log:3/10 Commit:10
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:10
+  CommittedEntries:
+  3/10 EntryNormal ""
+  Messages:
+  1->2 MsgAppResp Term:3 Log:0/10
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:10
+  CommittedEntries:
+  3/10 EntryNormal ""
+  Messages:
+  3->2 MsgAppResp Term:3 Log:0/10
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:10
+  CommittedEntries:
+  3/10 EntryNormal ""
+  Messages:
+  4->2 MsgAppResp Term:3 Log:0/10
+> 5 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:10
+  CommittedEntries:
+  3/10 EntryNormal ""
+  Messages:
+  5->2 MsgAppResp Term:3 Log:0/10
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/10
+  3->2 MsgAppResp Term:3 Log:0/10
+  4->2 MsgAppResp Term:3 Log:0/10
+  5->2 MsgAppResp Term:3 Log:0/10
+
+stabilize 4 2
+----
+ok
+
+propose 2 prop_4
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/10 Commit:10 Entries:[3/11 EntryNormal "prop_4"]
+  2->3 MsgApp Term:3 Log:3/10 Commit:10 Entries:[3/11 EntryNormal "prop_4"]
+  2->4 MsgApp Term:3 Log:3/10 Commit:10 Entries:[3/11 EntryNormal "prop_4"]
+  2->5 MsgApp Term:3 Log:3/10 Commit:10 Entries:[3/11 EntryNormal "prop_4"]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/10 Commit:10 Entries:[3/11 EntryNormal "prop_4"]
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/10 Commit:10 Entries:[3/11 EntryNormal "prop_4"]
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/10 Commit:10 Entries:[3/11 EntryNormal "prop_4"]
+> 5 receiving messages
+  2->5 MsgApp Term:3 Log:3/10 Commit:10 Entries:[3/11 EntryNormal "prop_4"]
+> 1 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  1->2 MsgAppResp Term:3 Log:0/11
+> 3 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  3->2 MsgAppResp Term:3 Log:0/11
+> 4 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  4->2 MsgAppResp Term:3 Log:0/11
+> 5 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  5->2 MsgAppResp Term:3 Log:0/11
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/11
+  3->2 MsgAppResp Term:3 Log:0/11
+  4->2 MsgAppResp Term:3 Log:0/11
+  5->2 MsgAppResp Term:3 Log:0/11
+> 2 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:11
+  CommittedEntries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/11 Commit:11
+  2->3 MsgApp Term:3 Log:3/11 Commit:11
+  2->4 MsgApp Term:3 Log:3/11 Commit:11
+  2->5 MsgApp Term:3 Log:3/11 Commit:11
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/11 Commit:11
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/11 Commit:11
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/11 Commit:11
+> 5 receiving messages
+  2->5 MsgApp Term:3 Log:3/11 Commit:11
+> 1 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:11
+  CommittedEntries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  1->2 MsgAppResp Term:3 Log:0/11
+> 3 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:11
+  CommittedEntries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  3->2 MsgAppResp Term:3 Log:0/11
+> 4 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:11
+  CommittedEntries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  4->2 MsgAppResp Term:3 Log:0/11
+> 5 handling Ready
+  Ready MustSync=false:
+  HardState Term:3 Vote:2 Commit:11
+  CommittedEntries:
+  3/11 EntryNormal "prop_4"
+  Messages:
+  5->2 MsgAppResp Term:3 Log:0/11
+> 2 receiving messages
+  1->2 MsgAppResp Term:3 Log:0/11
+  3->2 MsgAppResp Term:3 Log:0/11
+  4->2 MsgAppResp Term:3 Log:0/11
+  5->2 MsgAppResp Term:3 Log:0/11
+
+propose 2 prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw
+----
+ok
+
+stabilize 1 3 4 5
+----
+ok
+
+deliver-msgs drop=(2)
+----
+no messages
+
+report-unreachable 2 1
+----
+DEBUG 2 failed to send message to 1 because it is unreachable [StateProbe match=11 next=12]
+
+process-ready 1
+----
+<empty Ready>
+
+stabilize 1 3
+----
+ok
+
+propose 3 prop_6_ghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg
+----
+ok
+
+process-ready 2
+----
+Ready MustSync=true:
+Entries:
+3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+Messages:
+2->1 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"]
+2->3 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"]
+2->4 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"]
+2->5 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"]
+
+campaign 5
+----
+INFO 5 is starting a new election at term 3
+INFO 5 became candidate at term 4
+INFO 5 [logterm: 3, index: 11] sent MsgVote request to 1 at term 4
+INFO 5 [logterm: 3, index: 11] sent MsgVote request to 2 at term 4
+INFO 5 [logterm: 3, index: 11] sent MsgVote request to 3 at term 4
+INFO 5 [logterm: 3, index: 11] sent MsgVote request to 4 at term 4
+
+stabilize 1 3 4 5
+----
+> 3 handling Ready
+  Ready MustSync=false:
+  Messages:
+  3->2 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_6_ghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"]
+> 5 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateCandidate
+  HardState Term:4 Vote:5 Commit:11
+  Messages:
+  5->1 MsgVote Term:4 Log:3/11
+  5->2 MsgVote Term:4 Log:3/11
+  5->3 MsgVote Term:4 Log:3/11
+  5->4 MsgVote Term:4 Log:3/11
+  INFO 5 received MsgVoteResp from 5 at term 4
+  INFO 5 has received 1 MsgVoteResp votes and 0 vote rejections
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"]
+  5->1 MsgVote Term:4 Log:3/11
+  INFO 1 [term: 3] received a MsgVote message with higher term from 5 [term: 4]
+  INFO 1 became follower at term 4
+  INFO 1 [logterm: 3, index: 12, vote: 0] rejected MsgVote from 5 [logterm: 3, index: 11] at term 4
+> 3 receiving messages
+  2->3 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"]
+  5->3 MsgVote Term:4 Log:3/11
+  INFO 3 [term: 3] received a MsgVote message with higher term from 5 [term: 4]
+  INFO 3 became follower at term 4
+  INFO 3 [logterm: 3, index: 12, vote: 0] rejected MsgVote from 5 [logterm: 3, index: 11] at term 4
+> 4 receiving messages
+  2->4 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"]
+  5->4 MsgVote Term:4 Log:3/11
+  INFO 4 [term: 3] received a MsgVote message with higher term from 5 [term: 4]
+  INFO 4 became follower at term 4
+  INFO 4 [logterm: 3, index: 12, vote: 0] rejected MsgVote from 5 [logterm: 3, index: 11] at term 4
+> 5 receiving messages
+  2->5 MsgApp Term:3 Log:3/11 Commit:11 Entries:[3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"]
+  INFO 5 [term: 4] ignored a MsgApp message with lower term from 2 [term: 3]
+> 1 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:4 Commit:11
+  Entries:
+  3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+  Messages:
+  1->2 MsgAppResp Term:3 Log:0/12
+  1->5 MsgVoteResp Term:4 Log:0/0 Rejected (Hint: 0)
+> 3 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:4 Commit:11
+  Entries:
+  3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+  Messages:
+  3->2 MsgAppResp Term:3 Log:0/12
+  3->5 MsgVoteResp Term:4 Log:0/0 Rejected (Hint: 0)
+> 4 handling Ready
+  Ready MustSync=true:
+  Lead:0 State:StateFollower
+  HardState Term:4 Commit:11
+  Entries:
+  3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+  Messages:
+  4->2 MsgAppResp Term:3 Log:0/12
+  4->5 MsgVoteResp Term:4 Log:0/0 Rejected (Hint: 0)
+> 5 receiving messages
+  1->5 MsgVoteResp Term:4 Log:0/0 Rejected (Hint: 0)
+  INFO 5 received MsgVoteResp rejection from 1 at term 4
+  INFO 5 has received 1 MsgVoteResp votes and 1 vote rejections
+  3->5 MsgVoteResp Term:4 Log:0/0 Rejected (Hint: 0)
+  INFO 5 received MsgVoteResp rejection from 3 at term 4
+  INFO 5 has received 1 MsgVoteResp votes and 2 vote rejections
+  4->5 MsgVoteResp Term:4 Log:0/0 Rejected (Hint: 0)
+  INFO 5 received MsgVoteResp rejection from 4 at term 4
+  INFO 5 has received 1 MsgVoteResp votes and 3 vote rejections
+  INFO 5 became follower at term 4
+> 5 handling Ready
+  Ready MustSync=false:
+  Lead:0 State:StateFollower
+
+deliver-msgs drop=(2)
+----
+dropped: 3->2 MsgProp Term:0 Log:0/0 Entries:[0/0 EntryNormal "prop_6_ghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefg"]
+dropped: 5->2 MsgVote Term:4 Log:3/11
+dropped: 1->2 MsgAppResp Term:3 Log:0/12
+dropped: 3->2 MsgAppResp Term:3 Log:0/12
+dropped: 4->2 MsgAppResp Term:3 Log:0/12
+
+send-snapshot 2 3
+----
+2->3 MsgSnap Term:3 Log:0/0
+  Snapshot: Index:11 Term:3 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+
+stabilize 5 2 3 1
+----
+> 3 receiving messages
+  2->3 MsgSnap Term:3 Log:0/0
+    Snapshot: Index:11 Term:3 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+  INFO 3 [term: 4] ignored a MsgSnap message with lower term from 2 [term: 3]
+
+propose 2 prop_7
+----
+ok
+
+stabilize log-level=debug
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/13 EntryNormal "prop_7"
+  Messages:
+  2->1 MsgApp Term:3 Log:3/11 Commit:11 Entries:[
+    3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+    3/13 EntryNormal "prop_7"
+  ]
+> 1 receiving messages
+  2->1 MsgApp Term:3 Log:3/11 Commit:11 Entries:[
+    3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+    3/13 EntryNormal "prop_7"
+  ]
+  INFO 1 [term: 4] ignored a MsgApp message with lower term from 2 [term: 3]
+
+status 4
+----
+ok
+
+send-snapshot 2 4
+----
+2->4 MsgSnap Term:3 Log:0/0
+  Snapshot: Index:11 Term:3 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+
+send-snapshot 2 3
+----
+2->3 MsgSnap Term:3 Log:0/0
+  Snapshot: Index:11 Term:3 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+
+stabilize log-level=warn
+----
+> 3 receiving messages
+  2->3 MsgSnap Term:3 Log:0/0
+    Snapshot: Index:11 Term:3 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+> 4 receiving messages
+  2->4 MsgSnap Term:3 Log:0/0
+    Snapshot: Index:11 Term:3 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+
+raft-state
+----
+1: StateFollower (Voter) Term:4 Lead:0
+2: StateLeader (Voter) Term:3 Lead:2
+3: StateFollower (Voter) Term:4 Lead:0
+4: StateFollower (Voter) Term:4 Lead:0
+5: StateFollower (Voter) Term:4 Lead:0
+
+raft-log 5
+----
+2/9 EntryNormal ""
+3/10 EntryNormal ""
+3/11 EntryNormal "prop_4"
+
+propose-conf-change 2
+r6
+----
+ok
+
+propose 2 prop_8
+----
+ok
+
+stabilize 4
+----
+ok
+
+process-ready 2
+----
+Ready MustSync=true:
+Entries:
+3/14 EntryConfChangeV2 r6
+3/15 EntryNormal "prop_8"
+
+status 2
+----
+1: StateProbe match=11 next=12 paused
+2: StateReplicate match=15 next=16
+3: StateReplicate match=11 next=13 paused inflight=1[full]
+4: StateReplicate match=11 next=13 paused inflight=1[full]
+5: StateReplicate match=11 next=13 paused inflight=1[full]
+
+propose 2 prop_9
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/16 EntryNormal "prop_9"
+
+propose 2 prop_10
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+propose 2 prop_11
+----
+ok
+
+stabilize 1 2 3 4
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/17 EntryNormal "prop_10"
+  3/18 EntryNormal "prop_11"
+  Messages:
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->5 MsgHeartbeat Term:3 Log:0/0 Commit:11
+> 1 receiving messages
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 1 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+> 3 receiving messages
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 3 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+> 4 receiving messages
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 4 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+
+deliver-msgs drop=(5)
+----
+dropped: 2->5 MsgHeartbeat Term:3 Log:0/0 Commit:11
+
+propose 2 prop_12
+----
+ok
+
+stabilize 1 2 3 4
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/19 EntryNormal "prop_12"
+
+propose 2 prop_13
+----
+ok
+
+stabilize 1 2 3 4
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/20 EntryNormal "prop_13"
+
+compact 2 11
+----
+3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+3/13 EntryNormal "prop_7"
+3/14 EntryConfChangeV2 r6
+3/15 EntryNormal "prop_8"
+3/16 EntryNormal "prop_9"
+3/17 EntryNormal "prop_10"
+3/18 EntryNormal "prop_11"
+3/19 EntryNormal "prop_12"
+3/20 EntryNormal "prop_13"
+
+propose 2 prop_14_opqrstuvwxyz0123456789abcdefgh
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/21 EntryNormal "prop_14_opqrstuvwxyz0123456789abcdefgh"
+
+propose 2 prop_15
+----
+ok
+
+propose 2 prop_16
+----
+ok
+
+propose 2 prop_17_rstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmn
+----
+ok
+
+propose 2 prop_18
+----
+ok
+
+set-randomized-election-timeout 4 timeout=3
+----
+ok
+
+tick-heartbeat 4
+----
+ok
+
+raft-state
+----
+1: StateFollower (Voter) Term:4 Lead:0
+2: StateLeader (Voter) Term:3 Lead:2
+3: StateFollower (Voter) Term:4 Lead:0
+4: StateFollower (Voter) Term:4 Lead:0
+5: StateFollower (Voter) Term:4 Lead:0
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/22 EntryNormal "prop_15"
+  3/23 EntryNormal "prop_16"
+  3/24 EntryNormal "prop_17_rstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmn"
+  3/25 EntryNormal "prop_18"
+
+propose 2 prop_19
+----
+ok
+
+transfer-leadership from=2 to=1
+----
+INFO 2 [term 3] starts to transfer leadership to 1
+
+propose 2 prop_20
+----
+DEBUG 2 [term 3] transfer leadership to 1 is in progress; dropping proposal
+raft proposal dropped
+
+propose 2 prop_21
+----
+DEBUG 2 [term 3] transfer leadership to 1 is in progress; dropping proposal
+raft proposal dropped
+
+propose 2 prop_22
+----
+DEBUG 2 [term 3] transfer leadership to 1 is in progress; dropping proposal
+raft proposal dropped
+
+propose 2 prop_23
+----
+DEBUG 2 [term 3] transfer leadership to 1 is in progress; dropping proposal
+raft proposal dropped
+
+propose-conf-change 2 transition=auto
+l6
+----
+DEBUG 2 [term 3] transfer leadership to 1 is in progress; dropping proposal
+raft proposal dropped
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=true:
+  Entries:
+  3/26 EntryNormal "prop_19"
+  Messages:
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->5 MsgHeartbeat Term:3 Log:0/0 Commit:11
+> 1 receiving messages
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 1 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+> 3 receiving messages
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 3 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+> 4 receiving messages
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 4 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+> 5 receiving messages
+  2->5 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 5 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+
+send-snapshot 2 5
+----
+2->5 MsgSnap Term:3 Log:0/0
+  Snapshot: Index:11 Term:3 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+
+propose 1 prop_24
+----
+INFO 1 no leader at term 4; dropping proposal
+raft proposal dropped
+
+deliver-msgs 5
+----
+2->5 MsgSnap Term:3 Log:0/0
+  Snapshot: Index:11 Term:3 ConfState:Voters:[1 2 3 4 5] VotersOutgoing:[] Learners:[] LearnersNext:[] AutoLeave:false
+INFO 5 [term: 4] ignored a MsgSnap message with lower term from 2 [term: 3]
+
+compact 4 10
+----
+3/11 EntryNormal "prop_4"
+3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+
+raft-log 4
+----
+3/11 EntryNormal "prop_4"
+3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+
+propose-conf-change 2 transition=implicit
+v6 r5 v2
+----
+DEBUG 2 [term 3] transfer leadership to 1 is in progress; dropping proposal
+raft proposal dropped
+
+propose 2 prop_25
+----
+DEBUG 2 [term 3] transfer leadership to 1 is in progress; dropping proposal
+raft proposal dropped
+
+set-randomized-election-timeout 2 timeout=4
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+compact 4 11
+----
+3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"
+
+stabilize
+----
+> 2 handling Ready
+  Ready MustSync=false:
+  Messages:
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  2->5 MsgHeartbeat Term:3 Log:0/0 Commit:11
+> 1 receiving messages
+  2->1 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 1 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+> 3 receiving messages
+  2->3 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 3 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+> 4 receiving messages
+  2->4 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 4 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+> 5 receiving messages
+  2->5 MsgHeartbeat Term:3 Log:0/0 Commit:11
+  INFO 5 [term: 4] ignored a MsgHeartbeat message with lower term from 2 [term: 3]
+
+raft-state
+----
+1: StateFollower (Voter) Term:4 Lead:0
+2: StateLeader (Voter) Term:3 Lead:2
+3: StateFollower (Voter) Term:4 Lead:0
+4: StateFollower (Voter) Term:4 Lead:0
+5: StateFollower (Voter) Term:4 Lead:0
+
+raft-log 1
+----
+2/9 EntryNormal ""
+3/10 EntryNormal ""
+3/11 EntryNormal "prop_4"
+3/12 EntryNormal "prop_5_fghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw"

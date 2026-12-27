@@ -1,0 +1,148 @@
+namespace pact.pb
+
+// A port of etcd-io/raft v3.7.0 raftpb/confchange.go.
+
+/// Stops the program because an invariant of Raft was broken. etcd panics at
+/// the same places.
+priv fn fatal(what: str) {
+    let _ = what
+    assert false
+}
+
+/// The same change in the V2 form: one operation, simple protocol.
+pub fn ConfChange.as_v2(c: ConfChange) -> ConfChangeV2 {
+    ConfChangeV2 {
+        changes: [ConfChangeSingle { kind: .Some(c.kind()), node_id: .Some(c.node_id()) }]
+        context: c.context.clone()
+    }
+}
+
+/// Whether to use joint consensus for this change, as `(auto_leave, ok)`.
+/// `ok` is true for any change the simple protocol cannot do (more than one
+/// operation) and whenever the caller asked for joint consensus. `auto_leave`
+/// then says whether Raft should leave the joint config by itself.
+pub fn ConfChangeV2.enter_joint(c: ConfChangeV2) -> (bool, bool) {
+    // "Auto" with at most one change uses the simple protocol: the config it
+    // describes may well be the current one, or differ by one voter.
+    if c.transition() != .ConfChangeTransitionAuto || c.changes.len() > 1 {
+        let auto_leave: bool = match c.transition() {
+            .ConfChangeTransitionAuto => true,
+            .ConfChangeTransitionJointImplicit => true,
+            .ConfChangeTransitionJointExplicit => false,
+            .Unknown(_) => {
+                fatal("unknown transition")
+                false
+            },
+        }
+        return (auto_leave, true)
+    }
+    (false, false)
+}
+
+/// Whether this change asks to leave a joint config: it carries no operations
+/// and the default transition. The context is ignored.
+pub fn ConfChangeV2.leave_joint(c: ConfChangeV2) -> bool {
+    c.transition() == .ConfChangeTransitionAuto && c.changes.is_empty()
+}
+
+/// Why `conf_changes_from_str` refused its input; `what` is etcd's message.
+@derive(Eq, Show)
+pub struct ConfChangeParseError {
+    pub what: str
+}
+
+/// Parses space-separated operations: `v1` adds voter 1, `l2` adds learner 2,
+/// `r3` removes node 3, `u4` updates node 4. The inverse of
+/// `conf_changes_to_str`.
+pub fn conf_changes_from_str(s: str) -> Vec<ConfChangeSingle> fails { ConfChangeParseError } {
+    let ccs: Vec<ConfChangeSingle> = []
+    let trimmed: str = s.trim()
+    if trimmed.is_empty() { return ccs }
+    for tok in trimmed.split(" ") {
+        if tok.len() < 2 {
+            fail ConfChangeParseError { what: "unknown token $tok" }
+        }
+        let c = tok.byte(0)
+        let kind: ConfChangeType = if c == 'v' {
+            .ConfChangeAddNode
+        } else if c == 'l' {
+            .ConfChangeAddLearnerNode
+        } else if c == 'r' {
+            .ConfChangeRemoveNode
+        } else if c == 'u' {
+            .ConfChangeUpdateNode
+        } else {
+            fail ConfChangeParseError { what: "unknown input: $tok" }
+        }
+        let digits: str = tok[1..].clone()
+        let id: u64 = try { std.num.parse_u64(digits)? } catch {
+            std.Overflow { .. } => fail ConfChangeParseError { what: "strconv.ParseUint: parsing \"$digits\": value out of range" },
+            _ => fail ConfChangeParseError { what: "strconv.ParseUint: parsing \"$digits\": invalid syntax" },
+        }
+        ccs.push(ConfChangeSingle { kind: .Some(kind), node_id: .Some(id) })
+    }
+    ccs
+}
+
+/// The inverse of `conf_changes_from_str`.
+pub fn conf_changes_to_str(ccs: [ConfChangeSingle]) -> str {
+    let out: str = ""
+    for i in 0..ccs.len() {
+        if i > 0 { out.push(" ") }
+        match ccs[i].kind() {
+            .ConfChangeAddNode => out.push("v"),
+            .ConfChangeAddLearnerNode => out.push("l"),
+            .ConfChangeRemoveNode => out.push("r"),
+            .ConfChangeUpdateNode => out.push("u"),
+            .Unknown(_) => out.push("unknown"),
+        }
+        std.text.push_u64(mut out, ccs[i].node_id())
+    }
+    out
+}
+
+/// Either form of a configuration change (Go's `ConfChangeI`).
+pub enum ConfChangeI {
+    V1(ConfChange)
+    V2(ConfChangeV2)
+}
+
+pub fn ConfChangeI.as_v2(c: ConfChangeI) -> ConfChangeV2 {
+    match c {
+        .V1(v1) => v1.as_v2(),
+        .V2(v2) => v2.clone(),
+    }
+}
+
+/// The entry type and payload that carry the change in the log. `.None`
+/// stands for Go's nil change: an empty V2 change with no payload at all,
+/// which is how a leader asks to leave a joint configuration.
+pub fn marshal_conf_change(c: Option<ConfChangeI>) -> (EntryType, Option<Vec<u8>>) {
+    match c {
+        .None => (.EntryConfChangeV2, .None),
+        .Some(.V1(v1)) => (.EntryConfChange, .Some(v1.encode())),
+        .Some(.V2(v2)) => (.EntryConfChangeV2, .Some(v2.encode())),
+    }
+}
+
+/// The configuration change an entry carries: `.None` for a normal entry.
+/// Fails when the payload does not decode.
+pub fn ConfChangeI.from_entry(e: Entry) -> Option<ConfChangeI> fails { ConfChangeParseError } {
+    match e.kind() {
+        .EntryConfChange => {
+            let r = try ConfChange.decode(e.data(), proto.Options.standard())
+            match r {
+                .Ok(cc) => .Some(.V1(cc)),
+                .Err(_) => fail ConfChangeParseError { what: "proto: cannot parse invalid wire-format data" },
+            }
+        },
+        .EntryConfChangeV2 => {
+            let r = try ConfChangeV2.decode(e.data(), proto.Options.standard())
+            match r {
+                .Ok(cc) => .Some(.V2(cc)),
+                .Err(_) => fail ConfChangeParseError { what: "proto: cannot parse invalid wire-format data" },
+            }
+        },
+        _ => .None,
+    }
+}

@@ -1,0 +1,62 @@
+namespace pact.confchange
+
+// A port of etcd-io/raft v3.7.0 confchange/restore.go.
+
+priv fn single(kind: pact.pb.ConfChangeType, id: u64) -> pact.pb.ConfChangeSingle {
+    pact.pb.ConfChangeSingle { kind: .Some(kind), node_id: .Some(id) }
+}
+
+/// Turns a `ConfState` into two lists of operations: `.0` builds the config
+/// that becomes the outgoing half, and `.1`, applied on top of that, yields
+/// the `ConfState`.
+///
+/// For voters=(1 2 3) learners=(5) outgoing=(1 2 4 6) learners_next=(4):
+///
+///     .0 = add 1; add 2; add 4; add 6
+///     .1 = remove 1; remove 2; remove 4; remove 6;
+///          add 1; add 2; add 3; add-learner 5; add-learner 4
+priv fn to_conf_change_single(cs: pact.pb.ConfState) -> (Vec<pact.pb.ConfChangeSingle>, Vec<pact.pb.ConfChangeSingle>) {
+    let out: Vec<pact.pb.ConfChangeSingle> = []
+    let in_: Vec<pact.pb.ConfChangeSingle> = []
+    // Add the outgoing voters one by one, so the non-joint config has them.
+    for id in cs.voters_outgoing { out.push(single(.ConfChangeAddNode, id)) }
+    // Then, entering the joint state: first remove every outgoing voter...
+    for id in cs.voters_outgoing { in_.push(single(.ConfChangeRemoveNode, id)) }
+    // ...then add the incoming voters and the learners.
+    for id in cs.voters { in_.push(single(.ConfChangeAddNode, id)) }
+    for id in cs.learners { in_.push(single(.ConfChangeAddLearnerNode, id)) }
+    // The same for learners_next: they are outgoing voters, so they land in
+    // learners_next rather than learners.
+    for id in cs.learners_next { in_.push(single(.ConfChangeAddLearnerNode, id)) }
+    (out, in_)
+}
+
+/// Rebuilds the config and progress that `cs` describes, starting from the
+/// empty tracker in `chg`. Refuses a `ConfState` that could not have come from
+/// a sequence of valid changes.
+pub fn restore(move chg: Changer, cs: pact.pb.ConfState) -> (pact.tracker.Config, pact.tracker.IdMap<pact.tracker.Progress>) fails { Error } {
+    let ops = to_conf_change_single(cs)
+    let c: Changer = chg
+
+    if ops.0.is_empty() {
+        // No outgoing config: apply the incoming changes one by one.
+        for cc in ops.1 {
+            let r = c.simple([cc.clone()])?
+            c.tracker.config = r.0
+            c.tracker.progress = r.1
+        }
+    } else {
+        // Build the outgoing config one voter at a time...
+        for cc in ops.0 {
+            let r = c.simple([cc.clone()])?
+            c.tracker.config = r.0
+            c.tracker.progress = r.1
+        }
+        // ...then enter the joint state with all the incoming changes at once,
+        // which rotates the config just built into the outgoing half.
+        let r = c.enter_joint(cs.auto_leave(), ops.1)?
+        c.tracker.config = r.0
+        c.tracker.progress = r.1
+    }
+    (c.tracker.config, c.tracker.progress)
+}

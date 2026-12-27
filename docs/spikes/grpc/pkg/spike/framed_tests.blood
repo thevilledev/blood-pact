@@ -1,0 +1,62 @@
+namespace spike
+
+/// Connect, do `n` request/ack round trips, close. Returns (acks ok, VM steps per round trip).
+priv fn framed_client(port: u16, n: u64, pause: () -> ()) -> (bool, u64)
+    needs { std.sys.Net } fails { FrameError } {
+    let fd: std.os.Fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch { err => fail FrameError.Io { err } }
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let ok: bool = true
+    let s0: u64 = std.perf.steps()
+    for i in 0..n {
+        let msg: str = "msg-$i"
+        frame_send(fd, msg)?
+        let ack: Vec<u8> = frame_recv(fd, mut buf, pause)?
+        if !std.bytes.eq(ack.view_of(), "ack:$msg") { ok = false }
+    }
+    (ok, (std.perf.steps() - s0) / n)
+}
+
+test "sim: fallback: length-prefixed frames over a SimNet TCP stream between two forked tasks" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(7101), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let (served, outcome): (u64, Result<(bool, u64), FrameError>) = scope {
+            let server = fork { framed_echo_server(listener) { => coop_sleep(COOP_MIN_NS) } }
+            let client = fork { framed_client(7101, 100) { => coop_sleep(COOP_MIN_NS) }? }
+            let got = std.tasks.Task.join(move client)
+            (std.tasks.Task.join_ok(move server), got)
+        }
+        let (acks_ok, steps_per_rt): (bool, u64) = match outcome {
+            .Ok(pair) => pair,
+            .Err(_) => (false, 0),
+        }
+        assert acks_ok
+        assert served == 100
+        // Measured on 0.0.24: ~18.8k VM steps per round trip, against gRPC's ~142k.
+        assert steps_per_rt > 0 && steps_per_rt < 40_000
+    }
+}
+
+// No fork here, so this one is not a VM-fiber test: `--engine vm` refuses it ("host effects
+// require native execution") and the default engine runs it natively.
+test "simnet: a partition on one listening port times out connects there and nowhere else" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let a: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(7111), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move a)
+        let b: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(7112), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move b)
+        std.sim.NetCtrl.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.loopback(7111))
+        let to_a: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(7111), .None)
+        match move to_a {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+            .Err(err) => assert err.kind is std.sys.IoKind.TimedOut,
+        }
+        let to_b: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(7112), .None)?
+        std.sys.Net.close_quiet(move to_b)
+        std.sim.NetCtrl.heal_all()
+        let again: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(7111), .None)?
+        std.sys.Net.close_quiet(move again)
+        assert std.sim.NetCtrl.partition_count() == 0
+    }
+}

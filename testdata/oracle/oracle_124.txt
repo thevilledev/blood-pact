@@ -1,0 +1,143 @@
+log-level NONE
+----
+ok
+
+add-nodes 2 checkquorum=true disable-conf-change-validation=true step-down-on-removal=false
+----
+ok
+
+campaign 2
+----
+ok
+
+campaign 2
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+propose 1 prop_1
+----
+raft proposal dropped
+
+stabilize
+----
+ok
+
+campaign 1
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-election 2
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-heartbeat 1
+----
+ok
+
+compact 2 0
+----
+requested index is unavailable due to compaction
+
+campaign 2
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+campaign 1
+----
+ok
+
+campaign 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+campaign 2
+----
+ok
+
+campaign 1
+----
+ok
+
+set-randomized-election-timeout 1 timeout=3
+----
+ok
+
+tick-election 1
+----
+ok
+
+_breakpoint
+----
+ok
+
+campaign 2
+----
+ok
+
+set-randomized-election-timeout 2 timeout=5
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+raft-state
+----
+ok
+
+raft-state
+----
+ok
+
+raft-log 1
+----
+ok
+
+campaign 2
+----
+ok
+
+stabilize
+----
+ok
+
+raft-state
+----
+ok
+
+raft-log 2
+----
+ok

@@ -1,0 +1,101 @@
+namespace spike
+
+/// Client streaming: `n` messages of `size` bytes with `gap_ns` of virtual time between them,
+/// then half-close and read the single `"<count>:<bytes>"` reply.
+priv fn collect_call(port: u16, n: u64, size: u64, gap_ns: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sim.ClockCtrl }
+    fails { grpc.Status } {
+    let ch = open_channel(port, 0)?
+    let res: Result<str, grpc.Status> = try {
+        let (tx, rx) = grpc.Channel.client_stream(mut ch, COLLECT_PATH, grpc.CallOptions.default())?
+        let chunk: Vec<u8> = Vec.filled(size, 0x5a)
+        for i in 0..n {
+            if i > 0 && gap_ns > 0 { coop_sleep(gap_ns) }
+            grpc.Channel.send(mut ch, tx, chunk.view_of())?
+        }
+        grpc.Channel.half_close(mut ch, tx)?
+        let first: Option<Vec<u8>> = grpc.Channel.recv(mut ch, rx)?
+        let .Some(body) = first else { fail grpc.Status.internal("no reply") }
+        if grpc.Channel.recv(mut ch, rx)? is .Some(_) { fail grpc.Status.internal("two replies") }
+        grpc.Channel.release(mut ch, rx)
+        std.bytes.to_str(body.view_of()) ?? "<not utf8>"
+    }
+    grpc.Channel.close(move ch)
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+/// Bidi: send `n` messages, reading each ack before sending the next, then half-close.
+priv fn chat_call(port: u16, n: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status } {
+    let ch = open_channel(port, 0)?
+    let res: Result<Vec<str>, grpc.Status> = try {
+        let (tx, rx) = grpc.Channel.bidi_stream(mut ch, CHAT_PATH, grpc.CallOptions.default())?
+        let acks: Vec<str> = []
+        for i in 0..n {
+            grpc.Channel.send(mut ch, tx, std.bytes.of_str("m$i").view_of())?
+            let .Some(ack) = grpc.Channel.recv(mut ch, rx)? else { fail grpc.Status.internal("stream ended early") }
+            acks.push(std.bytes.to_str(ack.view_of()) ?? "<not utf8>")
+        }
+        grpc.Channel.half_close(mut ch, tx)?
+        if grpc.Channel.recv(mut ch, rx)? is .Some(_) { fail grpc.Status.internal("extra message") }
+        grpc.Channel.release(mut ch, rx)
+        acks
+    }
+    grpc.Channel.close(move ch)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+test "sim: grpc client-streaming call stays open across 36s of virtual time" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopPoll, std.sim.SimRandom, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(7002), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let (clean, reply): (bool, Result<str, grpc.Status>) = scope {
+            let server = fork { serve_one(listener, 600_000_000_000) { => coop_sleep(COOP_MIN_NS) } }
+            // 4 messages, 12 virtual seconds apart: longer than grpc's 30s default call timeout.
+            let client = fork { collect_call(7002, 4, 100, 12_000_000_000)? }
+            let got = std.tasks.Task.join(move client)
+            (std.tasks.Task.join_ok(move server), got)
+        }
+        assert reply? == "4:400"
+        assert clean
+        assert std.sys.Clock.now() >= 36_000_000_000
+    }
+}
+
+test "sim: grpc client-streaming carries a 1 MiB chunked snapshot" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopPoll, std.sim.SimRandom, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(7003), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let (clean, reply): (bool, Result<str, grpc.Status>) = scope {
+            let server = fork { serve_one(listener, 600_000_000_000) { => coop_sleep(COOP_MIN_NS) } }
+            let client = fork { collect_call(7003, 16, 65_536, 0)? }
+            let got = std.tasks.Task.join(move client)
+            (std.tasks.Task.join_ok(move server), got)
+        }
+        assert reply? == "16:1048576"
+        assert clean
+    }
+}
+
+test "sim: grpc bidi stream interleaves sends and acks" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopPoll, std.sim.SimRandom, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(7004), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let (clean, reply): (bool, Result<Vec<str>, grpc.Status>) = scope {
+            let server = fork { serve_one(listener, 600_000_000_000) { => coop_sleep(COOP_MIN_NS) } }
+            let client = fork { chat_call(7004, 4)? }
+            let got = std.tasks.Task.join(move client)
+            (std.tasks.Task.join_ok(move server), got)
+        }
+        let acks: Vec<str> = reply?
+        assert acks == ["ack:m0", "ack:m1", "ack:m2", "ack:m3"]
+        assert clean
+    }
+}

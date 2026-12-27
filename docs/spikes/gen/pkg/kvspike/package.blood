@@ -1,0 +1,9 @@
+/// Spike: pkg/kv as a durable Raft log store.
+Package {
+    name: "kvspike"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

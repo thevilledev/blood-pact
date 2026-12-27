@@ -1,0 +1,99 @@
+namespace pact.confmodel
+
+// Planted faults. Each one breaks a rule etcd relies on, and each must make
+// the exploration fail at a bound where the unbroken model is proved (the
+// `explore:` tests run the same bounds). A mutant that survives a bound is
+// kept here too: it shows the bound was too small, not that the rule is
+// unnecessary.
+
+priv fn kind(name: str) -> Option<verify.FailureKind> { .Some(verify.FailureKind.Custom(name.clone())) }
+
+/// Runs `mutant` at the bound `(p, changes)` and says whether it broke
+/// `want`.
+priv fn breaks(label: str, mutant: Mutant, p: Params, changes: [Change], want: str) -> verify.BreakVerdict {
+    let o = run(label, Params { mutant, ..p }, changes)
+    verify.breaks(label, o.proof, op: .Some("confchange"), kind: kind(want))
+}
+
+test "mutant: two voters changed at once without a joint configuration" {
+    // (1 2 3) becomes (1) in one step. Node 1 then commits alone while
+    // nodes 2 and 3, still in (1 2 3), elect node 2.
+    let v = breaks("simple-multi", .SimpleMulti, shrink_params(), shrink(), "election-safety")
+    verify.assert_all_break([v])
+}
+
+test "mutant: a joint quorum needs only the incoming majority" {
+    // In (1)&&(1 2 3) node 1 alone is a quorum: it commits on its own while
+    // nodes 2 and 3, still in (1 2 3), elect node 2.
+    let v = breaks("joint-incoming-only", .JointIncomingOnly, shrink_params(), shrink(), "leader-completeness")
+    verify.assert_all_break([v])
+}
+
+test "mutant: a joint quorum needs only the outgoing majority" {
+    // In (1 4)&&(1 2 3) nodes 2 and 3 are a quorum without node 1 or 4,
+    // while node 1, already out of the joint configuration, wins with 4.
+    let v = breaks("joint-outgoing-only", .JointOutgoingOnly, replace_params(), replace(), "election-safety")
+    verify.assert_all_break([v])
+}
+
+@timeout(ms: 120000)
+test "mutant: a second conf change is proposed before the first is applied" {
+    let v = breaks("no-pending-check", .NoPendingCheck, removes_params(), removes(), "election-safety")
+    verify.assert_all_break([v])
+}
+
+test "mutant: a node campaigns with committed, unapplied conf changes" {
+    // Really unsafe, with two removals or two additions in the log: the
+    // candidate still counts votes in a configuration two changes old,
+    // whose majority no longer meets the majority of the newest one.
+    let v = breaks("campaign-unapplied", .CampaignUnapplied, removes_params(), removes(), "election-safety")
+    verify.assert_all_break([v])
+}
+
+test "mutant: a node campaigns with committed, unapplied conf changes, growing to five" {
+    let o = run_to_depth("campaign-unapplied grow", Params { mutant: .CampaignUnapplied, ..grow_params() }, grow(), .Some(14))
+    let v = verify.breaks("campaign-unapplied grow", o.proof, op: .Some("confchange"), kind: kind("election-safety"))
+    verify.assert_all_break([v])
+    assert o.steps == 12
+}
+
+test "mutant: campaigning with unapplied conf changes survives a single change" {
+    // One simple change is not enough to catch it: consecutive
+    // configurations always share a quorum member.
+    let one: [Change; 1] = [remove_node(3)]
+    let p = Params { max_term: 2, max_log: 4, max_changes: 1, max_normal: 0 }
+    let v = breaks("campaign-unapplied one change", .CampaignUnapplied, p, one, "election-safety")
+    assert v is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Proved, .. }
+}
+
+test "mutant: conf changes take effect on append, and a second may follow at once" {
+    let v = breaks("apply-on-append", .ApplyOnAppend, removes_params(), removes(), "leader-completeness")
+    verify.assert_all_break([v])
+}
+
+test "mutant: conf changes take effect on append, every other rule kept" {
+    // The single-server bug of the Raft thesis (Ongaro, 2015): a new leader
+    // changes the configuration before it has committed an entry of its own
+    // term. etcd's `pending_conf_index` rule does not forbid that (a new
+    // leader with nothing unapplied may propose at once); what makes it
+    // safe is that a change takes effect only when applied, which needs a
+    // commit in the leader's term first. It takes four voters and three
+    // terms to show.
+    let v = breaks("config-on-append", .ConfigOnAppend, four_params(), four(), "election-safety")
+    verify.assert_all_break([v])
+}
+
+test "mutant: conf changes taking effect on append survive three voters and two terms" {
+    let simple = breaks("config-on-append removes", .ConfigOnAppend, removes_params(), removes(), "election-safety")
+    let joint = breaks("config-on-append shrink", .ConfigOnAppend, shrink_params(), shrink(), "election-safety")
+    assert simple is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Proved, .. }
+    assert joint is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Proved, .. }
+}
+
+test "mutant: an append does not carry the commit index" {
+    // Not in the brief's list, but the rule that a node does not campaign
+    // with committed, unapplied conf changes rests on it: a node that holds
+    // a second conf change must know the first one is committed.
+    let v = breaks("append-without-commit", .AppendWithoutCommit, removes_params(), removes(), "election-safety")
+    verify.assert_all_break([v])
+}

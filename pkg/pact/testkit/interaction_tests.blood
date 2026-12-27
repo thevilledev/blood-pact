@@ -1,0 +1,139 @@
+namespace pact.testkit
+
+// Port of etcd-io/raft v3.7.0 interaction_test.go: replays every file in
+// etcd's testdata directory through the interaction environment. The output
+// must match what etcd recorded, byte for byte.
+
+priv fn check_file(dir: str, name: str) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Malformed, pact.datadriven.ParseError } {
+    let path: str = "$dir/$name"
+    let text = std.sys.Fs.read_text(path)?
+    let cases = pact.datadriven.parse(path, text)?
+    let report = pact.datadriven.Report.new(path)
+    let env = InteractionEnv.new()
+    for d in cases {
+        report.check(d, env.handle(d))
+    }
+    if !report.ok() { dbg(report.detail.clone()) }
+    assert report.ok()
+    report.cases
+}
+
+priv fn etcd(name: str) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Malformed, pact.datadriven.ParseError } {
+    check_file("testdata/etcd/interaction", name)?
+}
+
+test "etcd interaction: async_storage_writes" {
+    provide { std.sys.Host } { assert etcd("async_storage_writes.txt")? == 44 }
+}
+
+test "etcd interaction: async_storage_writes_append_aba_race" {
+    provide { std.sys.Host } { assert etcd("async_storage_writes_append_aba_race.txt")? == 47 }
+}
+
+test "etcd interaction: campaign" {
+    provide { std.sys.Host } { assert etcd("campaign.txt")? == 4 }
+}
+
+test "etcd interaction: campaign_learner_must_vote" {
+    provide { std.sys.Host } { assert etcd("campaign_learner_must_vote.txt")? == 12 }
+}
+
+test "etcd interaction: checkquorum" {
+    provide { std.sys.Host } { assert etcd("checkquorum.txt")? == 15 }
+}
+
+test "etcd interaction: confchange_disable_validation" {
+    provide { std.sys.Host } { assert etcd("confchange_disable_validation.txt")? == 9 }
+}
+
+test "etcd interaction: confchange_v1_add_single" {
+    provide { std.sys.Host } { assert etcd("confchange_v1_add_single.txt")? == 6 }
+}
+
+test "etcd interaction: confchange_v1_remove_leader" {
+    provide { std.sys.Host } { assert etcd("confchange_v1_remove_leader.txt")? == 21 }
+}
+
+test "etcd interaction: confchange_v1_remove_leader_stepdown" {
+    provide { std.sys.Host } { assert etcd("confchange_v1_remove_leader_stepdown.txt")? == 19 }
+}
+
+test "etcd interaction: confchange_v2_add_double_auto" {
+    provide { std.sys.Host } { assert etcd("confchange_v2_add_double_auto.txt")? == 19 }
+}
+
+test "etcd interaction: confchange_v2_add_double_implicit" {
+    provide { std.sys.Host } { assert etcd("confchange_v2_add_double_implicit.txt")? == 6 }
+}
+
+test "etcd interaction: confchange_v2_add_single_auto" {
+    provide { std.sys.Host } { assert etcd("confchange_v2_add_single_auto.txt")? == 6 }
+}
+
+test "etcd interaction: confchange_v2_add_single_explicit" {
+    provide { std.sys.Host } { assert etcd("confchange_v2_add_single_explicit.txt")? == 11 }
+}
+
+test "etcd interaction: confchange_v2_replace_leader" {
+    provide { std.sys.Host } { assert etcd("confchange_v2_replace_leader.txt")? == 17 }
+}
+
+test "etcd interaction: confchange_v2_replace_leader_stepdown" {
+    provide { std.sys.Host } { assert etcd("confchange_v2_replace_leader_stepdown.txt")? == 17 }
+}
+
+test "etcd interaction: forget_leader" {
+    provide { std.sys.Host } { assert etcd("forget_leader.txt")? == 29 }
+}
+
+test "etcd interaction: forget_leader_prevote_checkquorum" {
+    provide { std.sys.Host } { assert etcd("forget_leader_prevote_checkquorum.txt")? == 29 }
+}
+
+test "etcd interaction: forget_leader_read_only_lease_based" {
+    provide { std.sys.Host } { assert etcd("forget_leader_read_only_lease_based.txt")? == 7 }
+}
+
+test "etcd interaction: heartbeat_resp_recovers_from_probing" {
+    provide { std.sys.Host } { assert etcd("heartbeat_resp_recovers_from_probing.txt")? == 11 }
+}
+
+test "etcd interaction: lagging_commit" {
+    provide { std.sys.Host } { assert etcd("lagging_commit.txt")? == 17 }
+}
+
+test "etcd interaction: prevote" {
+    provide { std.sys.Host } { assert etcd("prevote.txt")? == 16 }
+}
+
+test "etcd interaction: prevote_checkquorum" {
+    provide { std.sys.Host } { assert etcd("prevote_checkquorum.txt")? == 18 }
+}
+
+test "etcd interaction: probe_and_replicate" {
+    provide { std.sys.Host } { assert etcd("probe_and_replicate.txt")? == 74 }
+}
+
+test "etcd interaction: replicate_pause" {
+    provide { std.sys.Host } { assert etcd("replicate_pause.txt")? == 32 }
+}
+
+test "etcd interaction: single_node" {
+    provide { std.sys.Host } { assert etcd("single_node.txt")? == 4 }
+}
+
+test "etcd interaction: slow_follower_after_compaction" {
+    provide { std.sys.Host } { assert etcd("slow_follower_after_compaction.txt")? == 25 }
+}
+
+test "etcd interaction: snapshot_succeed_via_app_resp" {
+    provide { std.sys.Host } { assert etcd("snapshot_succeed_via_app_resp.txt")? == 18 }
+}
+
+test "etcd interaction: snapshot_succeed_via_app_resp_behind" {
+    provide { std.sys.Host } { assert etcd("snapshot_succeed_via_app_resp_behind.txt")? == 25 }
+}

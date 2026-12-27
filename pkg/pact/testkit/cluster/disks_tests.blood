@@ -1,0 +1,17 @@
+namespace pact.testkit.cluster
+
+test "disks: a power cut on one node's disk leaves the others alone" {
+    provide { Current.Cell, Disks, std.sys.SimFs } {
+        Current.select(1)
+        std.sys.Fs.write("/a", std.bytes.of_str("one"))?
+        Current.select(2)
+        assert !std.sys.Fs.exists("/a")?
+        std.sys.Fs.write("/b", std.bytes.of_str("two"))?
+        assert std.sys.Fs.exists("/b")?
+        // Node 2 loses power: its unsynced file may go, node 1's stays.
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true })?
+        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: 3 })?
+        Current.select(1)
+        assert std.sys.Fs.read("/a")? == std.bytes.of_str("one")
+    }
+}

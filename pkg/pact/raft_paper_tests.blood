@@ -1,0 +1,861 @@
+namespace pact
+
+// Ported from etcd-io/raft v3.7.0 raft_paper_test.go.
+//
+// This file contains tests which verify that the scenarios described in the
+// raft paper (https://raft.github.io/raft.pdf) are handled by the raft
+// implementation correctly. Each test focuses on several sentences written in
+// the paper.
+//
+// Each test is composed of three parts: init, test and check. Init part uses
+// simple and understandable way to simulate the init state. Test part uses
+// Step function to generate the scenario. Check part checks outgoing messages
+// and state.
+//
+// Go discards the error of `r.Step` in these tests. None is expected, so the
+// port writes `?` and a refused step fails the test.
+
+/// Go's `sort.Sort(messageSlice(msgs))`: by receiver, then type, then sender.
+priv fn sort_message_slice(mut msgs: Vec<pb.Message>) {
+    msgs.sort_by { a, b =>
+        a.to().cmp(b.to()).then(a.kind().to_i32().cmp(b.kind().to_i32())).then(a.from().cmp(b.from()))
+    }
+}
+
+/// Go's `commitNoopEntry(r, s)`: has both followers acknowledge the new
+/// leader's empty entry, so that it commits, and persists it.
+priv fn commit_noop_entry(mut r: Raft<MemoryStorage>) fails { StepError } {
+    if !(r.state is .Leader) { fatal("it should only be used when it is the leader") }
+    r.bcast_append()
+    // simulate the response of MsgApp
+    let msgs = r.read_messages()
+    for m in msgs {
+        if !(m.kind() is .MsgApp) || m.entries.len() != 1 || m.entries[0].data is .Some(_) {
+            fatal("not a message to append noop entry")
+        }
+        r.step(accept_and_reply(m))?
+    }
+    // ignore further messages to refresh followers' commit index
+    let _ = r.read_messages()
+    let unstable = r.raft_log.next_unstable_ents()
+    r.raft_log.storage.append(unstable.view_of())
+    let committed = r.raft_log.committed
+    r.raft_log.applied_to(committed, 0)
+    let last = r.raft_log.last_entry_id()
+    r.raft_log.stable_to(mut r.logger, last)
+}
+
+/// Go's `acceptAndReply`: the answer of a follower that appended everything
+/// in `m`.
+priv fn accept_and_reply(m: pb.Message) -> pb.Message {
+    if !(m.kind() is .MsgApp) { fatal("type should be MsgApp") }
+    pb.Message {
+        from: m.to
+        to: m.from
+        term: m.term
+        kind: .Some(.MsgAppResp)
+        index: .Some(m.index() + m.entries.len())
+    }
+}
+
+/// A proposal of one entry holding `data`, from node 1 to itself.
+priv fn prop_some_data(data: str) -> pb.Message {
+    pb.Message {
+        from: .Some(1)
+        to: .Some(1)
+        kind: .Some(.MsgProp)
+        entries: [pb.Entry { data: .Some(std.bytes.of_str(data)) }]
+    }
+}
+
+test "TestFollowerUpdateTermFromMessage" {
+    test_update_term_from_message(.Follower)?
+}
+
+test "TestCandidateUpdateTermFromMessage" {
+    test_update_term_from_message(.Candidate)?
+}
+
+test "TestLeaderUpdateTermFromMessage" {
+    test_update_term_from_message(.Leader)?
+}
+
+/// Tests that if one server's current term is smaller than the other's, then
+/// it updates its current term to the larger value. If a candidate or leader
+/// discovers that its term is out of date, it immediately reverts to follower
+/// state.
+/// Reference: section 5.1
+priv fn test_update_term_from_message(state: StateType) fails { ConfigError, StepError } {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    match state {
+        .Follower => r.become_follower(1, 2),
+        .Candidate => r.become_candidate(),
+        .Leader => {
+            r.become_candidate()
+            r.become_leader()
+        },
+        .PreCandidate => (),
+    }
+
+    r.step(pb.Message { kind: .Some(.MsgApp), term: .Some(2) })?
+
+    assert r.term == 2
+    assert r.state is .Follower
+}
+
+// TestRejectStaleTermMessage tests that if a server receives a request with
+// a stale term number, it rejects the request.
+// Our implementation ignores the request instead.
+// Reference: section 5.1
+test "TestRejectStaleTermMessage" {
+    // Go replaces `r.step` with a fake and checks that it is not called. The
+    // port dispatches on the state and has no such hook, so the test checks
+    // that the message left no trace: the follower's step would have reset
+    // the election timer and queued a MsgAppResp.
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    load_state(mut r, pb.HardState { term: .Some(2) })
+    r.election_elapsed = 1
+
+    r.step(pb.Message { kind: .Some(.MsgApp), term: .Some(r.term - 1) })?
+
+    assert r.election_elapsed == 1
+    assert r.msgs.len() == 0
+    assert r.msgs_after_append.len() == 0
+    assert r.term == 2
+}
+
+// TestStartAsFollower tests that when servers start up, they begin as followers.
+// Reference: section 5.2
+test "TestStartAsFollower" {
+    let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    assert r.state is .Follower
+}
+
+// TestLeaderBcastBeat tests that if the leader receives a heartbeat tick,
+// it will send a MsgHeartbeat with m.Index = 0, m.LogTerm=0 and empty entries
+// as heartbeat to all followers.
+// Reference: section 5.2
+test "TestLeaderBcastBeat" {
+    // heartbeat interval
+    let hi: u64 = 1
+    let r = new_test_raft(1, 10, hi, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    r.become_candidate()
+    r.become_leader()
+    for i in 0..10u64 {
+        must_append_entry(mut r, [pb.Entry { index: .Some(i + 1) }])
+    }
+
+    for _ in 0..hi {
+        r.tick()
+    }
+
+    let msgs = r.read_messages()
+    sort_message_slice(mut msgs)
+    assert msgs == [
+        pb.Message { from: .Some(1), to: .Some(2), term: .Some(1), kind: .Some(.MsgHeartbeat), commit: .Some(0) },
+        pb.Message { from: .Some(1), to: .Some(3), term: .Some(1), kind: .Some(.MsgHeartbeat), commit: .Some(0) },
+    ]
+}
+
+test "TestFollowerStartElection" {
+    test_nonleader_start_election(.Follower)?
+}
+
+test "TestCandidateStartNewElection" {
+    test_nonleader_start_election(.Candidate)?
+}
+
+/// Tests that if a follower receives no communication over election timeout,
+/// it begins an election to choose a new leader. It increments its current
+/// term and transitions to candidate state. It then votes for itself and
+/// issues RequestVote RPCs in parallel to each of the other servers in the
+/// cluster.
+/// Reference: section 5.2
+/// Also if a candidate fails to obtain a majority, it will time out and
+/// start a new election by incrementing its term and initiating another
+/// round of RequestVote RPCs.
+/// Reference: section 5.2
+priv fn test_nonleader_start_election(state: StateType) fails { ConfigError } {
+    // election timeout
+    let et: u64 = 10
+    let r = new_test_raft(1, et, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    match state {
+        .Follower => r.become_follower(1, 2),
+        .Candidate => r.become_candidate(),
+        _ => (),
+    }
+
+    for _ in 1..2 * et {
+        r.tick()
+    }
+    r.advance_messages_after_append()
+
+    assert r.term == 2
+    assert r.state is .Candidate
+    // Go's `r.trk.Votes[r.id]`.
+    let voted = r.trk.votes.position(r.id)
+    assert voted is .Some(_)
+    if voted is .Some(vi) { assert r.trk.votes.vals[vi] }
+
+    let msgs = r.read_messages()
+    sort_message_slice(mut msgs)
+    assert msgs == [
+        pb.Message { from: .Some(1), to: .Some(2), term: .Some(2), kind: .Some(.MsgVote), index: .Some(0), log_term: .Some(0) },
+        pb.Message { from: .Some(1), to: .Some(3), term: .Some(2), kind: .Some(.MsgVote), index: .Some(0), log_term: .Some(0) },
+    ]
+}
+
+priv struct ElectionInOneRoundCase {
+    size: u64
+    /// Go's `map[uint64]bool`, in the order written.
+    votes: Vec<(u64, bool)>
+    state: StateType
+}
+
+// TestLeaderElectionInOneRoundRPC tests all cases that may happen in
+// leader election during one round of RequestVote RPC:
+// a) it wins the election
+// b) it loses the election
+// c) it is unclear about the result
+// Reference: section 5.2
+test "TestLeaderElectionInOneRoundRPC" {
+    let tests: Vec<ElectionInOneRoundCase> = [
+        // win the election when receiving votes from a majority of the servers
+        ElectionInOneRoundCase { size: 1, votes: [], state: .Leader },
+        ElectionInOneRoundCase { size: 3, votes: [(2, true), (3, true)], state: .Leader },
+        ElectionInOneRoundCase { size: 3, votes: [(2, true)], state: .Leader },
+        ElectionInOneRoundCase { size: 5, votes: [(2, true), (3, true), (4, true), (5, true)], state: .Leader },
+        ElectionInOneRoundCase { size: 5, votes: [(2, true), (3, true), (4, true)], state: .Leader },
+        ElectionInOneRoundCase { size: 5, votes: [(2, true), (3, true)], state: .Leader },
+
+        // return to follower state if it receives vote denial from a majority
+        ElectionInOneRoundCase { size: 3, votes: [(2, false), (3, false)], state: .Follower },
+        ElectionInOneRoundCase { size: 5, votes: [(2, false), (3, false), (4, false), (5, false)], state: .Follower },
+        ElectionInOneRoundCase { size: 5, votes: [(2, true), (3, false), (4, false), (5, false)], state: .Follower },
+
+        // stay in candidate if it does not obtain the majority
+        ElectionInOneRoundCase { size: 3, votes: [], state: .Candidate },
+        ElectionInOneRoundCase { size: 5, votes: [(2, true)], state: .Candidate },
+        ElectionInOneRoundCase { size: 5, votes: [(2, false), (3, false)], state: .Candidate },
+        ElectionInOneRoundCase { size: 5, votes: [], state: .Candidate },
+    ]
+    for tt in tests {
+        let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers(ids_by_size(tt.size))]))?
+
+        r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgHup) })?
+        r.advance_messages_after_append()
+        for v in tt.votes {
+            let (id, vote) = v
+            r.step(pb.Message { from: .Some(id), to: .Some(1), term: .Some(r.term), kind: .Some(.MsgVoteResp), reject: .Some(!vote) })?
+        }
+
+        assert r.state == tt.state
+        assert r.term == 1
+    }
+}
+
+@derive(Copy)
+priv struct FollowerVoteCase {
+    vote: u64
+    nvote: u64
+    wreject: bool
+}
+
+// TestFollowerVote tests that each follower will vote for at most one
+// candidate in a given term, on a first-come-first-served basis.
+// Reference: section 5.2
+test "TestFollowerVote" {
+    let tests: Vec<FollowerVoteCase> = [
+        FollowerVoteCase { vote: NONE, nvote: 2, wreject: false },
+        FollowerVoteCase { vote: NONE, nvote: 3, wreject: false },
+        FollowerVoteCase { vote: 2, nvote: 2, wreject: false },
+        FollowerVoteCase { vote: 3, nvote: 3, wreject: false },
+        FollowerVoteCase { vote: 2, nvote: 3, wreject: true },
+        FollowerVoteCase { vote: 3, nvote: 2, wreject: true },
+    ]
+    for tt in tests {
+        let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+        load_state(mut r, pb.HardState { term: .Some(1), vote: .Some(tt.vote) })
+
+        r.step(pb.Message { from: .Some(tt.nvote), to: .Some(1), term: .Some(1), kind: .Some(.MsgVote) })?
+
+        let expected = pb.Message { from: .Some(1), to: .Some(tt.nvote), term: .Some(1), kind: .Some(.MsgVoteResp) }
+        if tt.wreject {
+            expected.reject = .Some(true)
+        }
+        assert r.msgs_after_append == [move expected]
+    }
+}
+
+// TestCandidateFallback tests that while waiting for votes,
+// if a candidate receives an AppendEntries RPC from another server claiming
+// to be leader whose term is at least as large as the candidate's current term,
+// it recognizes the leader as legitimate and returns to follower state.
+// Reference: section 5.2
+test "TestCandidateFallback" {
+    let tests: Vec<pb.Message> = [
+        pb.Message { from: .Some(2), to: .Some(1), term: .Some(1), kind: .Some(.MsgApp) },
+        pb.Message { from: .Some(2), to: .Some(1), term: .Some(2), kind: .Some(.MsgApp) },
+    ]
+    for tt in tests {
+        let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+        r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgHup) })?
+        assert r.state is .Candidate
+
+        r.step(tt.clone())?
+
+        assert r.state is .Follower
+        assert r.term == tt.term()
+    }
+}
+
+// Go silences the logger for the four randomized tests below. The port's
+// logger records nothing unless a test asks for it.
+test "TestFollowerElectionTimeoutRandomized" {
+    test_nonleader_election_timeout_randomized(.Follower)?
+}
+
+test "TestCandidateElectionTimeoutRandomized" {
+    test_nonleader_election_timeout_randomized(.Candidate)?
+}
+
+/// Tests that election timeout for follower or candidate is randomized.
+/// Reference: section 5.2
+priv fn test_nonleader_election_timeout_randomized(state: StateType) fails { ConfigError } {
+    let et: u64 = 10
+    let r = new_test_raft(1, et, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+    let timeouts: Set<u64> = Set.new()
+    for _ in 0..50 * et {
+        match state {
+            .Follower => r.become_follower(r.term + 1, 2),
+            .Candidate => r.become_candidate(),
+            _ => (),
+        }
+
+        let time: u64 = 0
+        while r.read_messages().len() == 0 {
+            r.tick()
+            time += 1
+        }
+        let _ = timeouts.insert(time)
+    }
+
+    for d in et..2 * et {
+        // timeout in d ticks should happen
+        assert timeouts.contains(d)
+    }
+}
+
+test "TestFollowersElectionTimeoutNonconflict" {
+    test_nonleaders_election_timeout_nonconflict(.Follower)?
+}
+
+test "TestCandidatesElectionTimeoutNonconflict" {
+    test_nonleaders_election_timeout_nonconflict(.Candidate)?
+}
+
+/// Tests that in most cases only a single server (follower or candidate)
+/// will time out, which reduces the likelihood of split vote in the new
+/// election.
+/// Reference: section 5.2
+priv fn test_nonleaders_election_timeout_nonconflict(state: StateType) fails { ConfigError } {
+    let et: u64 = 10
+    let size: u64 = 5
+    let rs: Vec<Raft<MemoryStorage>> = []
+    let ids = ids_by_size(size)
+    for k in 0..size {
+        rs.push(new_test_raft(ids[k], et, 1, new_test_memory_storage([with_peers(ids)]))?)
+    }
+    let conflicts: u64 = 0
+    for _ in 0..1000u64 {
+        for k in 0..size {
+            match state {
+                .Follower => rs[k].become_follower(rs[k].term + 1, NONE),
+                .Candidate => rs[k].become_candidate(),
+                _ => (),
+            }
+        }
+
+        let timeout_num: u64 = 0
+        while timeout_num == 0 {
+            for k in 0..size {
+                rs[k].tick()
+                if rs[k].read_messages().len() > 0 {
+                    timeout_num += 1
+                }
+            }
+        }
+        // several rafts time out at the same tick
+        if timeout_num > 1 {
+            conflicts += 1
+        }
+    }
+
+    assert conflicts.to_f64() / 1000.0 <= 0.3
+}
+
+// TestLeaderStartReplication tests that when receiving client proposals,
+// the leader appends the proposal to its log as a new entry, then issues
+// AppendEntries RPCs in parallel to each of the other servers to replicate
+// the entry. Also, when sending an AppendEntries RPC, the leader includes
+// the index and term of the entry in its log that immediately precedes
+// the new entries.
+// Also, it writes the new entry into stable storage.
+// Reference: section 5.3
+test "TestLeaderStartReplication" {
+    let s = new_test_memory_storage([with_peers([1, 2, 3])])
+    let r = new_test_raft(1, 10, 1, move s)?
+    r.become_candidate()
+    r.become_leader()
+    commit_noop_entry(mut r)?
+    let li = r.raft_log.last_index()
+
+    r.step(prop_some_data("some data"))?
+
+    assert r.raft_log.last_index() == li + 1
+    assert r.raft_log.committed == li
+    let msgs = r.read_messages()
+    sort_message_slice(mut msgs)
+    let wents: Vec<pb.Entry> = [pb.Entry { index: .Some(li + 1), term: .Some(1), data: .Some(std.bytes.of_str("some data")) }]
+    assert msgs == [
+        pb.Message { from: .Some(1), to: .Some(2), term: .Some(1), kind: .Some(.MsgApp), index: .Some(li), log_term: .Some(1), entries: wents.clone(), commit: .Some(li) },
+        pb.Message { from: .Some(1), to: .Some(3), term: .Some(1), kind: .Some(.MsgApp), index: .Some(li), log_term: .Some(1), entries: wents.clone(), commit: .Some(li) },
+    ]
+    assert r.raft_log.next_unstable_ents() == [
+        pb.Entry { index: .Some(li + 1), term: .Some(1), data: .Some(std.bytes.of_str("some data")) },
+    ]
+}
+
+// TestLeaderCommitEntry tests that when the entry has been safely replicated,
+// the leader gives out the applied entries, which can be applied to its state
+// machine.
+// Also, the leader keeps track of the highest index it knows to be committed,
+// and it includes that index in future AppendEntries RPCs so that the other
+// servers eventually find out.
+// Reference: section 5.3
+test "TestLeaderCommitEntry" {
+    let s = new_test_memory_storage([with_peers([1, 2, 3])])
+    let r = new_test_raft(1, 10, 1, move s)?
+    r.become_candidate()
+    r.become_leader()
+    commit_noop_entry(mut r)?
+    let li = r.raft_log.last_index()
+    r.step(prop_some_data("some data"))?
+
+    for m in r.read_messages() {
+        r.step(accept_and_reply(m))?
+    }
+
+    assert r.raft_log.committed == li + 1
+    assert r.raft_log.next_committed_ents(true) == [
+        pb.Entry { index: .Some(li + 1), term: .Some(1), data: .Some(std.bytes.of_str("some data")) },
+    ]
+    let msgs = r.read_messages()
+    sort_message_slice(mut msgs)
+    for i in 0..msgs.len() {
+        assert msgs[i].to() == i + 2
+        assert msgs[i].kind() is .MsgApp
+        assert msgs[i].commit() == li + 1
+    }
+}
+
+priv struct AcknowledgeCommitCase {
+    size: u64
+    /// Go's `map[uint64]bool` with only true values: the ids that accept.
+    non_leader_acceptors: Vec<u64>
+    wack: bool
+}
+
+// TestLeaderAcknowledgeCommit tests that a log entry is committed once the
+// leader that created the entry has replicated it on a majority of the servers.
+// Reference: section 5.3
+test "TestLeaderAcknowledgeCommit" {
+    let tests: Vec<AcknowledgeCommitCase> = [
+        AcknowledgeCommitCase { size: 1, non_leader_acceptors: [], wack: true },
+        AcknowledgeCommitCase { size: 3, non_leader_acceptors: [], wack: false },
+        AcknowledgeCommitCase { size: 3, non_leader_acceptors: [2], wack: true },
+        AcknowledgeCommitCase { size: 3, non_leader_acceptors: [2, 3], wack: true },
+        AcknowledgeCommitCase { size: 5, non_leader_acceptors: [], wack: false },
+        AcknowledgeCommitCase { size: 5, non_leader_acceptors: [2], wack: false },
+        AcknowledgeCommitCase { size: 5, non_leader_acceptors: [2, 3], wack: true },
+        AcknowledgeCommitCase { size: 5, non_leader_acceptors: [2, 3, 4], wack: true },
+        AcknowledgeCommitCase { size: 5, non_leader_acceptors: [2, 3, 4, 5], wack: true },
+    ]
+    for tt in tests {
+        let s = new_test_memory_storage([with_peers(ids_by_size(tt.size))])
+        let r = new_test_raft(1, 10, 1, move s)?
+        r.become_candidate()
+        r.become_leader()
+        commit_noop_entry(mut r)?
+        let li = r.raft_log.last_index()
+        r.step(prop_some_data("some data"))?
+        r.advance_messages_after_append()
+        // Go ranges over `r.msgs` as it is now; what the steps add is not
+        // visited.
+        let msgs = r.msgs.clone()
+        for m in msgs {
+            if tt.non_leader_acceptors.contains(m.to()) {
+                r.step(accept_and_reply(m))?
+            }
+        }
+
+        assert (r.raft_log.committed > li) == tt.wack
+    }
+}
+
+// TestLeaderCommitPrecedingEntries tests that when leader commits a log entry,
+// it also commits all preceding entries in the leader's log, including
+// entries created by previous leaders.
+// Also, it applies the entry to its local state machine (in log order).
+// Reference: section 5.3
+test "TestLeaderCommitPrecedingEntries" {
+    let tests: Vec<Vec<pb.Entry>> = [
+        [],
+        [pb.Entry { term: .Some(2), index: .Some(1) }],
+        [pb.Entry { term: .Some(1), index: .Some(1) }, pb.Entry { term: .Some(2), index: .Some(2) }],
+        [pb.Entry { term: .Some(1), index: .Some(1) }],
+    ]
+    for tt in tests {
+        let storage = new_test_memory_storage([with_peers([1, 2, 3])])
+        storage.append(tt)
+        let r = new_test_raft(1, 10, 1, move storage)?
+        load_state(mut r, pb.HardState { term: .Some(2) })
+        r.become_candidate()
+        r.become_leader()
+        r.step(prop_some_data("some data"))?
+
+        for m in r.read_messages() {
+            r.step(accept_and_reply(m))?
+        }
+
+        let li = tt.len()
+        let want = tt.clone()
+        want.push(pb.Entry { term: .Some(3), index: .Some(li + 1) })
+        want.push(pb.Entry { term: .Some(3), index: .Some(li + 2), data: .Some(std.bytes.of_str("some data")) })
+        assert r.raft_log.next_committed_ents(true) == want
+    }
+}
+
+priv struct FollowerCommitEntryCase {
+    ents: Vec<pb.Entry>
+    commit: u64
+}
+
+/// An entry with a term, an index and a payload.
+priv fn data_entry(term: u64, index: u64, data: str) -> pb.Entry {
+    pb.Entry { term: .Some(term), index: .Some(index), data: .Some(std.bytes.of_str(data)) }
+}
+
+// TestFollowerCommitEntry tests that once a follower learns that a log entry
+// is committed, it applies the entry to its local state machine (in log order).
+// Reference: section 5.3
+test "TestFollowerCommitEntry" {
+    let tests: Vec<FollowerCommitEntryCase> = [
+        FollowerCommitEntryCase {
+            ents: [
+                data_entry(1, 1, "some data"),
+            ]
+            commit: 1
+        },
+        FollowerCommitEntryCase {
+            ents: [
+                data_entry(1, 1, "some data"),
+                data_entry(1, 2, "some data2"),
+            ]
+            commit: 2
+        },
+        FollowerCommitEntryCase {
+            ents: [
+                data_entry(1, 1, "some data2"),
+                data_entry(1, 2, "some data"),
+            ]
+            commit: 2
+        },
+        FollowerCommitEntryCase {
+            ents: [
+                data_entry(1, 1, "some data"),
+                data_entry(1, 2, "some data2"),
+            ]
+            commit: 1
+        },
+    ]
+    for tt in tests {
+        let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+        r.become_follower(1, 2)
+
+        r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgApp), term: .Some(1), entries: tt.ents.clone(), commit: .Some(tt.commit) })?
+
+        assert r.raft_log.committed == tt.commit
+        assert r.raft_log.next_committed_ents(true) == ents_range(tt.ents, 0, tt.commit)
+    }
+}
+
+@derive(Copy)
+priv struct FollowerCheckMsgAppCase {
+    term: u64
+    index: u64
+    windex: u64
+    wreject: bool
+    wreject_hint: u64
+    wlogterm: u64
+}
+
+// TestFollowerCheckMsgApp tests that if the follower does not find an
+// entry in its log with the same index and term as the one in AppendEntries RPC,
+// then it refuses the new entries. Otherwise it replies that it accepts the
+// append entries.
+// Reference: section 5.3
+test "TestFollowerCheckMsgApp" {
+    let ents: Vec<pb.Entry> = [pb.Entry { term: .Some(1), index: .Some(1) }, pb.Entry { term: .Some(2), index: .Some(2) }]
+    let tests: Vec<FollowerCheckMsgAppCase> = [
+        // match with committed entries
+        FollowerCheckMsgAppCase { term: 0, index: 0, windex: 1, wreject: false, wreject_hint: 0, wlogterm: 0 },
+        FollowerCheckMsgAppCase { term: ents[0].term(), index: ents[0].index(), windex: 1, wreject: false, wreject_hint: 0, wlogterm: 0 },
+        // match with uncommitted entries
+        FollowerCheckMsgAppCase { term: ents[1].term(), index: ents[1].index(), windex: 2, wreject: false, wreject_hint: 0, wlogterm: 0 },
+
+        // unmatch with existing entry
+        FollowerCheckMsgAppCase { term: ents[0].term(), index: ents[1].index(), windex: ents[1].index(), wreject: true, wreject_hint: 1, wlogterm: 1 },
+        // unexisting entry
+        FollowerCheckMsgAppCase { term: ents[1].term() + 1, index: ents[1].index() + 1, windex: ents[1].index() + 1, wreject: true, wreject_hint: 2, wlogterm: 2 },
+    ]
+    for tt in tests {
+        let storage = new_test_memory_storage([with_peers([1, 2, 3])])
+        storage.append(ents)
+        let r = new_test_raft(1, 10, 1, move storage)?
+        load_state(mut r, pb.HardState { commit: .Some(1) })
+        r.become_follower(2, 2)
+
+        r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgApp), term: .Some(2), log_term: .Some(tt.term), index: .Some(tt.index) })?
+
+        let expected = pb.Message { from: .Some(1), to: .Some(2), kind: .Some(.MsgAppResp), term: .Some(2), index: .Some(tt.windex) }
+        if tt.wreject {
+            expected.reject = .Some(true)
+            expected.reject_hint = .Some(tt.wreject_hint)
+            expected.log_term = .Some(tt.wlogterm)
+        }
+        assert r.read_messages() == [move expected]
+    }
+}
+
+priv struct FollowerAppendEntriesCase {
+    index: u64
+    term: u64
+    ents: Vec<pb.Entry>
+    wents: Vec<pb.Entry>
+    wunstable: Vec<pb.Entry>
+}
+
+// TestFollowerAppendEntries tests that when AppendEntries RPC is valid,
+// the follower will delete the existing conflict entry and all that follow it,
+// and append any new entries not already in the log.
+// Also, it writes the new entry into stable storage.
+// Reference: section 5.3
+test "TestFollowerAppendEntries" {
+    let tests: Vec<FollowerAppendEntriesCase> = [
+        FollowerAppendEntriesCase {
+            index: 2
+            term: 2
+            ents: index_terms(3, [3])
+            wents: index_terms(1, [1, 2, 3])
+            wunstable: index_terms(3, [3])
+        },
+        FollowerAppendEntriesCase {
+            index: 1
+            term: 1
+            ents: index_terms(2, [3, 4])
+            wents: index_terms(1, [1, 3, 4])
+            wunstable: index_terms(2, [3, 4])
+        },
+        FollowerAppendEntriesCase {
+            index: 0
+            term: 0
+            ents: index_terms(1, [1])
+            wents: index_terms(1, [1, 2])
+            wunstable: []
+        },
+        FollowerAppendEntriesCase {
+            index: 0
+            term: 0
+            ents: index_terms(1, [3])
+            wents: index_terms(1, [3])
+            wunstable: index_terms(1, [3])
+        },
+    ]
+    for tt in tests {
+        let storage = new_test_memory_storage([with_peers([1, 2, 3])])
+        storage.append([pb.Entry { term: .Some(1), index: .Some(1) }, pb.Entry { term: .Some(2), index: .Some(2) }])
+        let r = new_test_raft(1, 10, 1, move storage)?
+        r.become_follower(2, 2)
+
+        r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgApp), term: .Some(2), log_term: .Some(tt.term), index: .Some(tt.index), entries: tt.ents.clone() })?
+
+        assert r.raft_log.all_entries() == tt.wents
+        assert r.raft_log.next_unstable_ents() == tt.wunstable
+    }
+}
+
+// TestLeaderSyncFollowerLog tests that the leader could bring a follower's log
+// into consistency with its own.
+// Reference: section 5.3, figure 7
+test "TestLeaderSyncFollowerLog" {
+    let ents = index_terms(0, [0, 1, 1, 1, 4, 4, 5, 5, 6, 6, 6])
+    let term: u64 = 8
+    let tests: Vec<Vec<pb.Entry>> = [
+        index_terms(0, [0, 1, 1, 1, 4, 4, 5, 5, 6, 6]),
+        index_terms(0, [0, 1, 1, 1, 4, 4]),
+        index_terms(0, [0, 1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 6]),
+        index_terms(0, [0, 1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 7, 7]),
+        index_terms(0, [0, 1, 1, 1, 4, 4, 4, 4]),
+        index_terms(0, [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3]),
+    ]
+    for tt in tests {
+        let lead_storage = new_test_memory_storage([with_peers([1, 2, 3])])
+        lead_storage.append(ents)
+        let lead = new_test_raft(1, 10, 1, move lead_storage)?
+        load_state(mut lead, pb.HardState { commit: .Some(lead.raft_log.last_index()), term: .Some(term) })
+        let follower_storage = new_test_memory_storage([with_peers([1, 2, 3])])
+        follower_storage.append(tt)
+        let follower = new_test_raft(2, 10, 1, move follower_storage)?
+        load_state(mut follower, pb.HardState { term: .Some(term - 1) })
+        // It is necessary to have a three-node cluster.
+        // The second may have more up-to-date log than the first one, so the
+        // first node needs the vote from the third node to become the leader.
+        let n = new_network([.Raft(move lead), .Raft(move follower), .BlackHole])?
+        n.send([pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgHup) }])
+        // The election occurs in the term after the one we loaded with
+        // lead.loadState above.
+        n.send([pb.Message { from: .Some(3), to: .Some(1), kind: .Some(.MsgVoteResp), term: .Some(term + 1) }])
+
+        n.send([pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry {}] }])
+
+        // The nodes now live in the network: Go's `lead` and `follower` are
+        // peers 1 and 2.
+        assert diffu(ltoa(n.peers[1].raft.raft_log), ltoa(n.peers[2].raft.raft_log)) == ""
+    }
+}
+
+priv struct VoteRequestCase {
+    ents: Vec<pb.Entry>
+    wterm: u64
+}
+
+// TestVoteRequest tests that the vote request includes information about the candidate's log
+// and are sent to all of the other nodes.
+// Reference: section 5.4.1
+test "TestVoteRequest" {
+    let tests: Vec<VoteRequestCase> = [
+        VoteRequestCase { ents: index_terms(1, [1]), wterm: 2 },
+        VoteRequestCase { ents: index_terms(1, [1, 2]), wterm: 3 },
+    ]
+    for tt in tests {
+        let r = new_test_raft(1, 10, 1, new_test_memory_storage([with_peers([1, 2, 3])]))?
+        r.step(pb.Message {
+            from: .Some(2)
+            to: .Some(1)
+            kind: .Some(.MsgApp)
+            term: .Some(tt.wterm - 1)
+            log_term: .Some(0)
+            index: .Some(0)
+            entries: tt.ents.clone()
+        })?
+        let _ = r.read_messages()
+
+        // Go calls `r.tickElection()`, which is private to raft.blood. The
+        // node is a follower here, and a follower's `tick` is exactly that.
+        for _ in 1..r.election_timeout * 2 {
+            r.tick()
+        }
+
+        let msgs = r.read_messages()
+        sort_message_slice(mut msgs)
+        assert msgs.len() == 2
+        let last = tt.ents[tt.ents.len() - 1]
+        for i in 0..msgs.len() {
+            assert msgs[i].kind() is .MsgVote
+            assert msgs[i].to() == i + 2
+            assert msgs[i].term() == tt.wterm
+
+            assert msgs[i].index() == last.index()
+            assert msgs[i].log_term() == last.term()
+        }
+    }
+}
+
+priv struct VoterCase {
+    ents: Vec<pb.Entry>
+    logterm: u64
+    index: u64
+
+    wreject: bool
+}
+
+// TestVoter tests the voter denies its vote if its own log is more up-to-date
+// than that of the candidate.
+// Reference: section 5.4.1
+test "TestVoter" {
+    let tests: Vec<VoterCase> = [
+        // same logterm
+        VoterCase { ents: index_terms(1, [1]), logterm: 1, index: 1, wreject: false },
+        VoterCase { ents: index_terms(1, [1]), logterm: 1, index: 2, wreject: false },
+        VoterCase { ents: index_terms(1, [1, 1]), logterm: 1, index: 1, wreject: true },
+        // candidate higher logterm
+        VoterCase { ents: index_terms(1, [1]), logterm: 2, index: 1, wreject: false },
+        VoterCase { ents: index_terms(1, [1]), logterm: 2, index: 2, wreject: false },
+        VoterCase { ents: [pb.Entry { term: .Some(1), index: .Some(1) }, pb.Entry { term: .Some(1), index: .Some(2) }], logterm: 2, index: 1, wreject: false },
+        // voter higher logterm
+        VoterCase { ents: index_terms(1, [2]), logterm: 1, index: 1, wreject: true },
+        VoterCase { ents: index_terms(1, [2]), logterm: 1, index: 2, wreject: true },
+        VoterCase { ents: index_terms(1, [2, 2]), logterm: 1, index: 1, wreject: true },
+        VoterCase { ents: index_terms(1, [1, 1]), logterm: 1, index: 1, wreject: true },
+    ]
+    for tt in tests {
+        let storage = new_test_memory_storage([with_peers([1, 2])])
+        storage.append(tt.ents)
+        let r = new_test_raft(1, 10, 1, move storage)?
+
+        r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgVote), term: .Some(3), log_term: .Some(tt.logterm), index: .Some(tt.index) })?
+
+        let msgs = r.read_messages()
+        assert msgs.len() == 1
+        let m = msgs[0]
+        assert m.kind() is .MsgVoteResp
+        assert m.reject() == tt.wreject
+    }
+}
+
+@derive(Copy)
+priv struct OnlyCommitsCurrentTermCase {
+    index: u64
+    wcommit: u64
+}
+
+// TestLeaderOnlyCommitsLogFromCurrentTerm tests that only log entries from the leader's
+// current term are committed by counting replicas.
+// Reference: section 5.4.2
+test "TestLeaderOnlyCommitsLogFromCurrentTerm" {
+    let ents: Vec<pb.Entry> = [pb.Entry { term: .Some(1), index: .Some(1) }, pb.Entry { term: .Some(2), index: .Some(2) }]
+    let tests: Vec<OnlyCommitsCurrentTermCase> = [
+        // do not commit log entries in previous terms
+        OnlyCommitsCurrentTermCase { index: 1, wcommit: 0 },
+        OnlyCommitsCurrentTermCase { index: 2, wcommit: 0 },
+        // commit log in current term
+        OnlyCommitsCurrentTermCase { index: 3, wcommit: 3 },
+    ]
+    for tt in tests {
+        let storage = new_test_memory_storage([with_peers([1, 2])])
+        storage.append(ents)
+        let r = new_test_raft(1, 10, 1, move storage)?
+        load_state(mut r, pb.HardState { term: .Some(2) })
+        // become leader at term 3
+        r.become_candidate()
+        r.become_leader()
+        let _ = r.read_messages()
+        // propose a entry to current term
+        r.step(pb.Message { from: .Some(1), to: .Some(1), kind: .Some(.MsgProp), entries: [pb.Entry {}] })?
+
+        r.step(pb.Message { from: .Some(2), to: .Some(1), kind: .Some(.MsgAppResp), term: .Some(r.term), index: .Some(tt.index) })?
+        r.advance_messages_after_append()
+        assert r.raft_log.committed == tt.wcommit
+    }
+}

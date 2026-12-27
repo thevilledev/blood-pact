@@ -1,0 +1,123 @@
+namespace pact.tracker
+
+// A port of etcd-io/raft v3.7.0 tracker/tracker.go.
+
+/// The active membership of a Raft group.
+///
+/// Go keeps `Learners` and `LearnersNext` as maps that are nil when empty and
+/// prints them only when non-nil; here they are empty sets, printed only when
+/// non-empty, which is the same thing.
+@derive(Eq)
+pub struct Config {
+    pub voters: pact.quorum.JointConfig = pact.quorum.JointConfig {}
+    /// True if the config is joint and should be left as soon as that is safe.
+    /// Leaving is done by proposing an empty conf change; a failed attempt is
+    /// simply retried.
+    pub auto_leave: bool = false
+    /// Learners never overlap with voters, in either half of a joint config.
+    pub learners: pact.quorum.MajorityConfig = pact.quorum.MajorityConfig.new()
+    /// Voters in the outgoing half that become learners once the joint config
+    /// is left. They cannot become learners sooner: a node is never a voter and
+    /// a learner at once, since a tracked node has a single `Progress`.
+    pub learners_next: pact.quorum.MajorityConfig = pact.quorum.MajorityConfig.new()
+}
+
+/// One line, as etcd prints it.
+pub fn Config.to_str(c: Config) -> str {
+    let out: str = "voters=${c.voters.to_str()}"
+    if !c.learners.is_empty() { out.push(" learners=${c.learners.to_str()}") }
+    if !c.learners_next.is_empty() { out.push(" learners_next=${c.learners_next.to_str()}") }
+    if c.auto_leave { out.push(" autoleave") }
+    out
+}
+
+/// The current config and what the leader knows about every node in it.
+/// Go embeds `Config`; here it is the `config` field.
+@derive(Eq)
+pub struct ProgressTracker {
+    pub config: Config = Config {}
+    pub progress: IdMap<Progress> = IdMap.new()
+    /// The votes received in the current election.
+    pub votes: IdMap<bool> = IdMap.new()
+    pub max_inflight: u64 = 0
+    pub max_inflight_bytes: u64 = 0
+}
+
+pub fn ProgressTracker.new(max_inflight: u64, max_bytes: u64) -> ProgressTracker {
+    ProgressTracker { max_inflight, max_inflight_bytes: max_bytes }
+}
+
+/// The active config as a `ConfState`.
+pub fn ProgressTracker.conf_state(p: ProgressTracker) -> pact.pb.ConfState {
+    pact.pb.ConfState {
+        voters: p.config.voters.incoming.ids().to_vec()
+        voters_outgoing: p.config.voters.outgoing.ids().to_vec()
+        learners: p.config.learners.ids().to_vec()
+        learners_next: p.config.learners_next.ids().to_vec()
+        auto_leave: .Some(p.config.auto_leave)
+    }
+}
+
+/// Whether the config is exactly one voter, and not joint.
+pub fn ProgressTracker.is_singleton(p: ProgressTracker) -> bool {
+    p.config.voters.incoming.len() == 1 && p.config.voters.outgoing.len() == 0
+}
+
+/// The largest log index known to be committed, from what the voters have
+/// acknowledged.
+pub fn ProgressTracker.committed(p: ProgressTracker) -> u64 {
+    p.config.voters.committed_index { id =>
+        if p.progress.position(id) is .Some(i) { .Some(p.progress.vals[i].matched) } else { .None }
+    }
+}
+
+/// Whether a quorum of voters has been recently active, from the leader's view.
+pub fn ProgressTracker.quorum_active(p: ProgressTracker) -> bool {
+    let r = p.config.voters.vote_result { id =>
+        if p.progress.position(id) is .Some(i) && !p.progress.vals[i].is_learner {
+            .Some(p.progress.vals[i].recent_active)
+        } else {
+            .None
+        }
+    }
+    r == .VoteWon
+}
+
+/// The voters, sorted.
+pub fn ProgressTracker.voter_nodes(p: ProgressTracker) -> Vec<u64> {
+    p.config.voters.ids().ids().to_vec()
+}
+
+/// The learners, sorted.
+pub fn ProgressTracker.learner_nodes(p: ProgressTracker) -> Vec<u64> {
+    p.config.learners.ids().to_vec()
+}
+
+/// Forgets every recorded vote.
+pub fn ProgressTracker.reset_votes(mut p: ProgressTracker) {
+    p.votes.clear()
+}
+
+/// Records that node `id` voted `v`. A node's first vote stands.
+pub fn ProgressTracker.record_vote(mut p: ProgressTracker, id: u64, v: bool) {
+    if !p.votes.contains(id) { p.votes.insert(id, v) }
+}
+
+/// The votes for and against, counted over voters, and whether the election
+/// is decided.
+pub fn ProgressTracker.tally_votes(p: ProgressTracker) -> (u64, u64, pact.quorum.VoteResult) {
+    // Count only current voters, so that a node removed during the election
+    // does not confuse the numbers. The numbers are only for logging; the
+    // result below does not depend on them.
+    let granted: u64 = 0
+    let rejected: u64 = 0
+    for i in 0..p.progress.len() {
+        if p.progress.vals[i].is_learner { continue }
+        let .Some(at) = p.votes.position(p.progress.ids[i]) else { continue }
+        if p.votes.vals[at] { granted += 1 } else { rejected += 1 }
+    }
+    let result = p.config.voters.vote_result { id =>
+        if p.votes.position(id) is .Some(at) { .Some(p.votes.vals[at]) } else { .None }
+    }
+    (granted, rejected, result)
+}

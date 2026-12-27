@@ -1,0 +1,75 @@
+log-level none
+----
+ok
+
+add-nodes 3 voters=(1,2,3) index=4 prevote=true
+----
+ok
+
+campaign 2
+----
+ok
+
+stabilize
+----
+ok
+
+log-level DEBUG
+----
+ok
+
+log-level DEBUG
+----
+ok
+
+transfer-leadership from=2 to=3
+----
+INFO 2 [term 1] starts to transfer leadership to 3
+INFO 2 sends MsgTimeoutNow to 3 immediately as 3 already has up-to-date log
+
+transfer-leadership from=3 to=3
+----
+ok
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+compact 3 5
+----
+log is empty: first index=6, last index=5
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-heartbeat 2
+----
+ok
+
+propose 2 prop_1_bcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdef
+----
+DEBUG 2 [term 1] transfer leadership to 3 is in progress; dropping proposal
+raft proposal dropped
+
+process-ready 2
+----
+Ready MustSync=false:
+Messages:
+2->3 MsgTimeoutNow Term:1 Log:0/0
+2->1 MsgHeartbeat Term:1 Log:0/0 Commit:5
+2->3 MsgHeartbeat Term:1 Log:0/0 Commit:5
+2->1 MsgHeartbeat Term:1 Log:0/0 Commit:5
+2->3 MsgHeartbeat Term:1 Log:0/0 Commit:5
+
+set-randomized-election-timeout 2 timeout=3
+----
+ok
+
+tick-election 2
+----
+ok

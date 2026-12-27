@@ -1,0 +1,109 @@
+/// Port of the non-formatting half of etcd-io/raft v3.7.0 util.go.
+namespace pact
+
+/// Target of messages for the local thread that persists entries.
+pub const LOCAL_APPEND_THREAD: u64 = 18446744073709551615
+/// Target of messages for the local thread that applies committed entries.
+pub const LOCAL_APPLY_THREAD: u64 = 18446744073709551614
+/// "No size limit" for every byte budget.
+pub const NO_LIMIT: u64 = 18446744073709551615
+
+pub fn is_local_msg(t: pact.pb.MessageType) -> bool {
+    match t {
+        .MsgHup => true,
+        .MsgBeat => true,
+        .MsgUnreachable => true,
+        .MsgSnapStatus => true,
+        .MsgCheckQuorum => true,
+        .MsgStorageAppend => true,
+        .MsgStorageAppendResp => true,
+        .MsgStorageApply => true,
+        .MsgStorageApplyResp => true,
+        _ => false,
+    }
+}
+
+pub fn is_response_msg(t: pact.pb.MessageType) -> bool {
+    match t {
+        .MsgAppResp => true,
+        .MsgVoteResp => true,
+        .MsgHeartbeatResp => true,
+        .MsgUnreachable => true,
+        .MsgReadIndexResp => true,
+        .MsgPreVoteResp => true,
+        .MsgStorageAppendResp => true,
+        .MsgStorageApplyResp => true,
+        _ => false,
+    }
+}
+
+pub fn is_local_msg_target(id: u64) -> bool { id == LOCAL_APPEND_THREAD || id == LOCAL_APPLY_THREAD }
+
+pub fn vote_resp_msg_type(t: pact.pb.MessageType) -> pact.pb.MessageType {
+    match t {
+        .MsgVote => .MsgVoteResp,
+        .MsgPreVote => .MsgPreVoteResp,
+        _ => {
+            fatal("not a vote message: ${t.name()}")
+            .MsgVoteResp
+        },
+    }
+}
+
+/// Total encoded size of the entries: what Go's `proto.Size` reports.
+pub fn ents_size(ents: [pact.pb.Entry]) -> u64 {
+    let size: u64 = 0
+    for e in ents { size += e.size() }
+    size
+}
+
+/// The longest prefix of `ents` whose encoded size is at most `max_size`,
+/// but never fewer than one entry.
+pub fn limit_size(ents: [pact.pb.Entry], max_size: u64) -> Vec<pact.pb.Entry> {
+    let out: Vec<pact.pb.Entry> = []
+    if ents.len() == 0 { return out }
+    let size: u64 = ents[0].size()
+    out.push(ents[0].clone())
+    let limit: u64 = 1
+    while limit < ents.len() {
+        size += ents[limit].size()
+        if size > max_size { return out }
+        out.push(ents[limit].clone())
+        limit += 1
+    }
+    out
+}
+
+/// Length of the entry's payload, which is what the uncommitted-size budget
+/// counts.
+pub fn payload_size(e: pact.pb.Entry) -> u64 { e.data().len() }
+
+pub fn payloads_size(ents: [pact.pb.Entry]) -> u64 {
+    let s: u64 = 0
+    for e in ents { s += payload_size(e) }
+    s
+}
+
+/// Copies `ents[lo..hi]`.
+pub fn ents_range(ents: [pact.pb.Entry], lo: u64, hi: u64) -> Vec<pact.pb.Entry> {
+    let out: Vec<pact.pb.Entry> = Vec.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        out.push(ents[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Lower-case hexadecimal without padding: Go's `%x` for an unsigned integer.
+pub fn hex(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0 {
+        digits.push(std.enc.hex_digit_lower(x % 16))
+        x = x / 16
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits.view_of())
+}

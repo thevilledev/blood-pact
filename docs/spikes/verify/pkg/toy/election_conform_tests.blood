@@ -1,0 +1,183 @@
+namespace toy
+
+// Question 3: does the hand-written implementation (`Node` / `Cluster` in election.blood) conform
+// to / refine the abstract `ElModel`?
+
+/// Abstraction function: implementation state -> model state.
+pub fn el_abstract(c: Cluster) -> ElState {
+    let s: ElState = el_init()
+    for i in 0..EL_N {
+        let n: Node = c.nodes[i]
+        s.term[i] = n.term
+        s.role[i] = match n.role {
+            Role.Follower => EL_FOLLOWER,
+            Role.Candidate => EL_CANDIDATE,
+            Role.Leader => EL_LEADER,
+        }
+        s.voted[i] = n.voted_for ?? EL_NOBODY
+        s.votes[i] = n.granted
+    }
+    for m in c.net {
+        let bit: u64 = el_bit(m.from, m.to, m.term)
+        match m.kind {
+            MsgKind.RequestVote => { s.reqs = s.reqs | bit },
+            MsgKind.Grant => { s.grants = s.grants | bit },
+        }
+    }
+    s
+}
+
+/// Drives one model action on the implementation. The harness must refuse exactly what the model
+/// calls illegal, including the model's own bounds (`max_term`), which the real code knows
+/// nothing about.
+pub fn el_drive(mut c: Cluster, max_term: u8, a: ElAct) -> bool {
+    match a {
+        ElAct.Timeout { n } => {
+            let node: Node = c.nodes[n.to_u64()]
+            if node.role == Role.Leader || node.term >= max_term { return false }
+            c.timeout(n)
+            true
+        },
+        ElAct.DeliverReq { from, to, term } => c.deliver(Msg { kind: MsgKind.RequestVote, from, to, term }),
+        ElAct.DeliverGrant { from, to, term } => c.deliver(Msg { kind: MsgKind.Grant, from, to, term }),
+        ElAct.BecomeLeader { n } => c.promote(n),
+        _ => false,
+    }
+}
+
+// --- `conform`: the SUT observes *model* states; needs only reset/apply/observe. -----------------
+
+pub struct ConformSut {
+    pub c: Cluster,
+    pub max_term: u8,
+    pub bug: bool,
+    pub resets: u64,
+    pub applies: u64,
+}
+
+impl verify.Sut<ElState, ElAct> for ConformSut {
+    fn reset(mut sut: Self) {
+        sut.c = Cluster.new(true, sut.bug)
+        sut.resets += 1
+    }
+    fn apply(mut sut: Self, a: ElAct) fails { verify.Refused } {
+        sut.applies += 1
+        if !el_drive(mut sut.c, sut.max_term, a) { fail verify.Refused {} }
+    }
+    fn observe(sut: Self) -> ElState { el_abstract(sut.c) }
+}
+
+// --- `refine`: the SUT observes its *own* state `I`, a projection maps it to the model, and
+// --- `Snapshot` lets the driver save/restore instead of replaying from reset. --------------------
+
+pub struct RefineSut {
+    pub c: Cluster,
+    pub max_term: u8,
+    pub sorted: bool,
+    pub bug: bool,
+    pub resets: u64,
+    pub applies: u64,
+}
+
+impl verify.Sut<Cluster, ElAct> for RefineSut {
+    fn reset(mut sut: Self) {
+        sut.c = Cluster.new(sut.sorted, sut.bug)
+        sut.resets += 1
+    }
+    fn apply(mut sut: Self, a: ElAct) fails { verify.Refused } {
+        sut.applies += 1
+        if !el_drive(mut sut.c, sut.max_term, a) { fail verify.Refused {} }
+    }
+    fn observe(sut: Self) -> Cluster { sut.c.clone() }
+}
+
+impl verify.Snapshot<Cluster> for RefineSut {
+    fn save(sut: Self) -> Cluster { sut.c.clone() }
+    fn restore(mut sut: Self, move snap: Cluster) { sut.c = snap }
+}
+
+priv fn show_conf(label: str, m: ElModel, proof: verify.Proof<ElAct>) -> bool {
+    match proof {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            let line: str = "CONF ${label}: proved states=${states} edges=${edges} depth=${depth}"
+            dbg(line)
+            true
+        },
+        verify.Proof.Violated { id, detail, witness, secondary } => {
+            let head: str = "CONF ${label}: VIOLATED id=[${id.text()}] detail=[${detail}] secondary=${secondary.len()}"
+            dbg(head)
+            if witness is verify.Witness.Edge { steps, .. } {
+                let line: str = "  edge witness (${steps.len()}): ${show_trace(m, steps)}"
+                dbg(line)
+            }
+            false
+        },
+        verify.Proof.Unknown { detail, .. } => {
+            let line: str = "CONF ${label}: unknown ${detail}"
+            dbg(line)
+            false
+        },
+        _ => false,
+    }
+}
+
+test "q3 conform: every model edge replayed on the implementation from a fresh reset" {
+    let m: ElModel = ElModel { max_term: 2 }
+    let sp = verify.spec<ElModel, ElState, ElAct>(m)
+    let space = sp.explore(.{ name: "election" })
+    let sut: ConformSut = ConformSut { c: Cluster.new(true, false), max_term: 2, bug: false, resets: 0, applies: 0 }
+    let t0: u64 = std.perf.now_ns()
+    let proof: verify.Proof<ElAct> = sp.try_conform(space, mut sut, .{ name: "election" })
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    assert show_conf("conform", m, proof)
+    let cost: str = "CONF conform cost: resets=${sut.resets} applies=${sut.applies} ms=${ms}"
+    dbg(cost)
+    // The asserting shell.
+    sp.conform(space, mut sut, .{ name: "election" })
+}
+
+test "q3 refine: snapshot-backed refinement through a projection" {
+    let m: ElModel = ElModel { max_term: 2 }
+    let sp = verify.spec<ElModel, ElState, ElAct>(m)
+    let space = sp.explore(.{ name: "election" })
+    let sut: RefineSut = RefineSut { c: Cluster.new(true, false), max_term: 2, sorted: true, bug: false, resets: 0, applies: 0 }
+    let t0: u64 = std.perf.now_ns()
+    let proof: verify.Proof<ElAct> = sp.try_refine(space, mut sut, .{ name: "election" }) { c: Cluster => el_abstract(c) }
+    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    assert show_conf("refine", m, proof)
+    let cost: str = "CONF refine cost: resets=${sut.resets} applies=${sut.applies} ms=${ms}"
+    dbg(cost)
+    sp.refine(space, mut sut, .{ name: "election" }) { c: Cluster => el_abstract(c) }
+}
+
+test "q3 a buggy implementation is caught by conform and by refine, with an edge witness" {
+    let m: ElModel = ElModel { max_term: 2 }
+    let sp = verify.spec<ElModel, ElState, ElAct>(m)
+    let space = sp.explore(.{ name: "election" })
+    let bad: ConformSut = ConformSut { c: Cluster.new(true, true), max_term: 2, bug: true, resets: 0, applies: 0 }
+    let p1: verify.Proof<ElAct> = sp.try_conform(space, mut bad, .{ name: "election" })
+    assert !show_conf("conform/buggy impl", m, p1)
+    if p1 is verify.Proof.Violated { id, .. } {
+        assert id.kind == verify.FailureKind.ConformDrift
+    } else {
+        assert false
+    }
+    let bad2: RefineSut = RefineSut { c: Cluster.new(true, true), max_term: 2, sorted: true, bug: true, resets: 0, applies: 0 }
+    let p2: verify.Proof<ElAct> = sp.try_refine(space, mut bad2, .{ name: "election", mode: verify.SweepMode.HarvestAll }) { c: Cluster => el_abstract(c) }
+    assert !show_conf("refine/buggy impl/harvest", m, p2)
+}
+
+@tag("slow")
+test "q3 refine: hidden implementation state (message order) multiplies concrete states" {
+    let m: ElModel = ElModel { max_term: 2 }
+    let sp = verify.spec<ElModel, ElState, ElAct>(m)
+    let space = sp.explore(.{ name: "election" })
+    // Same implementation, but the in-flight bag keeps arrival order: many concrete clusters now
+    // project onto one abstract state.
+    let sut: RefineSut = RefineSut { c: Cluster.new(false, false), max_term: 2, sorted: false, bug: false, resets: 0, applies: 0 }
+    let proof: verify.Proof<ElAct> = sp.try_refine(space, mut sut, .{ name: "election" }) { c: Cluster => el_abstract(c) }
+    let ok: bool = show_conf("refine/unsorted net", m, proof)
+    let cost: str = "CONF refine/unsorted cost: resets=${sut.resets} applies=${sut.applies} proved=${ok}"
+    dbg(cost)
+    assert proof is verify.Proof.Proved { .. } | verify.Proof.Unknown { .. }
+}
