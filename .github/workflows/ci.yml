@@ -71,6 +71,11 @@ jobs:
       - name: Test
         run: blood test --skip-tag slow
 
+      # 256 seeds, one test each, and the sweep that requires every
+      # "sometimes" site to be reached (docs/node.md).
+      - name: Cluster simulation, seeds 0 to 255
+        run: blood test pkg/pact/testkit/ --seeds 0:256
+
   go:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -176,6 +181,9 @@ jobs:
 
       - name: Durable store, the full power-cut sweeps
         run: blood test --release --tag slow pkg/pact/store/
+
+      - name: Cluster simulation, 16,384 more seeds
+        run: blood test --release --tag slow pkg/pact/testkit/cluster/
 
       # Plants bugs in the core, one at a time: the refinement must fail.
       - name: Core mutants are caught

@@ -27,7 +27,7 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 | M2 | Consensus core | etcd's 28 interaction files pass byte for byte; 10,000 random scripts match the Go oracle | done |
 | M3 | Model checking | models and refinement proved; every planted mutant caught | done |
 | M4 | Durable store | power-cut sweep passes on every write edge | done |
-| M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | not started |
+| M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | part 1 done: the node driver and the simulated cluster ([docs/node.md](docs/node.md)); transport not started |
 | M6 | `pactd` and `pactctl` | linearizability across the sweep; real-process kill test | not started |
 | M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | not started |
 | M8 | Hardening and release | 7 clean nightly fuzz runs, then `v0.1.0` | not started |
@@ -43,7 +43,10 @@ pkg/pact/confmodel/ model of membership change
 pkg/pact/store/    durable Storage on Blood's kv
 pkg/pact/net/      transport: Raft messages over gRPC, and an in-process twin
 proto/             the transport's protocol (scripts/gen_proto.sh generates from it)
+pkg/pact/node/     the node driver: a RawNode on the store with a state machine
+pkg/pact/testkit/cluster/ seeded simulation of a cluster: nemesis, checkers, sweeps
 scripts/mutants.sh plants bugs in the core; the proofs must fail
+scripts/planted.sh plants bugs in the driver, the store and the core; the sweeps must fail
 tools/replay/      replays interaction scripts through the core
 tools/protogen/    runs Blood's proto.gen for scripts/gen_proto.sh
 testdata/etcd/     etcd's data-driven test files, unmodified (see PROVENANCE.md)
@@ -64,6 +67,8 @@ blood test --skip-tag slow       # all tests but the large model-checking runs
 blood test --release --tag slow  # those (about 9 GB of memory all at once)
 blood check && blood lint        # finish gate
 scripts/mutants.sh               # 18 bugs planted in the core, each must be caught
+blood test pkg/pact/testkit/ --seeds 0:256   # the cluster simulation, 256 seeds
+scripts/planted.sh               # bugs planted under the simulation (docs/node.md)
 ```
 
 What the model checking proves, and at which bounds, is in

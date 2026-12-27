@@ -49,7 +49,9 @@ State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 | Behaviour on a real disk under a real power cut | none | unproven |
 | The transport carries each `raftpb.Message` as the bytes etcd's `raftpb` writes; Go protobuf with the etcd types reads what Blood sends and Blood reads what Go sends | `-k wire` in `pkg/pact/net` over the 200+ `Message` vectors, and two corpora checked from both sides (`interop/go/transport`) | shown |
 | The transport delivers at most once and in order on a stream, reports an unreachable peer once per outage and the outcome of every snapshot, refuses what is misaddressed, malformed or too large, and holds bounded memory per peer | `-k sim` in `pkg/pact/net`: 16 scenarios on the network simulator, 8 seeds each (64 in a manual sweep); `-k live`: three nodes on localhost sockets | shown in simulation and on loopback. Not shown: real networks, TLS (there is none). See `docs/net.md` |
-| A cluster of Blood nodes stays safe and live under crashes and partitions | simulated-cluster seed sweep (M5) | unproven |
+| A cluster of Blood nodes (core, store and driver) stays safe under crashes with power cuts, restarts, partitions, loss, duplication, reordering, clock skew and membership changes, and settles when the faults stop | `pkg/pact/testkit/cluster`: 256 seeds in the default run and 16,384 in the `slow` run, every "sometimes" site reached, planted bugs caught (`docs/node.md`) | shown in simulation; three upstream liveness hazards are stepped around and listed there |
+| The driver handles a `Ready` in etcd's order: persist, send, apply, advance | `pkg/pact/node` tests; the planted bug that sends first is caught | shown in simulation |
+| Reads through `read_index` and acknowledged writes are linearizable | the simulation's checker, with the applied log as witness (not a black-box history search) | shown in simulation |
 | The KV server is linearizable | history checker over the sweep, and a real-process kill test (M6) | unproven |
 
 ## Interoperation
@@ -67,3 +69,10 @@ These are deliberate and listed in `docs/design.md`:
   input instead (the hardening table in `docs/design.md`).
 - An invariant violation traps instead of panicking, and cannot be recovered.
 - `Status.to_str` lists progress in ascending order of ID.
+
+One difference is in the driver, not the core. etcd's leader, once it has
+applied its own removal and is left with a one-voter configuration, answers
+`ReadIndex` from its own commit index without asking anyone
+(`interop/go/findings` reproduces it on etcd-io/raft v3.7.0). The core does
+the same; `pkg/pact/node` refuses reads at a node outside its own
+configuration (`docs/node.md`, "Found by the simulation").
