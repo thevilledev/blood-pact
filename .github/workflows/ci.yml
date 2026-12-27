@@ -253,3 +253,63 @@ jobs:
           name: kill-test
           path: ${{ runner.temp }}/pact-kill.*
           if-no-files-found: ignore
+
+  # Real processes of both implementations in one cluster: pactd (Blood) and
+  # gopactd (Go, on etcd-io/raft v3.7.0). Six scenarios, each with a
+  # workload: the members must end in the same state, and the recorded
+  # history must be linearizable (docs/interop.md, interop/mixed.sh).
+  mixed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      # The two transports against each other, without Raft.
+      - name: Blood's transport and grpc-go
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: ./interop/transport.sh
+
+      - name: Mixed clusters, six scenarios
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: ./interop/mixed.sh
+
+      # On failure the scripts leave the nodes' logs, their data and the
+      # histories in their work directories.
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixed
+          path: |
+            ${{ runner.temp }}/pact-mixed.*
+            ${{ runner.temp }}/pact-transport.*
+          if-no-files-found: ignore

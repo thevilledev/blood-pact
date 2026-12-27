@@ -1,0 +1,349 @@
+/// The state machine against its Go port, in both directions.
+///
+/// A vector file is a log and what the state machine made of it: every
+/// entry with its result, a digest of the store now and then, snapshots of
+/// the whole machine (the runtime's address book and the store, `PRS1`) and
+/// the store's dump at the end. `testdata/vectors/kvsm_blood.txt` is
+/// written here and replayed by `interop/go/kvsm`; `kvsm_go.txt` is written
+/// there and replayed here. A replay gives the entries to a fresh machine
+/// and requires the same bytes everywhere; from the first snapshot on, a
+/// second machine that was restored from it is given the entries too.
+///
+/// The form of a line (words are separated by one space, `-` is "empty"):
+///
+///     limits key=N value=N store=N sessions=N
+///     apply INDEX TERM COMMAND-HEX RESULT-HEX
+///     skip INDEX TERM
+///     conf INDEX TERM CONTEXT-HEX voters=1,2 learners=3 outgoing=- next=-
+///     digest INDEX DIGEST
+///     snapshot INDEX TERM HEX
+///     dump HEX
+namespace pact.kv
+
+priv const MV_BLOOD: str = "testdata/vectors/kvsm_blood.txt"
+priv const MV_GO: str = "testdata/vectors/kvsm_go.txt"
+
+/// Why a vector file was refused.
+priv struct MvBad {
+    message: str
+}
+
+priv fn mv_hex(data: [u8]) -> str {
+    if data.len() == 0 { "-" } else { std.enc.hex_str(data) }
+}
+
+priv fn mv_unhex(word: str, line: u64) -> Vec<u8> fails { MvBad } {
+    if word == "-" { return [] }
+    try { std.enc.hex_decode_vec(word)? } catch { _ => fail MvBad { message: "line $line: bad hex" } }
+}
+
+priv fn mv_num(word: str, line: u64) -> u64 fails { MvBad } {
+    try { std.num.parse_u64(word)? } catch { _ => fail MvBad { message: "line $line: bad number '$word'" } }
+}
+
+/// The value of `name=...` among `parts`.
+priv fn mv_word(parts: Vec<str>, name: str, line: u64) -> str fails { MvBad } {
+    for p in parts {
+        if p.starts_with("$name=") { return p[(name.len() + 1)..p.len()].clone() }
+    }
+    fail MvBad { message: "line $line: no $name=" }
+}
+
+priv fn mv_ids(word: str, line: u64) -> Vec<u64> fails { MvBad } {
+    let out: Vec<u64> = []
+    if word == "-" { return out }
+    for part in word.split(",") { out.push(mv_num(part, line)?) }
+    out
+}
+
+priv fn mv_list(ids: [u64]) -> str {
+    if ids.len() == 0 { return "-" }
+    let out: str = ""
+    for i in 0..ids.len() {
+        if i > 0 { out.push(",") }
+        out.push("${ids[i]}")
+    }
+    out
+}
+
+priv fn mv_change(context: Vec<u8>) -> pact.pb.ConfChangeI {
+    .V1(pact.pb.ConfChange { context: .Some(context.clone()) })
+}
+
+/// Replays a vector file and answers how many lines it checked.
+priv fn mv_replay(text: str) -> u64 fails { MvBad } {
+    let limits = Limits {}
+    let m: pact.runtime.Machine<Store> = pact.runtime.Machine.new(Store.new(limits))
+    let late: pact.runtime.Machine<Store> = pact.runtime.Machine.new(Store.new(limits))
+    let has_late: bool = false
+    let started: bool = false
+    let n: u64 = 0
+    let at: u64 = 0
+    for raw in text.lines() {
+        at += 1
+        if raw.is_empty() || raw.starts_with("#") { continue }
+        let parts: Vec<str> = raw.split(" ")
+        let kind: str = parts[0].clone()
+        if kind == "limits" {
+            if started { fail MvBad { message: "line $at: limits after the first entry" } }
+            limits = Limits {
+                max_key_bytes: mv_num(mv_word(parts, "key", at)?, at)?,
+                max_value_bytes: mv_num(mv_word(parts, "value", at)?, at)?,
+                max_store_bytes: mv_num(mv_word(parts, "store", at)?, at)?,
+                max_sessions: mv_num(mv_word(parts, "sessions", at)?, at)?,
+            }
+            m = pact.runtime.Machine.new(Store.new(limits))
+            late = pact.runtime.Machine.new(Store.new(limits))
+        } else if kind == "apply" {
+            if parts.len() != 5 { fail MvBad { message: "line $at: apply takes four words" } }
+            started = true
+            let index: u64 = mv_num(parts[1], at)?
+            let term: u64 = mv_num(parts[2], at)?
+            let command: Vec<u8> = mv_unhex(parts[3], at)?
+            let want: Vec<u8> = mv_unhex(parts[4], at)?
+            let got: Vec<u8> = pact.node.StateMachine.apply(mut m, index, term, command)
+            if got != want { fail MvBad { message: "line $at: entry $index answered ${mv_hex(got)}" } }
+            if has_late && pact.node.StateMachine.apply(mut late, index, term, command) != want {
+                fail MvBad { message: "line $at: the restored machine answered entry $index differently" }
+            }
+        } else if kind == "skip" {
+            if parts.len() != 3 { fail MvBad { message: "line $at: skip takes two words" } }
+            started = true
+            let index: u64 = mv_num(parts[1], at)?
+            let term: u64 = mv_num(parts[2], at)?
+            pact.node.StateMachine.skip(mut m, index, term)
+            if has_late { pact.node.StateMachine.skip(mut late, index, term) }
+        } else if kind == "conf" {
+            if parts.len() != 8 { fail MvBad { message: "line $at: conf takes seven words" } }
+            started = true
+            let index: u64 = mv_num(parts[1], at)?
+            let term: u64 = mv_num(parts[2], at)?
+            let context: Vec<u8> = mv_unhex(parts[3], at)?
+            let conf = pact.pb.ConfState {
+                voters: mv_ids(mv_word(parts, "voters", at)?, at)?,
+                learners: mv_ids(mv_word(parts, "learners", at)?, at)?,
+                voters_outgoing: mv_ids(mv_word(parts, "outgoing", at)?, at)?,
+                learners_next: mv_ids(mv_word(parts, "next", at)?, at)?,
+            }
+            pact.node.StateMachine.conf_change(mut m, index, term, mv_change(context), conf)
+            if has_late { pact.node.StateMachine.conf_change(mut late, index, term, mv_change(context), conf) }
+        } else if kind == "digest" {
+            if parts.len() != 3 { fail MvBad { message: "line $at: digest takes two words" } }
+            let index: u64 = mv_num(parts[1], at)?
+            let want: u64 = mv_num(parts[2], at)?
+            if m.app.applied() != index || m.app.digest() != want { fail MvBad { message: "line $at: at ${m.app.applied()} the digest is ${m.app.digest()}" } }
+            if has_late && late.app.digest() != want { fail MvBad { message: "line $at: the restored machine's digest is ${late.app.digest()}" } }
+        } else if kind == "snapshot" {
+            if parts.len() != 4 { fail MvBad { message: "line $at: snapshot takes three words" } }
+            let index: u64 = mv_num(parts[1], at)?
+            let term: u64 = mv_num(parts[2], at)?
+            let want: Vec<u8> = mv_unhex(parts[3], at)?
+            if pact.node.StateMachine.snapshot(m) != want { fail MvBad { message: "line $at: the snapshot at $index is other bytes" } }
+            if has_late && pact.node.StateMachine.snapshot(late) != want { fail MvBad { message: "line $at: the restored machine's snapshot at $index is other bytes" } }
+            // From here on a machine that starts from these bytes runs along.
+            let fresh: pact.runtime.Machine<Store> = pact.runtime.Machine.new(Store.new(limits))
+            if !pact.node.StateMachine.restore(mut fresh, index, term, want) { fail MvBad { message: "line $at: the snapshot at $index does not restore" } }
+            if pact.node.StateMachine.snapshot(fresh) != want { fail MvBad { message: "line $at: restored and taken again, the snapshot at $index is other bytes" } }
+            if !has_late {
+                late = move fresh
+                has_late = true
+            }
+        } else if kind == "dump" {
+            if parts.len() != 2 { fail MvBad { message: "line $at: dump takes one word" } }
+            let want: Vec<u8> = mv_unhex(parts[1], at)?
+            if m.app.dump() != want { fail MvBad { message: "line $at: the dump is other bytes" } }
+            if has_late && late.app.dump() != want { fail MvBad { message: "line $at: the restored machine's dump is other bytes" } }
+        } else {
+            fail MvBad { message: "line $at: unknown kind '$kind'" }
+        }
+        n += 1
+    }
+    n
+}
+
+priv fn mv_key(mut rng: pact.testkit.cluster.Rng) -> Vec<u8> {
+    match rng.below(40) {
+        0 => [],
+        1 => std.bytes.of_str("a-key-over-the-limit-${rng.below(3)}"),
+        2 => [0x00, 0xff, rng.below(4).to_u8()],
+        _ => std.bytes.of_str("k${rng.below(12)}"),
+    }
+}
+
+priv fn mv_value(mut rng: pact.testkit.cluster.Rng) -> Vec<u8> {
+    match rng.below(30) {
+        0 => [],
+        1 => [((i * 5 + 1) % 256).to_u8() for i in 0..(41 + rng.below(4))],
+        2 => [((i * 3) % 256).to_u8() for i in 0..(30 + rng.below(10))],
+        _ => std.bytes.of_str("v${rng.below(1000)}"),
+    }
+}
+
+/// A random command, as bytes: of every kind, over few keys and few
+/// sessions, with what the store must refuse among it.
+priv fn mv_command(mut rng: pact.testkit.cluster.Rng, sessions: [u64], index: u64) -> Vec<u8> {
+    let key: Vec<u8> = mv_key(mut rng)
+    let value: Vec<u8> = mv_value(mut rng)
+    // Now and then a session that is not open (any more), or never was.
+    let session: u64 = if sessions.len() == 0 || rng.below(4) == 0 {
+        0
+    } else if rng.below(25) == 0 {
+        1 + rng.below(50)
+    } else {
+        sessions[sessions.len() - 1 - rng.below(std.num.min(sessions.len(), 7))]
+    }
+    // Sequence numbers rise slowly with the log, so that a session sees new
+    // ones, the last one again, and now and then one from before.
+    let seq: u64 = if session == 0 { 0 } else if rng.below(30) == 0 { 0 } else { index / 12 + rng.below(3) }
+    let c: Command = match rng.below(24) {
+        0 | 1 => Command.OpenSession,
+        2 => Command.CloseSession { session: if sessions.len() == 0 { 3 } else { sessions[rng.below(sessions.len())] } },
+        3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 => Command.Put { session, seq, key, value },
+        11 | 12 | 13 => Command.Delete { session, seq, key },
+        14 | 15 => Command.SetClientAddress { id: 1 + rng.below(7), address: if rng.below(20) == 0 { "x".repeat(256) } else { "127.0.0.1:${2379 + rng.below(3)}" } },
+        16 | 17 | 18 => Command.Cas { session, seq, key, compare: .Version, version: rng.below(4), expect: [], revision: 0, value, delete: rng.below(5) == 0 },
+        19 | 20 => Command.Cas { session, seq, key, compare: .Value, version: 0, expect: mv_value(mut rng), revision: 0, value, delete: rng.below(5) == 0 },
+        21 | 22 => Command.Cas { session, seq, key, compare: .ModRevision, version: 0, expect: [], revision: rng.below(40), value, delete: rng.below(5) == 0 },
+        _ => {
+            // Bytes that are no command: a cut one, one with a tail, another format.
+            let good: Vec<u8> = Command.Put { session: 0, seq: 0, key: key.clone(), value: value.clone() }.encode()
+            return match rng.below(4) {
+                0 => good[0..(good.len() - 1)].to_vec(),
+                1 => {
+                    good.push(0)
+                    good
+                },
+                2 => {
+                    good[0] = 2
+                    good
+                },
+                _ => [],
+            }
+        },
+    }
+    c.encode()
+}
+
+/// Some of the ids 1..=6, ascending.
+priv fn mv_some_ids(mut rng: pact.testkit.cluster.Rng, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in 1..7u64 {
+        if out.len() < most && rng.below(3) == 0 { out.push(id) }
+    }
+    out
+}
+
+priv fn mv_context(mut rng: pact.testkit.cluster.Rng) -> Vec<u8> {
+    match rng.below(8) {
+        0 => [],
+        1 => std.bytes.of_str("not a context"),
+        _ => {
+            let named: Vec<pact.runtime.Member> = []
+            for _ in 0..(1 + rng.below(3)) {
+                named.push(pact.runtime.Member { id: 1 + rng.below(7), address: "127.0.0.1:${2380 + rng.below(5)}" })
+            }
+            pact.runtime.encode_context(named)
+        },
+    }
+}
+
+/// The vector file written here.
+priv fn mv_corpus() -> str {
+    let rng = pact.testkit.cluster.Rng.new(0x4D37)
+    let limits = Limits { max_key_bytes: 16, max_value_bytes: 40, max_store_bytes: 64, max_sessions: 6 }
+    let m: pact.runtime.Machine<Store> = pact.runtime.Machine.new(Store.new(limits))
+    let out: str = "# pact.kv state machine vectors, written by the Blood state machine (pact.kv.Store in pact.runtime.Machine).\n"
+    out.push("# Written by the test \"machine vectors: the Blood file is current\" with PACT_WRITE_VECTORS=1. Do not edit.\n")
+    out.push("limits key=${limits.max_key_bytes} value=${limits.max_value_bytes} store=${limits.max_store_bytes} sessions=${limits.max_sessions}\n")
+    let sessions: Vec<u64> = []
+    let n: u64 = 3000
+    for index in 1..n + 1 {
+        let term: u64 = 1 + index / 400
+        let pick: u64 = rng.below(40)
+        if pick == 0 {
+            pact.node.StateMachine.skip(mut m, index, term)
+            out.push("skip $index $term\n")
+        } else if pick < 3 {
+            let conf = pact.pb.ConfState { voters: mv_some_ids(mut rng, 5), learners: mv_some_ids(mut rng, 2), voters_outgoing: mv_some_ids(mut rng, 1), learners_next: mv_some_ids(mut rng, 1) }
+            let context: Vec<u8> = mv_context(mut rng)
+            pact.node.StateMachine.conf_change(mut m, index, term, mv_change(context), conf)
+            out.push("conf $index $term ${mv_hex(context)} voters=${mv_list(conf.voters)} learners=${mv_list(conf.learners)} outgoing=${mv_list(conf.voters_outgoing)} next=${mv_list(conf.learners_next)}\n")
+        } else {
+            let command: Vec<u8> = mv_command(mut rng, sessions, index)
+            let result: Vec<u8> = pact.node.StateMachine.apply(mut m, index, term, command)
+            if command.len() == 2 && command[1] == 1 { sessions.push(index) }
+            out.push("apply $index $term ${mv_hex(command)} ${mv_hex(result)}\n")
+        }
+        if index % 100 == 0 { out.push("digest $index ${m.app.digest()}\n") }
+        if index == 1100 || index == 2300 || index == n { out.push("snapshot $index $term ${mv_hex(pact.node.StateMachine.snapshot(m))}\n") }
+    }
+    out.push("dump ${mv_hex(m.app.dump())}\n")
+    out
+}
+
+priv fn mv_refused(text: str) -> str {
+    match (try mv_replay(text)) {
+        .Ok(n) => "accepted $n lines",
+        .Err(bad) => bad.message,
+    }
+}
+
+test "machine vectors: the Blood file is current, and did something of everything" {
+    provide { std.sys.Host } {
+        let fresh: str = mv_corpus()
+        // PACT_WRITE_VECTORS=1 blood test pkg/pact/kv -k "machine vectors" rewrites the file.
+        if std.sys.Env.var_non_empty("PACT_WRITE_VECTORS") is .Some(_) {
+            std.sys.Fs.write(MV_BLOOD, std.bytes.of_str(fresh))?
+        }
+        let stored = std.sys.Fs.read_text(MV_BLOOD)?
+        assert stored == fresh
+        assert mv_refused(fresh) == "accepted 3035 lines"
+        // Every verdict was given, and the store's rules were all met.
+        let verdicts: Vec<u64> = [0, 0, 0, 0, 0, 0]
+        let repeats: u64 = 0
+        for line in fresh.lines() {
+            if !line.starts_with("apply ") { continue }
+            let parts = line.split(" ")
+            let result: Vec<u8> = std.enc.hex_decode_vec(parts[4])?
+            verdicts[result[0].to_u64()] += 1
+            let index: u64 = std.num.parse_u64(parts[1])?
+            if std.bytes.load_u64_be(result, 1) != index { repeats += 1 }
+        }
+        for v in verdicts { assert v > 10 }
+        assert repeats > 20
+    }
+}
+
+test "machine vectors: Go's log replays to the same results, digests, snapshots and dump; its snapshots restore" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(MV_GO)?
+        let told: str = mv_refused(text)
+        assert told.starts_with("accepted ")
+        assert text.lines().len() > 3000
+    }
+}
+
+test "machine vectors: a changed result, digest, snapshot or dump is refused" {
+    provide { std.sys.Host } {
+        let good = std.sys.Fs.read_text(MV_BLOOD)?
+        let lines: Vec<str> = good.split("\n")
+        // The last character of the first line of each kind, changed.
+        for kind in ["apply ", "digest ", "snapshot ", "dump "] {
+            let bad: str = ""
+            let done: bool = false
+            for line in lines {
+                if line.is_empty() { continue }
+                if !done && line.starts_with(kind) {
+                    let n = line.len()
+                    let last: str = if line.byte(n - 1) == '0' { "1" } else { "0" }
+                    bad.push("${line[0..(n - 1)]}$last\n")
+                    done = true
+                } else {
+                    bad.push("$line\n")
+                }
+            }
+            assert done
+            assert mv_refused(bad).starts_with("line ")
+        }
+    }
+}

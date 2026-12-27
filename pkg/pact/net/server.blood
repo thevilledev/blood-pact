@@ -240,7 +240,7 @@ impl pact.v1.RaftTransportServer for Service {
             .Err(why) => fail h.refuse(why),
         }
         h.count { mut s => s.probes_served += 1 }
-        h.meet(req.r#from, ctx.metadata().get(FROM_ADDRESS) ?? "")
+        h.meet(req.r#from, req.from_address)
         .Some(pact.v1.ProbeResponse { cluster_id: h.cluster_id, id: h.id })
     }
 

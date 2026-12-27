@@ -174,8 +174,9 @@ be added. `Options.contexts` gives each of those entries its context bytes
 The other way, an initial snapshot that holds the membership, was not taken:
 with `bootstrap` the first members appear as applied configuration changes
 like every later one, a store never holds a snapshot nobody took, and a Go
-node started with `StartNode` and the same peers has the same log, which is
-what M7 will compare. A bootstrap that did not reach the disk before a crash
+node started with `StartNode` and the same peers has the same log (compared
+in M7: `testdata/vectors/bootstrap_go.txt` is written by etcd's
+`RawNode.Bootstrap` and `pkg/pact/runtime` requires the same bytes). A bootstrap that did not reach the disk before a crash
 is repeated at the next `open`.
 
 ### Failures

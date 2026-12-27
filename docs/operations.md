@@ -353,6 +353,18 @@ current build always does. If you see it and the member stays behind
 pactctl transfer-leader ID
 ```
 
+## Mixed clusters
+
+`interop/go/cmd/gopactd` is a Go node built on the unmodified etcd-io/raft
+that takes `pactd`'s command line and can be a member of a `pactd` cluster.
+It exists to test that the two implementations interoperate
+([interop.md](interop.md)). **A mixed cluster is for testing, not for
+running**: the Go node ignores `--max-connections`, keeps its own log format
+(a data directory belongs to the program that made it, so a node changes
+implementation by being removed and added again, never by a restart on the
+other program), and is exposed to malformed peer messages where `pactd` is
+not.
+
 ## Limits
 
 | | |

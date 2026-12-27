@@ -16,11 +16,13 @@
 //	chunk offset=N len=N last=0|1 HEX            (as many as the snapshot says)
 //	stream_ack accepted=N rejected=N dropped=N HEX
 //	snapshot_ack received=N HEX
-//	probe_request cluster=N from=N to=N HEX
+//	probe_request cluster=N from=N to=N [port=N] HEX
 //	probe_response cluster=N id=N HEX
 //
 // Snapshot data is not random: byte i is (i*7+3) mod 251, so that a reader
-// can check what it reassembled.
+// can check what it reassembled. A probe request with port=N carries the
+// sender's own address in from_address: "127.0.0.1:N". Without the word the
+// field is empty.
 package transport
 
 import (
@@ -51,6 +53,15 @@ func SnapshotData(n int) []byte {
 		out[i] = byte((i*7 + 3) % 251)
 	}
 	return out
+}
+
+// ProbeAddress is the from_address of a probe request line with port=N:
+// empty for zero (the word is left out), else "127.0.0.1:N".
+func ProbeAddress(port uint64) string {
+	if port == 0 {
+		return ""
+	}
+	return fmt.Sprintf("127.0.0.1:%d", port)
 }
 
 func u64(v uint64) *uint64 { return &v }
@@ -200,6 +211,7 @@ func Write(w io.Writer) (int, error) {
 		{"snapshot_ack received=10000", &transportpb.SnapshotAck{Received: 10_000}},
 		{fmt.Sprintf("probe_request cluster=%d from=1 to=2", uint64(Cluster)), &transportpb.ProbeRequest{ClusterId: Cluster, From: 1, To: 2}},
 		{fmt.Sprintf("probe_request cluster=%d from=3 to=0", uint64(math.MaxUint64)), &transportpb.ProbeRequest{ClusterId: math.MaxUint64, From: 3}},
+		{fmt.Sprintf("probe_request cluster=%d from=4 to=2 port=2380", uint64(Cluster)), &transportpb.ProbeRequest{ClusterId: Cluster, From: 4, To: 2, FromAddress: ProbeAddress(2380)}},
 		{fmt.Sprintf("probe_response cluster=%d id=2", uint64(Cluster)), &transportpb.ProbeResponse{ClusterId: Cluster, Id: 2}},
 	}
 	for _, r := range rest {
@@ -402,8 +414,8 @@ func Check(r io.Reader) (int, error) {
 			if err := same(&p, l.wire); err != nil {
 				return fail("%v", err)
 			}
-			if p.ClusterId != l.words["cluster"] || p.From != l.words["from"] || p.To != l.words["to"] {
-				return fail("probe is cluster=%d from=%d to=%d", p.ClusterId, p.From, p.To)
+			if p.ClusterId != l.words["cluster"] || p.From != l.words["from"] || p.To != l.words["to"] || p.FromAddress != ProbeAddress(l.words["port"]) {
+				return fail("probe is cluster=%d from=%d to=%d from_address=%q", p.ClusterId, p.From, p.To, p.FromAddress)
 			}
 		case "probe_response":
 			var p transportpb.ProbeResponse

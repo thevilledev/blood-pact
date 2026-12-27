@@ -108,6 +108,10 @@ func TestCheckRefusesDamage(t *testing.T) {
 			i := find("chunk offset=3000", 0)
 			ls[i] = ls[i][:len(ls[i])-9] + flip(ls[i][len(ls[i])-9]) + ls[i][len(ls[i])-8:]
 		},
+		"probe address": func(ls []string) {
+			i := find("probe_request", 2)
+			ls[i] = strings.Replace(ls[i], "port=2380", "port=2381", 1)
+		},
 		"ack word": func(ls []string) {
 			i := find("stream_ack accepted=4096", 0)
 			ls[i] = strings.Replace(ls[i], "dropped=17", "dropped=18", 1)
