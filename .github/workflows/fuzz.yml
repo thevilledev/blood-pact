@@ -20,7 +20,7 @@ jobs:
   # A larger differential run on seeds no earlier run has used: each run
   # takes the next block of 100,000.
   diff:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +86,7 @@ jobs:
             target: pkg/pact/kv/
             filter: "sweep: one run"
     name: seeds (${{ matrix.name }})
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
