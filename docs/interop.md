@@ -16,7 +16,8 @@ MIXED_SABOTAGE=state ./interop/mixed.sh go-leader        # must fail: see "Sabot
 (cd interop/go && go test ./gopact ./kvsm ./kvpb)        # the Go node's own tests and the vectors
 ```
 
-CI runs both scripts in the `mixed` job and the Go tests in the `go` job.
+CI runs both scripts in the `mixed` job and the Go tests in the `go` job. The
+`mixed` job takes about 4 minutes on GitHub's Linux runner, build included.
 
 ## What `gopactd` is
 

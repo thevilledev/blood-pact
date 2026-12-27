@@ -4,6 +4,11 @@ Every claim of compatibility is a row here, with the check that proves it. A
 row is **proven** only when the check runs in CI and passes. The project is
 done when no row is unproven.
 
+One row is still unproven: behaviour on a real disk under a real power cut.
+Power cuts are simulated at every write edge of the store (M4) and real
+processes are killed under load (M6, M7), but no test takes the power from a
+real disk, and nothing in CI can.
+
 State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 
 ## Wire format (`raftpb`)

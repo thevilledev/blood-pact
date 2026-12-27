@@ -5,8 +5,12 @@ ported from [etcd-io/raft](https://github.com/etcd-io/raft) v3.7.0 and built to
 be interoperable with it: the same `raftpb` messages on the wire and the same
 behaviour, so Blood and Go nodes can sit in one cluster.
 
-> **Status: under construction.** See the milestone table below for what exists
-> and what has been proven. Nothing here is released.
+> **Status: feature complete, not released.** Milestones M0 to M7 are done and
+> their gates hold in CI. M8, the release gate, is open: it asks for 7 clean
+> fuzz runs and 2 exist, and the fuzz workflow runs once a week, so `v0.1.0` is
+> not tagged. One row of the compatibility ledger
+> ([docs/compat.md](docs/compat.md)) is still unproven: behaviour on a real
+> disk under a real power cut, which is covered only in simulation.
 
 ## Limits you should know first
 
@@ -33,7 +37,7 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 | M4 | Durable store | power-cut sweep passes on every write edge | done |
 | M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | done: the node driver and the simulated cluster ([docs/node.md](docs/node.md)), the transport ([docs/net.md](docs/net.md)), the node runtime ([docs/runtime.md](docs/runtime.md)) |
 | M6 | `pactd` and `pactctl` | linearizability across the sweep; real-process kill test | done: a replicated key-value server with linearizable operations and exactly-once writes, its client, and the evidence ([docs/kv.md](docs/kv.md)); how to run it is in [docs/operations.md](docs/operations.md) |
-| M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | done: `gopactd`, a Go node on the unmodified etcd-io/raft v3.7.0, is a member of `pactd` clusters in six scenarios with real processes; the members end in the same state and the client histories are linearizable ([docs/interop.md](docs/interop.md)) |
+| M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | done: `gopactd`, a Go node on the unmodified etcd-io/raft v3.7.0, is a member of `pactd` clusters in six scenarios with real processes; the members end in the same state and the client histories are linearizable ([docs/interop.md](docs/interop.md)). The `mixed` job runs them on every push |
 | M8 | Hardening and release | 7 clean fuzz runs, then `v0.1.0` | in progress: 2 clean runs so far. The fuzz workflow (`.github/workflows/fuzz.yml`: 100,000 differential scripts, 20,000 simulated clusters, 2,000 seeds of the runtime's scenarios and 20,000 key-value histories, all on seeds no earlier run used) runs once a week, to keep the cost down, so the gate of seven is weeks away |
 
 ## Layout

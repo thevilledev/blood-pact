@@ -47,3 +47,6 @@ scripts/gen_proto.sh check          # generated code matches proto/
   randomness. Time is `tick()`, randomness is a seeded generator in `Config`.
 - Tests live in sibling `*_tests.blood` files. Every package declares `caps`.
 - Wire-format changes need a matching Go vector in `interop/go`.
+- Run `blood test`, `scripts/kill_test.sh` and `interop/mixed.sh` one after the
+  other, not side by side: the socket tests and the scripts take loopback ports
+  from overlapping ranges (10000 to 32000).
