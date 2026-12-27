@@ -33,7 +33,7 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 | M4 | Durable store | power-cut sweep passes on every write edge | done |
 | M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | done: the node driver and the simulated cluster ([docs/node.md](docs/node.md)), the transport ([docs/net.md](docs/net.md)), the node runtime ([docs/runtime.md](docs/runtime.md)) |
 | M6 | `pactd` and `pactctl` | linearizability across the sweep; real-process kill test | done: a replicated key-value server with linearizable operations and exactly-once writes, its client, and the evidence ([docs/kv.md](docs/kv.md)); how to run it is in [docs/operations.md](docs/operations.md) |
-| M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | not started |
+| M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | done: `gopactd`, a Go node on the unmodified etcd-io/raft v3.7.0, is a member of `pactd` clusters in six scenarios with real processes; the members end in the same state and the client histories are linearizable ([docs/interop.md](docs/interop.md)) |
 | M8 | Hardening and release | 7 clean nightly fuzz runs, then `v0.1.0` | not started |
 
 ## Layout
@@ -64,8 +64,12 @@ tools/replay/      replays interaction scripts through the core
 tools/protogen/    runs Blood's proto.gen for scripts/gen_proto.sh
 testdata/etcd/     etcd's data-driven test files, unmodified (see PROVENANCE.md)
 testdata/oracle/   200 random scripts with etcd's recorded output
-interop/go/        Go harness built on the real etcd raft: wire vectors (raftpb, transport, KV API), script oracle
+interop/go/        Go harness built on the real etcd raft: wire vectors (raftpb, transport, KV API, state machine), script oracle
+interop/go/cmd/gopactd  a Go node of a pactd cluster, for testing mixed clusters (interop/go/gopact, interop/go/kvsm)
 interop/diff.sh    differential test against etcd-io/raft
+interop/mixed.sh   mixed clusters of pactd and gopactd as real processes, six scenarios
+interop/transport.sh  Blood's transport against grpc-go, without Raft
+scripts/cluster_lib.sh  what the kill test and interop/mixed.sh share
 docs/              design notes, verification results and the compatibility ledger
 ```
 
@@ -127,6 +131,16 @@ compares the output byte for byte:
 
 ```sh
 ./interop/diff.sh 10000
+```
+
+The mixed-cluster test needs both as well. It runs `pactd` and `gopactd` (a Go
+node on the unmodified etcd-io/raft) as members of one cluster, in six
+scenarios with a workload, and requires the same state on every member and a
+linearizable history ([docs/interop.md](docs/interop.md)):
+
+```sh
+./interop/mixed.sh               # all scenarios; ./interop/mixed.sh kill for one
+./interop/transport.sh           # the two transports alone
 ```
 
 ## Licence

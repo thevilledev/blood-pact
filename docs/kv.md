@@ -455,10 +455,14 @@ random bytes against the decoders.
   search cannot finish is reported as undecided and fails; it is not passed.
 - **Large values and a full store** are tested at the state machine and once
   over sockets, not under the nemesis.
-- **The API is exercised Blood to Blood only.** Its messages are checked
-  against Go protobuf byte for byte (`interop/go/kv`: 32 messages built from
-  `kv.proto` itself, the same bytes from the generated Blood code, read back
-  by both sides), but no Go client has talked to a `pactd` (that is M7).
+- **The API between implementations** is exercised as far as M7 went: its
+  messages are checked against Go protobuf byte for byte (`interop/go/kv`),
+  `pactctl` and `pactload` run unchanged against a Go server of the same
+  `.proto` (`gopactd`) in every scenario of `interop/mixed.sh`, and a grpc-go
+  client gets the same answers to 29 calls from a `pactd` follower and a Go
+  follower (`interop/go/cmd/apicompare`). A leader's answers are not
+  compared field by field, and there is no Go client library
+  ([interop.md](interop.md)).
 - **No TLS, no authentication, no authorisation.** Anyone who can reach the
   client port can read, write and change the membership.
 - **No restore tool.** A snapshot is a member's state; putting one into a new
