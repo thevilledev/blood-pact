@@ -139,7 +139,7 @@ priv fn Service.run(h: Service, move call: Call, deadline: Option<u64>) -> Reply
     h.beat.touch()
     h.api.note_request()
     let now: u64 = h.beat.time()
-    let timeout: u64 = h.api.cfg.request_timeout_ms * NS_PER_MS
+    let timeout: u64 = h.api.cfg.request_timeout_ms.saturating_mul(NS_PER_MS)
     match deadline {
         .Some(d) => {
             // A little before the client stops listening, so that it hears

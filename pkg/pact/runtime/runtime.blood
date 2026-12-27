@@ -203,6 +203,7 @@ pub fn Config.validate(c: Config) fails { Error } {
     if c.heartbeat_ticks == 0 || c.election_ticks <= c.heartbeat_ticks {
         fail Error.Config { what: "election_ticks must be greater than heartbeat_ticks, and neither zero" }
     }
+    if c.election_ticks > pact.MAX_ELECTION_TICK { fail Error.Config { what: "election_ticks is too large to randomize" } }
     if c.max_batch == 0 { fail Error.Config { what: "max_batch must not be zero" } }
     if c.max_command_bytes == 0 || c.max_command_bytes > 4_000_000 {
         fail Error.Config { what: "max_command_bytes must be between 1 and 4000000" }
