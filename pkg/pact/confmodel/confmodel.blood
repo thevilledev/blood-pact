@@ -11,6 +11,9 @@ namespace pact.confmodel
 // `pact.confchange.Changer` and `pact.quorum.JointConfig` over every
 // configuration the offered changes can reach and stores the answers in
 // tables; a state holds an index into them.
+//
+// What is proved, at which bounds, and what is not modelled:
+// docs/verification-confchange.md.
 
 /// Node ids are 1..=nodes; a state has room for this many.
 pub const MAX_NODES: u64 = 5
