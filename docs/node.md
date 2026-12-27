@@ -11,9 +11,9 @@ Two packages:
   "sometimes" sites, driven from a seed.
 
 This document describes both as built, what the simulation found, and what it
-does not cover. There is no transport and no clock yet: a loop calls the node.
+does not cover. For networking and timers, see the [runtime](runtime.md).
 
-The gate passes: `blood test pkg/pact/testkit/ --seeds 0:256` runs 256 seeds
+`blood test pkg/pact/testkit/ --seeds 0:256` runs 256 seeds
 one test each and, at seed 0, the default sweep, which also requires every
 site to have been reached; `blood test --release --tag slow
 pkg/pact/testkit/cluster/` runs 16,384 more seeds. Numbers are under
@@ -416,7 +416,7 @@ deterministic: the same seeds give the same counts on every run.
 | sites reached | 26 of 26 | 26 of 26 |
 
 An event is a nemesis step, a tick, a delivered message or a handled `Ready`.
-The gate command runs the default sweep twice: once as 256 cases of the
+The test command runs the default sweep twice: once as 256 cases of the
 one-run-per-seed test, which is the test a replay token names, and once as
 the test that shares one site tracker over the 256 runs.
 
@@ -477,8 +477,7 @@ tail" is reached once in the default sweep and about once in 56 runs of the
 large one: it needs a power cut that leaves a hole in the last WAL block and
 a restart that then reads it. A change to the nemesis can move that one run
 out of seeds 0 to 255, and the default sweep will then fail naming the site.
-That is the gate working, and the remedy is to make the nemesis produce the
-case more often, not to drop the site.
+If that happens, adjust the nemesis to produce the case more often.
 
 ## Planted bugs
 

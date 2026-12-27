@@ -245,9 +245,8 @@ search with Lowe's memo), per key, complete: it tries every order.
   budget (20,000,000 configurations per history in the sweep, 50,000,000 in
   `pactload check`) **fails** the run as undecided. No history was undecided.
 
-So the gate is: **every history checked was `Proved` linearizable**; the
-claim about the server is as strong as the histories are many and hostile,
-which is what the next sections count.
+The checker returned **`Proved`** for every history it examined. The next
+sections describe the workloads and failures those histories cover.
 
 The checker itself is tested on hand-made histories
 (`pkg/pact/kv/check/history_tests.blood`, permanent): a sequential and an

@@ -98,7 +98,7 @@ Each has its own failure name, reported as `raft custom:<name>`.
 | `state-machine-safety` | No two nodes ever commit different entries at the same index, and no node commits past the end of its log. |
 | `outside-model` | Not a Raft property: the state left what the model can express (more than 16 messages in flight, or a rule the model lacks). Any proof would fail on it. |
 
-The mutation gate below shows each of the four failing at least once.
+The mutation test below shows each of the four failing at least once.
 
 ## Exploration
 
@@ -231,7 +231,7 @@ accepted inputs.
 Refinement found no behaviour of the core that the model had wrong, at any
 bound, and no divergence of the core from etcd's Go source. The model was
 written from the core and the Go source side by side, so this was the
-expected outcome; the mutation gate below is what shows the comparison is
+expected outcome; the mutation test below is what shows the comparison is
 sensitive.
 
 Three things had to be settled when the model was written:
@@ -291,7 +291,7 @@ Without heartbeats or retransmission the model cannot show progress after a
 loss, and split votes are final because nothing times out again within the
 bound. Liveness over many terms is not covered.
 
-## Mutation gates
+## Mutation tests
 
 ### Model mutants
 
@@ -381,10 +381,10 @@ Neither gets past etcd's own tests, and the script checks that: for a mutant
 listed as a known survivor it plants the bug again and runs the tracker's unit
 tests and the interaction files, which must fail. The first is killed by one
 tracker test, the second by 15 of the 28 interaction files. So each of the 18
-mutants is caught by some gate: 16 by refinement, 2 by etcd's tests.
+mutants is caught by a test: 16 by refinement, 2 by etcd's tests.
 
 The script exits 0 only then. It exits non-zero if a mutant survives every
-gate, if a known survivor is killed by the refinement after all (the list
+test, if a known survivor is killed by the refinement after all (the list
 would be stale), or if a mutant does not apply.
 
 ## What is not covered

@@ -6,14 +6,14 @@ was tested is in [kv.md](kv.md).
 **Read this first.** There is no TLS, no authentication and no
 authorisation. Anyone who can reach a node's client port can read, write and
 change the membership; anyone who can reach its peer port can disturb the
-cluster. Both ports bind to loopback unless told otherwise. To run nodes on
+cluster. By default, both ports bind to the addresses in the initial cluster list. To run nodes on
 several machines, put them on a network you trust or inside a tunnel
 (WireGuard, an SSH forward), and bind the ports to that. Nothing here is
 released; Blood is pre-alpha.
 
 ## Building
 
-Blood 0.0.24 on `PATH` (README, "Building and testing"). From the repository
+Blood 0.0.24 on `PATH` ([installation](../README.md#try-it-locally)). From the repository
 root:
 
 ```sh

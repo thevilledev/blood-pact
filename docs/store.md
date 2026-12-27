@@ -4,7 +4,7 @@
 on Blood's `kv`. This document describes the store as built and how it was
 tested. The claims it supports are listed in `docs/compat.md`.
 
-Both gates of the store pass:
+The store has two sets of tests.
 
 - **The cut sweep passes every edge.** 80 edges with `kv`'s defaults and 417
   with a memtable small enough to make `kv` roll its log, flush and compact;
@@ -14,8 +14,6 @@ Both gates of the store pass:
 - **The `Storage` contract tests pass on both stores**: etcd's
   `storage_test.go` tables, on `MemoryStorage`, on the durable store, and on
   the durable store after a reopen.
-
-No file of the core was changed.
 
 ## Design
 
