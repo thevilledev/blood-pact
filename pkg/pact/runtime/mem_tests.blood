@@ -121,6 +121,43 @@ test "mem: a linearizable read at any node sees every write acknowledged before 
     }
 }
 
+test "mem: a peek answers at once from the node's own state, which may be stale" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        assert m.propose(lead, 7) is .Applied { .. }
+        let _ = m.converge()
+        let other = without([1, 2, 3], lead)[0]
+        // The follower is cut off; the two others go on.
+        for o in without([1, 2, 3], other) { m.net.cut(other, o) }
+        let lead2 = m.elect_among(without([1, 2, 3], other))
+        let wrote = m.propose(lead2, 8)
+        assert wrote is .Applied { .. }
+        // At the node that has it: there, and at the index it was applied at.
+        let fresh = m.submit(lead2, .Peek { query: command(8) }, 5000)
+        let got = fresh.poll()
+        // Not before the loop has had a turn; in that turn, though.
+        assert got is .None
+        fresh.close()
+        let now = m.call(lead2, .Peek { query: command(8) }, 5000)
+        assert read_number(now) == 1 && read_index(now) >= applied_index(wrote)
+        // At the node that was cut off: an answer all the same, and an old
+        // one. A linearizable read there is not answered.
+        let stale = m.call(other, .Peek { query: command(8) }, 5000)
+        assert read_number(stale) == 0 && read_index(stale) < applied_index(wrote)
+        assert read_number(m.call(other, .Peek { query: command(7) }, 5000)) == 1
+        let real = m.call(other, read_of(8), 300)
+        assert real is .TimedOut || is_not_leader(real, 0)
+        // A deadline given as a reading of the clock is the same deadline.
+        let t = m.hosts[m.at(lead2)].port.submit_by(.Peek { query: command(7) }, std.sys.Clock.now() + 5_000_000_000)
+        assert read_number(m.settle(move t)) == 1
+        let late = m.hosts[m.at(lead2)].port.submit_by(.Peek { query: command(7) }, std.sys.Clock.now())
+        assert m.settle(move late) is .TimedOut
+    }
+}
+
 test "mem: the leader stops, the others go on, it restarts from its directory and catches up" (seed: u64) {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
         let m = Mem.new(seed)

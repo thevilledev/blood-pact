@@ -34,6 +34,10 @@ pub enum Request {
     /// (`Query.query`) once this node has applied everything that was
     /// committed when the request arrived.
     Read { query: Vec<u8> }
+    /// A read of this node's own state as it is now, without asking the
+    /// leader: `Query.query` at once, on any node, also one that has no
+    /// leader or was removed. The answer may be stale.
+    Peek { query: Vec<u8> }
     /// Hand leadership to voter `to`.
     Transfer { to: u64 }
     Status
@@ -227,8 +231,14 @@ pub linear struct Ticket {
 /// answered `Refused(Overloaded)` at once, and `ShuttingDown` when the loop
 /// has ended.
 pub fn Port.submit(p: Port, move request: Request, timeout_ms: u64) -> Ticket needs { std.sys.Clock } {
+    p.submit_by(move request, std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000)))
+}
+
+/// [[Port.submit]] for a caller that cannot read the clock itself (a trait
+/// method, which can need no service): `deadline` is the reading of
+/// `std.sys.Clock.now` at which the request times out.
+pub fn Port.submit_by(p: Port, move request: Request, deadline: u64) -> Ticket {
     let reply: std.sync.Channel<Answer> = std.sync.Channel.new<Answer>(1)
-    let deadline: u64 = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
     if p.is_shut() {
         let _ = reply.try_send(Answer.ShuttingDown)
         return Ticket { reply, deadline, grace_ns: p.grace_ns }
@@ -272,7 +282,13 @@ pub fn Ticket.close(move t: Ticket) {
 pub fn Ticket.wait(move t: Ticket) -> Answer needs { std.sys.Clock } {
     let now: u64 = std.sys.Clock.now()
     let left: u64 = if t.deadline > now { t.deadline - now } else { 0 }
-    let heard: Result<Answer, std.sync.RecvTimeoutError> = t.reply.recv_timeout(left.saturating_add(t.grace_ns))
+    t.wait_for(left)
+}
+
+/// [[Ticket.wait]] for a caller that cannot read the clock: blocks until
+/// the answer is there, at most `left_ns` and the grace period.
+pub fn Ticket.wait_for(move t: Ticket, left_ns: u64) -> Answer {
+    let heard: Result<Answer, std.sync.RecvTimeoutError> = t.reply.recv_timeout(left_ns.saturating_add(t.grace_ns))
     let late: bool = heard is .Err(.Timeout)
     let got: Answer = heard.ok() ?? (if late { Answer.TimedOut } else { Answer.ShuttingDown })
     t.close()

@@ -718,6 +718,8 @@ priv fn Runtime.on_call<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, m
                 }
             }
         },
+        // The state as it is here: no read index, no leader needed.
+        .Peek { query } => .Err(Answer.Read { index: rt.node.applied(), result: rt.node.state_machine().app.query(query) }),
         .Transfer { to } => {
             if rt.removed {
                 .Err(Answer.Refused(.Removed))
