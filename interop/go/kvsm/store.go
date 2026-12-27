@@ -50,10 +50,10 @@ type Tally struct {
 	Evicted  uint64
 }
 
-// Sabotage, when set, changes one rule of the state machine: a write that a
-// session sends again is carried out again instead of being answered from
-// the session's record. Only for showing that the mixed-cluster checks can
-// fail (interop/mixed.sh); never set otherwise.
+// Sabotage, when set, changes one rule of the state machine: a
+// compare-and-swap on a key's version also succeeds when the key is one
+// version further than expected. Only for showing that the mixed-cluster
+// checks can fail (interop/mixed.sh); never set otherwise.
 var Sabotage bool
 
 // Store is the state machine: an ordered map from keys to values, the table
@@ -165,7 +165,7 @@ func (s *Store) holds(c Command) bool {
 	}
 	switch c.Compare {
 	case TestVersion:
-		return it.version == c.Version
+		return it.version == c.Version || (Sabotage && it.version == c.Version+1)
 	case TestValue:
 		return bytes.Equal(it.value, c.Expect)
 	default:
@@ -224,7 +224,7 @@ func (s *Store) inSession(c Command, index uint64) []byte {
 	if c.Seq < known.seq {
 		return Outcome{Verdict: Stale, Index: index, Term: s.term}.Encode()
 	}
-	if c.Seq == known.seq && !Sabotage {
+	if c.Seq == known.seq {
 		// Sent again: the answer it got the first time, and nothing else.
 		s.Tally.Repeats++
 		result := known.result
