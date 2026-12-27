@@ -108,7 +108,9 @@ pactctl="$work/bin/pactctl"
 pactload="$work/bin/pactload"
 
 # --- addresses --------------------------------------------------------------
-base=$(( 20000 + (RANDOM % 2000) * 10 ))
+# Below the ports the kernel hands to outgoing connections (from 32768 on
+# Linux), or a client's connection could take a port a node is yet to bind.
+base=$(( 10000 + (RANDOM % 2000) * 10 ))
 peer() { echo "127.0.0.1:$(( base + $1 ))"; }
 client() { echo "127.0.0.1:$(( base + 4 + $1 ))"; }
 initial="1=$(peer 1)/$(client 1),2=$(peer 2)/$(client 2),3=$(peer 3)/$(client 3)"
@@ -260,6 +262,7 @@ start_node 4
 "$pactctl" --endpoints "$(endpoints_of 1 2 3)" --timeout 20000 member add 4 "$(peer 4)" "$(client 4)" > /dev/null || fail "member add 4 failed"
 deadline=$(( $(date +%s) + 45 ))
 until "$pactctl" --endpoints "$(endpoints_of 1 2 3)" --timeout 10000 member promote 4 > /dev/null 2> "$work/log/promote.err"; do
+    check_alive "the new member caught up"
     [ "$(date +%s)" -ge "$deadline" ] && { cat "$work/log/promote.err" >&2; fail "the learner was not promoted within 45 s"; }
     sleep 0.3
 done
@@ -288,8 +291,11 @@ say "membership under load: node 4 added and promoted, node $gone removed and st
 # --- 6. all at once ---------------------------------------------------------
 pause 0.5 1.5
 check_load
-for i in $members; do kill -KILL "${pid[$i]}" 2>/dev/null; done
-for i in $members; do wait "${pid[$i]}" 2>/dev/null; up[$i]=0; done
+# (The braces keep the shell's own "Killed" notes out of the output.)
+{
+    for i in $members; do kill -KILL "${pid[$i]}"; done
+    for i in $members; do wait "${pid[$i]}"; up[$i]=0; done
+} 2>/dev/null
 if [ "$plant" = lose-disk ]; then
     lost=$(echo $members | cut -d' ' -f1,2)
     for i in $lost; do rm -rf "$work/data/n$i"; done
