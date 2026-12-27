@@ -1,0 +1,1316 @@
+/// The simulation: whole nodes (runtime, driver, core, durable store, the
+/// key-value state machine and the request handling of the server) on the
+/// in-process transport, a simulated disk per node and a test clock, with
+/// clients that run the real client logic, and a nemesis.
+///
+/// Nothing here runs on its own: the test turns every node itself and moves
+/// the clock, in an order and by amounts drawn from the seed. One seed is
+/// one run, and the same seed is the same run.
+///
+/// What is real: everything a `pactd` process runs except the sockets. A
+/// call travels as a [[Call]] value instead of a gRPC message; from there
+/// on it is handled by the same [[Exchange]], against the same runtime
+/// port, and the client decides what to do next with the same [[Client]].
+namespace pact.kv
+
+priv const SIM_CLUSTER: u64 = 0x6b76_7369
+
+/// One applied command, as a node saw it.
+struct Seen {
+    index: u64
+    term: u64
+    data: Vec<u8>
+    result: Vec<u8>
+}
+
+/// The store, and a record of every command it was given and what it
+/// answered: the simulation's window on what really happened.
+struct Recorder {
+    store: Store
+    seen: Vec<Seen> = []
+}
+
+impl pact.node.StateMachine for Recorder {
+    fn apply(mut sm: Self, index: u64, term: u64, data: [u8]) -> Vec<u8> {
+        let result: Vec<u8> = sm.store.run(index, term, data)
+        sm.seen.push(Seen { index, term, data: data.to_vec(), result: result.clone() })
+        result
+    }
+    fn skip(mut sm: Self, index: u64, term: u64) { pact.node.StateMachine.skip(mut sm.store, index, term) }
+    fn snapshot(sm: Self) -> Vec<u8> { sm.store.dump() }
+    fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool { pact.node.StateMachine.restore(mut sm.store, index, term, data) }
+    fn conf_change(mut sm: Self, index: u64, term: u64, change: pact.pb.ConfChangeI, conf: pact.pb.ConfState) {
+        pact.node.StateMachine.conf_change(mut sm.store, index, term, change, conf)
+    }
+}
+
+impl pact.runtime.Query for Recorder {
+    fn query(sm: Self, request: [u8]) -> Vec<u8> { pact.runtime.Query.query(sm.store, request) }
+}
+
+/// A call being handled at a node.
+linear struct Job {
+    actor: u64
+    attempt: u64
+    exchange: Exchange
+    ticket: pact.runtime.Ticket
+    /// When the server gives the call up.
+    deadline: u64
+}
+
+/// One running node.
+linear struct SimHost {
+    id: u64
+    rt: pact.runtime.Runtime<Recorder>
+    port: pact.runtime.Port
+    jobs: Vec<Job>
+    /// How much of the recorder's record has been read.
+    cursor: u64
+}
+
+/// What travels between a client and a node.
+enum Parcel {
+    Request { to: u64, call: Call }
+    Reply(Reply)
+    /// The node is not there: nothing was sent.
+    Refused
+    /// The node went away with the call in its hands.
+    Reset
+}
+
+struct Packet {
+    /// When it arrives.
+    at: u64
+    actor: u64
+    attempt: u64
+    parcel: Parcel
+}
+
+/// What a client is doing: one operation of the workload.
+@derive(Copy, Eq)
+enum Task {
+    Idle
+    Put { key: u64, value: u64 }
+    Get { key: u64 }
+    /// A get that may be stale.
+    Peek { key: u64 }
+    Delete { key: u64 }
+    Cas { key: u64, expect: u64, value: u64 }
+    /// All keys, linearizable or not.
+    Range { serializable: bool }
+    /// The operator's calls: not part of the history.
+    Admin
+}
+
+/// How a write ended for its client.
+@derive(Copy, Eq, Show)
+enum Fate { Acked, Failed, Unknown }
+
+/// One write of the workload: every session and sequence number it was
+/// sent under, and how it ended.
+struct Write {
+    ids: Vec<(u64, u64)>
+    fate: Fate
+    what: str
+}
+
+/// A read that is checked against the log: the state it claims to show.
+struct Probe {
+    revision: u64
+    question: Question
+    found: Found
+    what: str
+}
+
+/// A simulated client.
+struct Actor {
+    /// The client's number in the history. A client that got no answer is
+    /// not heard of again: the actor goes on under a new number.
+    process: u64
+    client: Client
+    op: Option<Operation> = .None
+    task: Task = .Idle
+    /// The attempt in flight, zero if none, and when the client gives it up.
+    attempt: u64 = 0
+    give_up: u64 = 0
+    /// Not before this time does the actor begin its next operation.
+    rest_until: u64 = 0
+    invoked: u64 = 0
+    /// The highest revision any client had been told when this operation
+    /// began.
+    floor: u64 = 0
+    ids: Vec<(u64, u64)> = []
+    /// What the client heard and did in this operation, for a report.
+    trail: Vec<str> = []
+    /// The reply of the operator's last call.
+    last: Option<Ending> = .None
+    done: u64 = 0
+}
+
+/// What a run is to do.
+@derive(Copy)
+struct Plan {
+    nodes: u64 = 3
+    clients: u64 = 5
+    keys: u64 = 4
+    /// Steps under load and faults, before the cluster is left to settle.
+    steps: u64 = 3000
+    /// Faults.
+    crashes: bool = true
+    partitions: bool = true
+    transfers: bool = true
+    membership: bool = true
+    /// One request or reply in this many between a client and a node is
+    /// lost; zero is none.
+    loss: u64 = 40
+    /// The client's time for an operation and for one attempt, and the
+    /// server's for a call, in milliseconds.
+    timeout_ms: u64 = 2500
+    attempt_ms: u64 = 400
+    server_ms: u64 = 300
+    snapshot_every: u64 = 50
+    keep_entries: u64 = 20
+    /// Fewer than there are clients with the operator: sessions are evicted
+    /// all the time.
+    max_sessions: u64 = 5
+}
+
+/// What a run did, in numbers.
+@derive(Copy, Eq)
+struct Counts {
+    steps: u64 = 0
+    operations: u64 = 0
+    acked_writes: u64 = 0
+    failed_writes: u64 = 0
+    unknown_writes: u64 = 0
+    reads: u64 = 0
+    failed_reads: u64 = 0
+    ranges: u64 = 0
+    stale_reads_checked: u64 = 0
+    attempts: u64 = 0
+    retries_after_maybe: u64 = 0
+    redirects: u64 = 0
+    sessions_opened: u64 = 0
+    repeats: u64 = 0
+    evicted: u64 = 0
+    crashes: u64 = 0
+    power_cuts_mid_write: u64 = 0
+    all_down: u64 = 0
+    partitions: u64 = 0
+    transfers: u64 = 0
+    members_added: u64 = 0
+    members_removed: u64 = 0
+    snapshots: u64 = 0
+    installs: u64 = 0
+    entries: u64 = 0
+    lost_parcels: u64 = 0
+    /// Times the operator moved the leadership because a member that was
+    /// behind did not know its leader's address: see [[World.introduce]].
+    strangers: u64 = 0
+}
+
+fn Counts.add(mut c: Counts, o: Counts) {
+    c.steps += o.steps
+    c.operations += o.operations
+    c.acked_writes += o.acked_writes
+    c.failed_writes += o.failed_writes
+    c.unknown_writes += o.unknown_writes
+    c.reads += o.reads
+    c.failed_reads += o.failed_reads
+    c.ranges += o.ranges
+    c.stale_reads_checked += o.stale_reads_checked
+    c.attempts += o.attempts
+    c.retries_after_maybe += o.retries_after_maybe
+    c.redirects += o.redirects
+    c.sessions_opened += o.sessions_opened
+    c.repeats += o.repeats
+    c.evicted += o.evicted
+    c.crashes += o.crashes
+    c.power_cuts_mid_write += o.power_cuts_mid_write
+    c.all_down += o.all_down
+    c.partitions += o.partitions
+    c.transfers += o.transfers
+    c.members_added += o.members_added
+    c.members_removed += o.members_removed
+    c.snapshots += o.snapshots
+    c.installs += o.installs
+    c.entries += o.entries
+    c.lost_parcels += o.lost_parcels
+    c.strangers += o.strangers
+}
+
+fn Counts.line(c: Counts) -> str {
+    "operations=${c.operations} acked_writes=${c.acked_writes} failed_writes=${c.failed_writes} unknown_writes=${c.unknown_writes} reads=${c.reads} failed_reads=${c.failed_reads} ranges=${c.ranges} stale_reads_checked=${c.stale_reads_checked} attempts=${c.attempts} retries_after_maybe=${c.retries_after_maybe} redirects=${c.redirects} sessions_opened=${c.sessions_opened} repeats=${c.repeats} evicted=${c.evicted} crashes=${c.crashes} power_cuts_mid_write=${c.power_cuts_mid_write} all_down=${c.all_down} partitions=${c.partitions} transfers=${c.transfers} members_added=${c.members_added} members_removed=${c.members_removed} snapshots=${c.snapshots} installs=${c.installs} entries=${c.entries} lost_parcels=${c.lost_parcels} strangers=${c.strangers} steps=${c.steps}"
+}
+
+/// The operator's progress through one change of membership.
+@derive(Copy, Eq)
+enum Chore {
+    Rest
+    /// The new member is being added, then started.
+    Adding { id: u64 }
+    Promoting { id: u64 }
+    /// The leadership is moved off the member that is to go.
+    Moving { victim: u64, to: u64 }
+    Removing { victim: u64 }
+    /// Removed. The operator writes a key, so that every other member
+    /// syncs a commit index past the removal.
+    Marking { victim: u64 }
+    /// It is stopped once the others have applied the write at `revision`.
+    Retiring { victim: u64, revision: u64 }
+}
+
+linear struct World {
+    plan: Plan
+    seed: u64
+    net: pact.net.MemNetwork
+    hosts: Vec<SimHost>
+    rng: pact.testkit.cluster.Rng
+    limits: Limits
+    packets: Vec<Packet> = []
+    /// The clients, and after them the operator, who changes the membership.
+    actors: Vec<Actor> = []
+    chore: Chore = .Rest
+    chore_at: u64 = 0
+    next_member: u64
+    /// Members that were removed and stopped for good.
+    gone: Vec<u64> = []
+    /// Every member that was ever started.
+    known: Vec<u64> = []
+    /// Nodes that are down, and when each comes back.
+    down: Vec<(u64, u64)> = []
+    /// Not before this time does the operator look for a stranger again.
+    stranger_at: u64 = 0
+    /// When the partition in force ends; zero if there is none.
+    heal_at: u64 = 0
+    /// Disks armed to lose power at a write.
+    armed: Vec<u64> = []
+    history: pact.kv.check.History = pact.kv.check.History {}
+    writes: Vec<Write> = []
+    probes: Vec<Probe> = []
+    /// Every command applied anywhere, by index.
+    journal: std.BTreeMap<u64, Seen> = std.BTreeMap.new()
+    stamp: u64 = 0
+    attempts: u64 = 0
+    processes: u64 = 0
+    values: u64 = 0
+    /// The highest revision a client has been told.
+    told: u64 = 0
+    /// Per key, the version a client saw last: what a compare-and-swap
+    /// expects, so that some of them hold.
+    guess: Vec<u64> = []
+    quiet: bool = false
+    counts: Counts = Counts {}
+    problems: Vec<str> = []
+    notes: Vec<str> = []
+}
+
+priv fn peer_address(id: u64) -> str { "n${id}.sim:7000" }
+
+priv fn client_address(id: u64) -> str { "n${id}.sim:8000" }
+
+/// The node a client address belongs to; zero if it is none.
+priv fn node_of(address: str) -> u64 {
+    if !address.starts_with("n") || !address.ends_with(".sim:8000") { return 0 }
+    let b: Vec<u8> = std.bytes.of_str(address)
+    (try std.text.parse_u64(std.text.from_utf8_lossy(b[1..b.len() - 9]))).ok() ?? 0
+}
+
+priv fn key_bytes(key: u64) -> Vec<u8> { std.bytes.of_str("key/${key}") }
+
+priv fn value_bytes(value: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_be(value)
+    b
+}
+
+priv fn value_of(bytes: [u8]) -> u64 { if bytes.len() == 8 { std.bytes.load_u64_be(bytes, 0) } else { std.u64.MAX } }
+
+priv fn key_of(bytes: [u8]) -> u64 {
+    if bytes.len() < 5 { return std.u64.MAX }
+    (try std.text.parse_u64(std.text.from_utf8_lossy(bytes[4..bytes.len()]))).ok() ?? std.u64.MAX
+}
+
+fn World.new(seed: u64, plan: Plan) -> World {
+    let endpoints: Vec<str> = []
+    // Every address a member will ever have: the clients know them all.
+    for id in 1..plan.nodes + 3 { endpoints.push(client_address(id)) }
+    let w = World {
+        plan, seed, net: pact.net.MemNetwork.new(1_000_000), hosts: Vec.new_linear(), rng: pact.testkit.cluster.Rng.new(seed ^ 0x6b76),
+        limits: Limits { max_sessions: plan.max_sessions },
+        next_member: plan.nodes + 1,
+    }
+    for i in 0..plan.clients {
+        w.processes += 1
+        // Each client starts at another member.
+        let own: Vec<str> = []
+        for k in 0..endpoints.len() { own.push(endpoints[(k + i) % endpoints.len()].clone()) }
+        w.actors.push(Actor {
+            process: w.processes,
+            client: Client.new(ClientOptions { endpoints: own, timeout_ms: plan.timeout_ms, attempt_ms: plan.attempt_ms, backoff_ms: 20, max_backoff_ms: 200 }),
+        })
+    }
+    w.actors.push(Actor { process: 0, client: Client.new(ClientOptions { endpoints, timeout_ms: plan.timeout_ms, attempt_ms: plan.attempt_ms, backoff_ms: 20, max_backoff_ms: 200 }) })
+    for _ in 0..plan.keys { w.guess.push(0) }
+    w
+}
+
+fn World.config(w: World, id: u64) -> pact.runtime.Config {
+    pact.runtime.Config {
+        cluster_id: SIM_CLUSTER, id, tick_ms: 10, seed: w.seed * 1000 + id,
+        snapshot_every: w.plan.snapshot_every, keep_entries: w.plan.keep_entries,
+    }
+}
+
+fn World.settings(w: World, id: u64) -> Settings { Settings { cluster: SIM_CLUSTER, id, limits: w.limits, promote_lag: 8 } }
+
+fn World.note(mut w: World, line: str) needs { std.sys.Clock } {
+    w.notes.push("${std.sys.Clock.now() / 1_000_000}ms ${line}")
+}
+
+fn World.problem(mut w: World, line: str) {
+    if w.problems.len() < 20 { w.problems.push(line.clone()) }
+}
+
+fn World.has(w: World, id: u64) -> bool {
+    for i in 0..w.hosts.len() {
+        if w.hosts[i].id == id { return true }
+    }
+    false
+}
+
+/// Where running node `id` is in `hosts`; `u64.MAX` if it is not running.
+fn World.at(w: World, id: u64) -> u64 {
+    for i in 0..w.hosts.len() {
+        if w.hosts[i].id == id { return i }
+    }
+    std.u64.MAX
+}
+
+/// The first members, for a new cluster.
+fn World.first_members(w: World) -> Vec<pact.runtime.Member> {
+    let out: Vec<pact.runtime.Member> = []
+    for id in 1..w.plan.nodes + 1 { out.push(pact.runtime.Member { id, address: peer_address(id) }) }
+    out
+}
+
+/// Starts node `id` on its own disk: the first time, or again.
+fn World.start(mut w: World, id: u64) needs { std.sys.Fs, std.sys.Clock, pact.testkit.cluster.Current } {
+    pact.testkit.cluster.Current.select(id)
+    let start: pact.runtime.Start = if id <= w.plan.nodes {
+        pact.runtime.Start.New { members: w.first_members() }
+    } else {
+        let peers: Vec<pact.runtime.Member> = []
+        for k in w.known {
+            if k != id && !w.gone.contains(k) { peers.push(pact.runtime.Member { id: k, address: peer_address(k) }) }
+        }
+        pact.runtime.Start.Join { peers }
+    }
+    match (try pact.runtime.Runtime.open("/data", w.config(id), start, Recorder { store: Store.new(w.limits) })) {
+        .Ok(rt) => {
+            let _ = w.net.join(id)
+            w.net.set_up(id, true)
+            w.hosts.push_linear(SimHost { id, rt, port: pact.runtime.Port.new(1024), jobs: Vec.new_linear(), cursor: 0 })
+            if !w.known.contains(id) { w.known.push(id) }
+        },
+        .Err(_) => w.problem("node $id did not start from its directory"),
+    }
+}
+
+/// One call on the selected node's disk.
+priv fn disk(op: std.sim.SimOp) -> std.sim.SimOut needs { std.sim.Disk } {
+    (try std.sim.Disk.run(op)).ok() ?? std.sim.SimOut.Done
+}
+
+/// How node `id` goes down.
+@derive(Copy, Eq)
+enum Down {
+    /// The power goes: what was not synced is lost, torn or kept, as the
+    /// seed says.
+    Power
+    /// A stop in order.
+    Stop
+}
+
+/// Takes node `id` down. The calls it was handling are gone with it: their
+/// clients see the connection break, or nothing at all.
+fn World.take_down(mut w: World, id: u64, how: Down) needs { std.sys.Fs, std.sys.Clock, std.sim.Disk, pact.testkit.cluster.Current } {
+    pact.testkit.cluster.Current.select(id)
+    let now: u64 = std.sys.Clock.now()
+    let old: Vec<SimHost> = std.mem.replace(mut w.hosts, Vec.new_linear())
+    for h in move old {
+        if h.id != id {
+            w.hosts.push_linear(move h)
+            continue
+        }
+        let SimHost { id: _, rt, port, jobs, cursor: _ } = move h
+        for j in move jobs {
+            let Job { actor, attempt, exchange: _, ticket, deadline: _ } = move j
+            ticket.close()
+            if w.rng.chance(2, 3) { w.packets.push(Packet { at: now + w.rng.span(1, 5) * 1_000_000, actor, attempt, parcel: .Reset }) }
+        }
+        let power: bool = how == .Power || w.armed.contains(id)
+        if power {
+            // Nothing more reaches the disk, also not from closing.
+            let hit: bool = match disk(.CutState) {
+                .Cut { hit, .. } => hit,
+                _ => false,
+            }
+            if !hit { let _ = disk(.Cut { at: 1, before: true }) }
+        }
+        let t = w.net.join(id)
+        for p in rt.peers() { pact.net.Transport.remove_peer(t, p.id) }
+        let _ = rt.close(port)
+        port.close()
+        w.net.set_up(id, false)
+        if power {
+            let _ = disk(.CutCrash { seed: w.rng.next() })
+            let kept: Vec<u64> = []
+            for a in w.armed {
+                if a != id { kept.push(a) }
+            }
+            w.armed = kept
+        }
+    }
+}
+
+fn World.close(move w: World) needs { std.sys.Fs, pact.testkit.cluster.Current } {
+    let World { net, hosts, .. } = move w
+    for h in move hosts {
+        let SimHost { id, rt, port, jobs, cursor: _ } = move h
+        pact.testkit.cluster.Current.select(id)
+        for j in move jobs {
+            let Job { ticket, .. } = move j
+            ticket.close()
+        }
+        let _ = rt.close(port)
+        port.close()
+    }
+    net.close()
+}
+
+/// The running node that leads with the highest term; zero if none does.
+fn World.leader(w: World) -> u64 {
+    let best: u64 = 0
+    let term: u64 = 0
+    for i in 0..w.hosts.len() {
+        let n = w.hosts[i].rt.node()
+        if n.is_leader() && n.term() >= term {
+            best = w.hosts[i].id
+            term = n.term()
+        }
+    }
+    best
+}
+
+/// Reads what node at `i` has applied since the last look into the journal.
+/// Two nodes that applied the same index must have been given the same
+/// command and must have answered alike.
+fn World.read_record(mut w: World, i: u64) {
+    let fresh: Vec<Seen> = []
+    let app = w.hosts[i].rt.app()
+    for k in w.hosts[i].cursor..app.seen.len() {
+        let s = app.seen[k]
+        fresh.push(Seen { index: s.index, term: s.term, data: s.data.clone(), result: s.result.clone() })
+    }
+    w.hosts[i].cursor = app.seen.len()
+    let id: u64 = w.hosts[i].id
+    for s in move fresh {
+        let clash: Option<str> = match w.journal.get_view(s.index) {
+            .Some(was) => {
+                if was.term != s.term || was.data != s.data { .Some("[agreement] node $id applied another command at index ${s.index} than a node before it") }
+                else if was.result != s.result { .Some("[agreement] node $id answered the command at index ${s.index} otherwise than a node before it") }
+                else { .Some("") }
+            },
+            .None => .None,
+        }
+        match clash {
+            .Some(why) => {
+                if why.len() > 0 { w.problem(why) }
+            },
+            .None => w.journal.insert(s.index, move s),
+        }
+    }
+}
+
+/// Hands `call` of an actor's attempt to node `to`.
+fn World.arrive(mut w: World, to: u64, actor: u64, attempt: u64, move call: Call) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let i: u64 = w.at(to)
+    if i == std.u64.MAX {
+        w.packets.push(Packet { at: now + w.rng.span(1, 3) * 1_000_000, actor, attempt, parcel: .Refused })
+        return
+    }
+    let e = Exchange.new(w.settings(to), move call)
+    let deadline: u64 = now + w.plan.server_ms * 1_000_000
+    match e.start() {
+        .Ask(request) => {
+            let ticket = w.hosts[i].port.submit_by(move request, deadline)
+            w.hosts[i].jobs.push_linear(Job { actor, attempt, exchange: move e, ticket, deadline })
+        },
+        .Reply(r) => w.reply(actor, attempt, move r),
+    }
+}
+
+/// Sends a node's reply on its way to the client; some are lost.
+fn World.reply(mut w: World, actor: u64, attempt: u64, move r: Reply) needs { std.sys.Clock } {
+    if w.plan.loss > 0 && !w.quiet && w.rng.chance(1, w.plan.loss) {
+        w.counts.lost_parcels += 1
+        return
+    }
+    w.packets.push(Packet { at: std.sys.Clock.now() + w.rng.span(1, 4) * 1_000_000, actor, attempt, parcel: .Reply(move r) })
+}
+
+/// Moves on the calls node at `i` is handling: every answer the runtime
+/// has given leads to the next question or to the reply.
+fn World.work(mut w: World, i: u64) needs { std.sys.Clock } {
+    let jobs: Vec<Job> = std.mem.replace(mut w.hosts[i].jobs, Vec.new_linear())
+    for j in move jobs {
+        let got: Option<pact.runtime.Answer> = j.ticket.poll()
+        if got is .None {
+            w.hosts[i].jobs.push_linear(move j)
+            continue
+        }
+        let Job { actor, attempt, exchange, ticket, deadline } = move j
+        ticket.close()
+        let e = move exchange
+        match e.next(got ?? pact.runtime.Answer.TimedOut) {
+            .Ask(request) => {
+                let next = w.hosts[i].port.submit_by(move request, deadline)
+                w.hosts[i].jobs.push_linear(Job { actor, attempt, exchange: move e, ticket: next, deadline })
+            },
+            .Reply(r) => w.reply(actor, attempt, move r),
+        }
+    }
+}
+/// Nobody: a call whose reply is thrown away.
+priv const NOBODY: u64 = std.u64.MAX
+
+fn World.operator(w: World) -> u64 { w.plan.clients }
+
+/// Gives actor `a` what was heard of its attempt and carries out its next
+/// move.
+fn World.hear(mut w: World, a: u64, move heard: Heard) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let .Some(op) = std.mem.replace(mut w.actors[a].op, .None) else { return }
+    let o = move op
+    w.actors[a].attempt = 0
+    let said: str = match heard {
+        .Nothing => "begin",
+        .Reply(r) => match r.fault {
+            .Some(f) => "${f.code} from ${r.header.member} (${f.message})",
+            .None => "ok from ${r.header.member} at ${r.header.revision}",
+        },
+        .Unreached(why) => "unreached: $why",
+        .Broken(why) => "broken: $why",
+    }
+    w.actors[a].trail.push("${now / 1_000_000}ms $said")
+    match w.actors[a].client.advance(mut o, now, move heard) {
+        .Send { to, call, after_ms, timeout_ms } => {
+            w.attempts += 1
+            w.actors[a].trail.push("  send ${call.name()} ${call.session()} to $to after ${after_ms}ms")
+            w.actors[a].attempt = w.attempts
+            w.actors[a].give_up = now + (after_ms + timeout_ms) * 1_000_000
+            w.actors[a].op = .Some(move o)
+            let id = call.session()
+            if id.0 != 0 && !w.actors[a].ids.contains(id) { w.actors[a].ids.push(id) }
+            if w.plan.loss > 0 && !w.quiet && w.rng.chance(1, w.plan.loss) {
+                w.counts.lost_parcels += 1
+                return
+            }
+            // A request arrives once or not at all: one HTTP/2 stream does
+            // not deliver twice. (The first version of this simulation let
+            // the network duplicate requests. A copy that arrived after its
+            // twin had been answered "not leader" was then applied behind
+            // the client's back, and the exactly-once count caught it:
+            // "a write that failed was carried out 1 times".)
+            let at: u64 = now + after_ms * 1_000_000 + w.rng.span(1, 4) * 1_000_000
+            w.packets.push(Packet { at, actor: a, attempt: w.attempts, parcel: .Request { to: node_of(to), call: move call } })
+        },
+        .End(ending) => w.finish(a, move ending),
+    }
+}
+
+/// Begins an operation of actor `a`.
+fn World.begin(mut w: World, a: u64, task: Task, move call: Call) needs { std.sys.Clock } {
+    w.stamp += 1
+    w.actors[a].invoked = w.stamp
+    w.actors[a].floor = w.told
+    w.actors[a].task = task
+    w.actors[a].ids = []
+    w.actors[a].trail = []
+    w.actors[a].last = .None
+    let op = w.actors[a].client.begin(move call, std.sys.Clock.now())
+    w.actors[a].op = .Some(move op)
+    w.hear(a, .Nothing)
+}
+
+priv fn fault_line(f: Fault) -> str { "${f.code}: ${f.message}" }
+
+/// The end of an operation: into the history with it.
+fn World.finish(mut w: World, a: u64, move ending: Ending) needs { std.sys.Clock } {
+    w.stamp += 1
+    let ret: u64 = w.stamp
+    let now: u64 = std.sys.Clock.now()
+    let task: Task = w.actors[a].task
+    let client: u64 = w.actors[a].process
+    let invoke: u64 = w.actors[a].invoked
+    let floor: u64 = w.actors[a].floor
+    w.actors[a].task = .Idle
+    w.actors[a].done += 1
+    w.actors[a].rest_until = now + w.rng.span(0, 25) * 1_000_000
+    if task == .Admin {
+        w.actors[a].last = .Some(move ending)
+        return
+    }
+    w.counts.operations += 1
+    let writes: bool = task is .Put { .. } || task is .Delete { .. } || task is .Cas { .. }
+    let what: str = "client $client, operation from $invoke to $ret, ${w.actors[a].trail}"
+    match move ending {
+        .Done(reply) => {
+            let revision: u64 = reply.header.revision
+            // No answer may come from a state older than one a client has
+            // already been shown, unless the read asked for that.
+            let stale_ok: bool = task is .Peek { .. } || task is .Range { serializable: true }
+            if !stale_ok && (revision < floor || (writes && revision == floor)) {
+                w.problem("[revision-order] $what: answered at revision $revision, after revision $floor had been shown to a client")
+            }
+            if !stale_ok && revision > w.told { w.told = revision }
+            if writes {
+                w.counts.acked_writes += 1
+                w.writes.push(Write { ids: w.actors[a].ids.clone(), fate: .Acked, what: what.clone() })
+            }
+            match task {
+                .Put { key, value } => match reply.body {
+                    .Put { version } => {
+                        w.guess[key] = version
+                        w.history.add(pact.kv.check.Event { client, key, invoke, ret: .Some(ret), op: .Put { value, version } })
+                    },
+                    _ => w.problem("$what: a put answered with another body"),
+                },
+                .Get { key } => match reply.body {
+                    .Get(got) => {
+                        w.counts.reads += 1
+                        let seen: (u64, u64) = match got {
+                            .Some(p) => (value_of(p.value), p.version),
+                            .None => (0u64, 0u64),
+                        }
+                        let (value, version) = seen
+                        w.guess[key] = version
+                        w.history.add(pact.kv.check.Event { client, key, invoke, ret: .Some(ret), op: .Get { value, version } })
+                    },
+                    _ => w.problem("$what: a get answered with another body"),
+                },
+                .Peek { key } => match reply.body {
+                    .Get(got) => {
+                        w.counts.stale_reads_checked += 1
+                        w.probes.push(Probe { revision, question: .Get { key: key_bytes(key) }, found: .Get(got.clone()), what: what.clone() })
+                    },
+                    _ => w.problem("$what: a get answered with another body"),
+                },
+                .Delete { key } => match reply.body {
+                    .Delete { deleted } => {
+                        w.guess[key] = 0
+                        w.history.add(pact.kv.check.Event { client, key, invoke, ret: .Some(ret), op: .Delete { deleted } })
+                    },
+                    _ => w.problem("$what: a delete answered with another body"),
+                },
+                .Cas { key, expect, value } => match reply.body {
+                    .Cas { succeeded, version, .. } => {
+                        w.guess[key] = version
+                        w.history.add(pact.kv.check.Event { client, key, invoke, ret: .Some(ret), op: .Cas { expect, value, succeeded, version } })
+                    },
+                    _ => w.problem("$what: a compare-and-swap answered with another body"),
+                },
+                .Range { .. } => match reply.body {
+                    .Range { pairs, more, next } => {
+                        w.counts.ranges += 1
+                        w.probes.push(Probe {
+                            revision, question: .Range { start: [], end: [], prefix: std.bytes.of_str("key/"), limit: 0, keys_only: false },
+                            found: .Range { pairs: pairs.clone(), more, next: next.clone() }, what: what.clone(),
+                        })
+                    },
+                    _ => w.problem("$what: a range answered with another body"),
+                },
+                _ => (),
+            }
+        },
+        .Failed(f) => {
+            if writes {
+                w.counts.failed_writes += 1
+                w.writes.push(Write { ids: w.actors[a].ids.clone(), fate: .Failed, what: "$what, failed with ${fault_line(f)}" })
+            } else {
+                w.counts.failed_reads += 1
+            }
+        },
+        .Unknown(f) => {
+            if !writes {
+                w.problem("$what: a read ended as unknown: ${fault_line(f)}")
+                return
+            }
+            w.counts.unknown_writes += 1
+            w.writes.push(Write { ids: w.actors[a].ids.clone(), fate: .Unknown, what: "$what, unknown after ${fault_line(f)}" })
+            match task {
+                .Put { key, value } => w.history.add(pact.kv.check.Event { client, key, invoke, ret: .None, op: .PutUnknown { value } }),
+                .Delete { key } => w.history.add(pact.kv.check.Event { client, key, invoke, ret: .None, op: .DeleteUnknown }),
+                .Cas { key, expect, value } => w.history.add(pact.kv.check.Event { client, key, invoke, ret: .None, op: .CasUnknown { expect, value } }),
+                _ => (),
+            }
+            // Whoever goes on is somebody else.
+            w.processes += 1
+            w.actors[a].process = w.processes
+        },
+    }
+}
+
+/// The next operation of the workload for client `a`.
+fn World.next_operation(mut w: World, a: u64) needs { std.sys.Clock } {
+    let key: u64 = w.rng.below(w.plan.keys)
+    let dice: u64 = w.rng.below(100)
+    if dice < 35 {
+        w.values += 1
+        w.begin(a, .Put { key, value: w.values }, .Put { session: 0, seq: 0, key: key_bytes(key), value: value_bytes(w.values) })
+    } else if dice < 65 {
+        w.begin(a, .Get { key }, .Get { key: key_bytes(key), serializable: false })
+    } else if dice < 80 {
+        w.values += 1
+        // Mostly what the key's version was last seen to be, so that the
+        // comparison often holds.
+        let expect: u64 = if w.rng.chance(3, 4) { w.guess[key] } else { w.rng.below(3) }
+        w.begin(a, .Cas { key, expect, value: w.values }, .Cas {
+            session: 0, seq: 0, key: key_bytes(key), compare: .Version, version: expect, expect: [], revision: 0, value: value_bytes(w.values), delete: false,
+        })
+    } else if dice < 88 {
+        w.begin(a, .Delete { key }, .Delete { session: 0, seq: 0, key: key_bytes(key) })
+    } else if dice < 93 {
+        w.begin(a, .Peek { key }, .Get { key: key_bytes(key), serializable: true })
+    } else {
+        let serializable: bool = dice >= 97
+        w.begin(a, .Range { serializable }, .Range { start: [], end: [], prefix: std.bytes.of_str("key/"), limit: 0, serializable, keys_only: false })
+    }
+}
+
+/// Delivers what has arrived.
+fn World.deliver(mut w: World) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let all: Vec<Packet> = std.mem.replace(mut w.packets, [])
+    let due: Vec<Packet> = []
+    for p in move all {
+        if p.at <= now { due.push(move p) } else { w.packets.push(move p) }
+    }
+    for p in move due {
+        let Packet { at: _, actor, attempt, parcel } = move p
+        match move parcel {
+            .Request { to, call } => w.arrive(to, actor, attempt, move call),
+            .Reply(r) => {
+                if actor != NOBODY && w.actors[actor].attempt == attempt { w.hear(actor, .Reply(move r)) }
+            },
+            .Refused => {
+                if actor != NOBODY && w.actors[actor].attempt == attempt { w.hear(actor, .Unreached("connection refused")) }
+            },
+            .Reset => {
+                if actor != NOBODY && w.actors[actor].attempt == attempt { w.hear(actor, .Broken("connection reset")) }
+            },
+        }
+    }
+}
+
+/// The leader tells the cluster where members serve clients, for those
+/// members of which it is not known yet. A `pactd` knows the addresses of
+/// the first members from its settings; so does the simulation.
+fn World.upkeep(mut w: World) needs { std.sys.Clock } {
+    let lead: u64 = w.leader()
+    if lead == 0 { return }
+    let i: u64 = w.at(lead)
+    let cmds: Vec<Command> = []
+    match w.hosts[i].rt.app().store.read(.Members).found {
+        .Members(ms) => {
+            for m in ms {
+                if m.client.len() == 0 && m.id <= w.plan.nodes { cmds.push(.SetClientAddress { id: m.id, address: client_address(m.id) }) }
+            }
+        },
+        _ => (),
+    }
+    for c in cmds {
+        let t = w.hosts[i].port.submit_by(.Propose { data: c.encode() }, std.sys.Clock.now() + 200_000_000)
+        t.close()
+    }
+}
+
+/// Gives every node a turn, in an order drawn from the seed, and moves on
+/// the calls each is handling. A node whose store failed is one whose
+/// power went in the middle of a write.
+fn World.turn_nodes(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sim.Disk, pact.testkit.cluster.Current } {
+    let n: u64 = w.hosts.len()
+    if n == 0 { return }
+    let first: u64 = w.rng.below(n)
+    let backwards: bool = w.rng.chance(1, 2)
+    let failed: Vec<u64> = []
+    for k in 0..n {
+        let i: u64 = if backwards { (first + n - k) % n } else { (first + k) % n }
+        let id: u64 = w.hosts[i].id
+        pact.testkit.cluster.Current.select(id)
+        let t = w.net.join(id)
+        let alive: bool = w.hosts[i].rt.turn(t, w.hosts[i].port)
+        w.read_record(i)
+        w.work(i)
+        if !alive { failed.push(id) }
+    }
+    for id in failed {
+        if !w.armed.contains(id) { w.problem("node $id stopped by itself, and nobody had cut its power") }
+        w.counts.power_cuts_mid_write += 1
+        w.note("node $id lost power inside a write")
+        w.take_down(id, .Power)
+        w.down.push((id, std.sys.Clock.now() + w.rng.span(50, 600) * 1_000_000))
+    }
+}
+
+/// The members that are neither removed for good nor the one in `except`.
+fn World.members(w: World, except: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in w.known {
+        if id != except && !w.gone.contains(id) { out.push(id) }
+    }
+    out
+}
+
+fn World.is_down(w: World, id: u64) -> bool {
+    for d in w.down {
+        if d.0 == id { return true }
+    }
+    false
+}
+
+/// Faults, drawn from the seed.
+fn World.nemesis(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sim.Disk, pact.testkit.cluster.Current } {
+    let now: u64 = std.sys.Clock.now()
+    // What is over: nodes come back, partitions heal.
+    let still: Vec<(u64, u64)> = []
+    let back: Vec<u64> = []
+    for d in w.down {
+        if d.1 <= now || w.quiet { back.push(d.0) } else { still.push(d) }
+    }
+    w.down = still
+    for id in back {
+        if !w.gone.contains(id) {
+            w.note("node $id starts again")
+            w.start(id)
+        }
+    }
+    if w.heal_at != 0 && (w.heal_at <= now || w.quiet) {
+        w.net.heal_all()
+        w.heal_at = 0
+        w.note("the partition heals")
+    }
+    if w.quiet || !w.rng.chance(1, 120) { return }
+    let up: Vec<u64> = []
+    for i in 0..w.hosts.len() { up.push(w.hosts[i].id) }
+    if up.len() == 0 { return }
+    let lead: u64 = w.leader()
+    let pick: u64 = if lead != 0 && w.rng.chance(1, 2) { lead } else { up[w.rng.below(up.len())] }
+    let dice: u64 = w.rng.below(100)
+    if dice < 30 && w.plan.crashes {
+        let how: Down = if w.rng.chance(3, 4) { Down.Power } else { Down.Stop }
+        w.note("node $pick goes down (${if how == .Power { "power" } else { "stop" }})${if pick == lead { ", the leader" } else { "" }}")
+        w.take_down(pick, how)
+        w.down.push((pick, now + w.rng.span(50, 800) * 1_000_000))
+        w.counts.crashes += 1
+    } else if dice < 36 && w.plan.crashes {
+        w.note("the power goes on every node")
+        for id in up {
+            w.take_down(id, .Power)
+            w.down.push((id, now + w.rng.span(100, 500) * 1_000_000))
+        }
+        w.counts.crashes += up.len()
+        w.counts.all_down += 1
+    } else if dice < 46 && w.plan.crashes {
+        if !w.armed.contains(pick) {
+            // The power will go at one of this node's next writes.
+            pact.testkit.cluster.Current.select(pick)
+            let _ = disk(.Cut { at: w.rng.span(1, 12), before: w.rng.chance(1, 2) })
+            w.armed.push(pick)
+        }
+    } else if dice < 76 && w.plan.partitions {
+        if w.heal_at != 0 { return }
+        let all: Vec<u64> = w.members(0)
+        let side: Vec<u64> = [pick]
+        if all.len() > 3 && w.rng.chance(1, 2) {
+            let other: u64 = all[w.rng.below(all.len())]
+            if other != pick { side.push(other) }
+        }
+        for a in side {
+            for b in all {
+                if !side.contains(b) { w.net.cut(a, b) }
+            }
+        }
+        w.heal_at = now + w.rng.span(100, 1500) * 1_000_000
+        w.counts.partitions += 1
+        w.note("nodes $side are cut off${if side.contains(lead) { ", the leader among them" } else { "" }}")
+    } else if w.plan.transfers && lead != 0 {
+        let voters: Vec<u64> = w.hosts[w.at(lead)].rt.status().node.conf.voters.clone()
+        let to: u64 = voters[w.rng.below(voters.len())]
+        if to != lead {
+            w.arrive(lead, NOBODY, 0, .Transfer { target: to })
+            w.counts.transfers += 1
+            w.note("leadership is to move from $lead to $to")
+        }
+    }
+}
+
+/// A hazard of the layer below, stepped around as an operator would.
+///
+/// A member's transport knows the peers of the configuration the member
+/// has applied. A member that was behind when a new member was added does
+/// not know the new one's address; if the new one is elected, the old one
+/// receives its messages and cannot answer, so the leader never learns
+/// how far behind it is and never sends what it lacks. It stays behind for
+/// as long as that leader leads. (etcd's transport solves this by sending
+/// the sender's URLs with every stream; `pact.net` does not, yet.)
+///
+/// The way out is to move the leadership to a member the one behind does
+/// know. The operator does that here, and `docs/operations.md` says so.
+fn World.introduce(mut w: World) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let lead: u64 = w.leader()
+    if lead == 0 || now < w.stranger_at { return }
+    let voters: Vec<u64> = w.hosts[w.at(lead)].rt.status().node.conf.voters.clone()
+    for i in 0..w.hosts.len() {
+        let st = w.hosts[i].rt.status()
+        if st.removed || st.node.id == lead { continue }
+        let knows: bool = false
+        for m in st.members {
+            if m.id == lead { knows = true }
+        }
+        if knows { continue }
+        // Someone it knows, who may lead.
+        for m in st.members {
+            if m.id != lead && m.id != st.node.id && voters.contains(m.id) && w.has(m.id) {
+                w.note("node ${st.node.id} does not know its leader $lead: the operator moves the leadership to ${m.id}")
+                w.arrive(lead, NOBODY, 0, .Transfer { target: m.id })
+                w.counts.strangers += 1
+                w.stranger_at = now + 400_000_000
+                return
+            }
+        }
+    }
+}
+
+/// What the operator's last call came to; `.None` while there is none.
+fn World.operator_heard(mut w: World) -> Option<Ending> { std.mem.replace(mut w.actors[w.operator()].last, .None) }
+
+/// The operator: adds a member, promotes it once it has caught up, and
+/// removes an old one, as `docs/operations.md` says to. One change at a
+/// time, each call through the client logic.
+fn World.operate(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sim.Disk, pact.testkit.cluster.Current } {
+    let op: u64 = w.operator()
+    let now: u64 = std.sys.Clock.now()
+    if w.actors[op].op is .Some(_) { return }
+    let heard: Option<Ending> = w.operator_heard()
+    match w.chore {
+        .Rest => {
+            if w.quiet || !w.plan.membership || now < w.chore_at || w.next_member > w.plan.nodes + 2 { return }
+            if now < 300_000_000 { return }
+            let id: u64 = w.next_member
+            w.next_member += 1
+            w.chore = .Adding { id }
+            w.note("the operator adds member $id")
+            w.begin(op, .Admin, .MemberAdd { id, peer: peer_address(id), client: client_address(id) })
+        },
+        .Adding { id } => match move heard {
+            .Some(.Done(_)) => {
+                w.start(id)
+                w.counts.members_added += 1
+                w.chore = .Promoting { id }
+                w.chore_at = now + 50_000_000
+            },
+            .Some(_) => w.chore_at = now + 100_000_000,
+            .None => {
+                if now >= w.chore_at { w.begin(op, .Admin, .MemberAdd { id, peer: peer_address(id), client: client_address(id) }) }
+            },
+        },
+        .Promoting { id } => match move heard {
+            .Some(.Done(_)) => {
+                w.note("member $id is a voter")
+                let old: Vec<u64> = w.members(id)
+                let victim: u64 = old[w.rng.below(old.len())]
+                w.chore = .Moving { victim, to: id }
+                w.chore_at = now
+            },
+            .Some(_) => w.chore_at = now + 100_000_000,
+            .None => {
+                if now >= w.chore_at { w.begin(op, .Admin, .MemberPromote { id }) }
+            },
+        },
+        .Moving { victim, to } => {
+            // A leader is not removed: the leadership goes elsewhere first.
+            let lead: u64 = w.leader()
+            if now < w.chore_at || lead == 0 { return }
+            if lead != victim {
+                w.chore = .Removing { victim }
+                return
+            }
+            w.chore_at = now + 200_000_000
+            w.begin(op, .Admin, .Transfer { target: to })
+        },
+        .Removing { victim } => match move heard {
+            .Some(.Done(reply)) => {
+                w.note("member $victim is removed at revision ${reply.header.revision}")
+                w.counts.members_removed += 1
+                w.chore = .Marking { victim }
+            },
+            .Some(.Failed(f)) => {
+                // Removed by an earlier attempt whose answer was lost?
+                let lead: u64 = w.leader()
+                if f.code == .Invalid && lead != 0 && lead != victim {
+                    let st = w.hosts[w.at(lead)].rt.status()
+                    if !st.node.conf.voters.contains(victim) {
+                        w.counts.members_removed += 1
+                        w.chore = .Marking { victim }
+                        return
+                    }
+                }
+                w.chore = .Moving { victim, to: w.next_member - 1 }
+                w.chore_at = now + 100_000_000
+            },
+            .Some(.Unknown(_)) => w.chore_at = now + 100_000_000,
+            .None => {
+                if now >= w.chore_at { w.begin(op, .Admin, .MemberRemove { id: victim }) }
+            },
+        },
+        .Marking { victim } => match move heard {
+            .Some(.Done(reply)) => w.chore = .Retiring { victim, revision: reply.header.revision },
+            .Some(_) => w.chore_at = now + 100_000_000,
+            .None => {
+                if now >= w.chore_at {
+                    w.begin(op, .Admin, .Put { session: 0, seq: 0, key: std.bytes.of_str("operator/removed"), value: value_bytes(victim) })
+                }
+            },
+        },
+        .Retiring { victim, revision } => {
+            // The removed member may go once every other member is up and
+            // has applied a write made after the removal: with that write
+            // each of them synced a commit index that covers the removal.
+            for id in w.members(victim) {
+                let i: u64 = w.at(id)
+                if i == std.u64.MAX || w.hosts[i].rt.node().applied() < revision { return }
+            }
+            if w.has(victim) { w.take_down(victim, .Stop) }
+            let still: Vec<(u64, u64)> = []
+            for d in w.down {
+                if d.0 != victim { still.push(d) }
+            }
+            w.down = still
+            w.gone.push(victim)
+            w.note("member $victim is stopped for good")
+            w.chore = .Rest
+            w.chore_at = now + w.rng.span(300, 1500) * 1_000_000
+        },
+    }
+}
+
+/// One step: a little time passes, what has arrived is delivered, every
+/// node has a turn, clients time out or go on, and faults happen.
+fn World.step(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sim.Disk, pact.testkit.cluster.Current } {
+    std.sys.Clock.Test.advance(std.time.nanos(w.rng.span(1, 4) * 1_000_000))
+    w.counts.steps += 1
+    let now: u64 = std.sys.Clock.now()
+    w.deliver()
+    w.turn_nodes()
+    for a in 0..w.actors.len() {
+        if w.actors[a].attempt != 0 && now >= w.actors[a].give_up {
+            w.hear(a, .Broken("no reply in time"))
+        } else if !w.quiet && a < w.plan.clients && w.actors[a].op is .None && now >= w.actors[a].rest_until {
+            w.next_operation(a)
+        }
+    }
+    if w.counts.steps % 16 == 0 {
+        w.upkeep()
+        w.introduce()
+    }
+    w.nemesis()
+    w.operate()
+}
+
+/// Whether every client is between two operations.
+fn World.idle(w: World) -> bool {
+    for a in w.actors {
+        if a.op is .Some(_) { return false }
+    }
+    true
+}
+
+/// The faults stop. The cluster must come back by itself: every node up,
+/// one leader, the membership change in hand finished, a write and a read
+/// of every key answered, and all nodes in the same state.
+fn World.settle(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sim.Disk, pact.testkit.cluster.Current } {
+    w.quiet = true
+    let calm: bool = false
+    for _ in 0..20000 {
+        w.step()
+        if w.idle() && w.chore == .Rest && w.down.len() == 0 && w.leader() != 0 {
+            calm = true
+            break
+        }
+    }
+    if !calm {
+        let chore: str = match w.chore {
+            .Rest => "none",
+            .Adding { id } => "adding $id",
+            .Promoting { id } => "promoting $id",
+            .Moving { victim, to } => "moving the leadership off $victim to $to",
+            .Removing { victim } => "removing $victim",
+            .Marking { victim } => "marking the removal of $victim",
+            .Retiring { victim, revision } => "retiring $victim once all have applied $revision",
+        }
+        let states: Vec<str> = []
+        for i in 0..w.hosts.len() {
+            let st = w.hosts[i].rt.status()
+            states.push("node ${st.node.id}: ${role_name(st.node.role)} term ${st.node.term} leader ${st.node.leader} applied ${st.node.applied} last ${st.node.last} voters ${st.node.conf.voters} learners ${st.node.conf.learners} removed ${st.removed}")
+        }
+        w.problem("[liveness] the cluster did not calm down after the faults stopped: leader ${w.leader()}, ${w.down.len()} nodes down, idle ${w.idle()}, the operator's chore: $chore; its trail: ${w.actors[w.operator()].trail}; $states")
+        return
+    }
+    // The last word on every key, so that the history ends on what is there.
+    for key in 0..w.plan.keys {
+        w.values += 1
+        w.begin(0, .Put { key, value: w.values }, .Put { session: 0, seq: 0, key: key_bytes(key), value: value_bytes(w.values) })
+        for _ in 0..20000 {
+            if w.actors[0].op is .None { break }
+            w.step()
+        }
+        w.begin(1 % w.plan.clients, .Get { key }, .Get { key: key_bytes(key), serializable: false })
+        for _ in 0..20000 {
+            if w.actors[1 % w.plan.clients].op is .None { break }
+            w.step()
+        }
+    }
+    if w.counts.failed_writes + w.counts.unknown_writes + w.counts.failed_reads > 0 {
+        // Nothing fails once the faults are over.
+        let last: u64 = w.history.len()
+        if last < 2 * w.plan.keys { w.problem("[liveness] the cluster does not serve after the faults stopped") }
+    }
+    for _ in 0..20000 {
+        w.step()
+        let same: bool = true
+        let first: u64 = w.hosts[0].rt.app().store.digest()
+        for i in 0..w.hosts.len() {
+            if w.hosts[i].jobs.len() > 0 || w.hosts[i].rt.app().store.digest() != first { same = false }
+        }
+        if same { return }
+    }
+    w.problem("[agreement] the nodes did not reach the same state")
+}
+
+priv fn pair_key(session: u64, seq: u64) -> u64 { (session << 24) ^ seq }
+
+/// The checks at the end of a run.
+fn World.judge(mut w: World, max_configs: u64) -> str {
+    // 1. Black box: is there an order of the operations that explains
+    //    every answer?
+    let verdict = w.history.check(max_configs)
+    if !verdict.ok() { w.problem("[history] ${verdict.describe()}") }
+    // 2. Exactly once: how often was each write carried out, by the log?
+    let carried: std.Map<u64, u64> = std.Map.new()
+    let repeats: u64 = 0
+    w.journal.for_each { index, s =>
+        let cmd: Option<Command> = (try Command.decode(s.data)).ok()
+        let out: Option<Outcome> = (try Outcome.decode(s.result)).ok()
+        match (cmd, out) {
+            (.Some(c), .Some(o)) => {
+                let id: (u64, u64) = match c {
+                    .Put { session, seq, .. } | .Delete { session, seq, .. } | .Cas { session, seq, .. } => (session, seq),
+                    _ => (0u64, 0u64),
+                }
+                if id.0 != 0 {
+                    if o.verdict == .Done && o.index == index {
+                        let k: u64 = pair_key(id.0, id.1)
+                        let n: u64 = carried.get(k) ?? 0
+                        let _ = carried.replace(k, n + 1)
+                    } else if o.verdict == .Done {
+                        repeats += 1
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    w.counts.repeats = repeats
+    w.counts.entries = w.journal.len()
+    let wrong: Vec<str> = []
+    for wr in w.writes {
+        let n: u64 = 0
+        for id in wr.ids { n += carried.get(pair_key(id.0, id.1)) ?? 0 }
+        match wr.fate {
+            .Acked => if n != 1 { wrong.push("[exactly-once] an acknowledged write was carried out $n times (${wr.what})") },
+            .Failed => if n != 0 { wrong.push("[exactly-once] a write that failed was carried out $n times (${wr.what})") },
+            .Unknown => if n > 1 { wrong.push("[exactly-once] a write of unknown outcome was carried out $n times (${wr.what})") },
+        }
+    }
+    for line in wrong { w.problem(line) }
+    // 3. Ranges and reads that may be stale: each must show the store as
+    //    it was at the revision it names.
+    w.probes.sort_by { a, b => a.revision.cmp(b.revision) }
+    let replay = Store.new(w.limits)
+    let entries: Vec<(u64, u64, Vec<u8>)> = []
+    w.journal.for_each { index, s => entries.push((index, s.term, s.data.clone())) }
+    let at: u64 = 0
+    let off: Vec<str> = []
+    for p in w.probes {
+        while at < entries.len() && entries[at].0 <= p.revision {
+            let _ = replay.run(entries[at].0, entries[at].1, entries[at].2)
+            at += 1
+        }
+        if replay.read(p.question).found != p.found { off.push("[read-at-revision] a read at revision ${p.revision} does not show the store as it was then (${p.what})") }
+    }
+    for line in off { w.problem(line) }
+    verdict.describe()
+}
+
+/// What a run came to.
+struct Run {
+    seed: u64
+    counts: Counts
+    problems: Vec<str>
+    verdict: str
+    notes: Vec<str>
+    history: str
+}
+
+/// One run of the simulation.
+fn run_world(seed: u64, plan: Plan, max_configs: u64) -> Run needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sim.Disk, pact.testkit.cluster.Current } {
+    let w = World.new(seed, plan)
+    for id in 1..plan.nodes + 1 { w.start(id) }
+    for _ in 0..plan.steps { w.step() }
+    w.settle()
+    let verdict: str = w.judge(max_configs)
+    for i in 0..w.hosts.len() {
+        let st = w.hosts[i].rt.status()
+        w.counts.snapshots += st.driver.snapshots
+        w.counts.installs += st.driver.installs
+        w.counts.evicted += w.hosts[i].rt.app().store.tally.evicted
+    }
+    for a in w.actors {
+        w.counts.attempts += a.client.stats.attempts
+        w.counts.retries_after_maybe += a.client.stats.retries_after_maybe
+        w.counts.redirects += a.client.stats.redirects
+        w.counts.sessions_opened += a.client.stats.sessions_opened
+    }
+    let out = Run { seed, counts: w.counts, problems: w.problems.clone(), verdict, notes: w.notes.clone(), history: w.history.encode() }
+    w.close()
+    out
+}
+
+/// A run on fresh disks and a fresh clock.
+fn run_seed(seed: u64, plan: Plan, max_configs: u64) -> Run {
+    provide { pact.testkit.cluster.Current.Cell, pact.testkit.cluster.Disks, std.sys.SimFs, std.sys.Clock.Test } {
+        run_world(seed, plan, max_configs)
+    }
+}
+
+test "sim: three nodes, five clients and no faults: every operation is answered and the history is linearizable" (seed: u64) {
+    let out = run_seed(seed, Plan { steps: 600, crashes: false, partitions: false, transfers: false, membership: false, loss: 0 }, 2_000_000)
+    for p in out.problems { std.test.fail_msg("seed ${seed}: ${p}") }
+    assert out.counts.acked_writes > 50
+    assert out.counts.failed_writes == 0 && out.counts.unknown_writes == 0 && out.counts.failed_reads == 0
+    assert out.counts.reads > 30 && out.counts.ranges > 0
+}

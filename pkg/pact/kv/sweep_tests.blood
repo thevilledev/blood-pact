@@ -1,0 +1,157 @@
+/// The sweeps: the simulation of `sim_tests.blood` over many seeds, with
+/// every fault switched on.
+///
+/// A run passes if
+///
+/// 1. its history is linearizable: the black-box check of
+///    `pact.kv.check` finds an order of the operations that explains every
+///    answer every client got;
+/// 2. by the log, every acknowledged write was carried out exactly once,
+///    every write that failed not at all, and every write of unknown
+///    outcome at most once;
+/// 3. every range and every read that asked to be served locally shows
+///    the store as it was at the revision it names, and no linearizable
+///    answer comes from a revision older than one already shown;
+/// 4. any two nodes that applied the same index applied the same command
+///    with the same answer, and at the end all nodes hold the same state;
+/// 5. once the faults stop, the cluster serves again by itself.
+namespace pact.kv
+
+/// The seeds of the default sweep, and of the large one after them.
+priv const DEFAULT_SEEDS: u64 = 200
+priv const LARGE_SEEDS: u64 = 20000
+
+/// The checker's budget per history. A history it cannot decide within it
+/// fails the run: undecided is not passed.
+priv const BUDGET: u64 = 20_000_000
+
+/// What a sweep did.
+struct Sweep {
+    runs: u64 = 0
+    counts: Counts = Counts {}
+    /// The seeds that failed, in order, and one line for each.
+    failed: Vec<u64> = []
+    lines: Vec<str> = []
+    /// The history of the first run that failed.
+    first: str = ""
+    first_notes: Vec<str> = []
+}
+
+fn Sweep.failures(s: Sweep) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("${s.failed.len()} of ${s.runs} seeds failed; the first is seed ${s.failed[0]} (run ${s.failed[0] + 1} of the sweep)\n")
+    for l in s.lines { out.push_str("$l\n") }
+    out.to_str()
+}
+
+/// Runs seeds `from .. from + count` and says where it is on stderr, so
+/// that a run that traps can be found again.
+fn sweep(from: u64, count: u64, plan: Plan, stop_at_first: bool) -> Sweep needs { std.sys.Stdio } {
+    let s = Sweep {}
+    for seed in from..from + count {
+        if seed % 8 == 0 { std.sys.Stdio.eprintln("kv sweep at seed $seed; one run: blood test pkg/pact/kv/ -k 'sweep: one run' --seeds $seed:1") }
+        let o = run_seed(seed, plan, BUDGET)
+        s.runs += 1
+        s.counts.add(o.counts)
+        if o.problems.len() > 0 {
+            s.failed.push(seed)
+            if s.lines.len() < 12 {
+                // Which checks failed, and the first complaint in full.
+                let checks: Vec<str> = []
+                for p in o.problems {
+                    let tag: str = p.split("]")[0].clone()
+                    if !checks.contains(tag) { checks.push(tag) }
+                }
+                let which = std.text.Builder.new()
+                for c in checks { which.push_str("$c] ") }
+                s.lines.push("seed $seed: checks failed: ${which.to_str()}; first: ${o.problems[0]}")
+            }
+            if s.failed.len() == 1 {
+                s.first = o.history.clone()
+                s.first_notes = o.notes.clone()
+            }
+            if stop_at_first { break }
+        }
+    }
+    std.sys.Stdio.eprintln("kv sweep: seeds $from..${from + s.runs}: ${s.failed.len()} failed; ${s.counts.line()}")
+    s
+}
+
+/// The faults must really have happened, or the sweep showed nothing.
+fn Sweep.exercised(s: Sweep) -> Vec<str> {
+    let c = s.counts
+    let missing: Vec<str> = []
+    if c.acked_writes == 0 { missing.push("acknowledged writes") }
+    if c.unknown_writes == 0 { missing.push("writes of unknown outcome") }
+    if c.failed_writes == 0 { missing.push("writes that failed") }
+    if c.retries_after_maybe == 0 { missing.push("retries of a write that may have been applied") }
+    if c.repeats == 0 { missing.push("repeated writes answered from the session's record") }
+    if c.redirects == 0 { missing.push("redirects to the leader") }
+    if c.evicted == 0 { missing.push("evicted sessions") }
+    if c.crashes == 0 { missing.push("crashes") }
+    if c.power_cuts_mid_write == 0 { missing.push("power cuts inside a write") }
+    if c.all_down == 0 { missing.push("all nodes down at once") }
+    if c.partitions == 0 { missing.push("partitions") }
+    if c.transfers == 0 { missing.push("leader transfers") }
+    if c.members_added == 0 { missing.push("members added") }
+    if c.members_removed == 0 { missing.push("members removed") }
+    if c.snapshots == 0 { missing.push("snapshots") }
+    if c.installs == 0 { missing.push("snapshots installed from a leader") }
+    if c.ranges == 0 { missing.push("ranges") }
+    if c.stale_reads_checked == 0 { missing.push("serializable reads") }
+    missing
+}
+
+/// One run. This is the test to run one seed with.
+@timeout(ms: 300000)
+test "sweep: one run under the nemesis passes every check" (seed: u64) {
+    let o = run_seed(seed, Plan {}, BUDGET)
+    if o.problems.len() > 0 {
+        let out = std.text.Builder.new()
+        out.push_str("seed ${seed}:\n")
+        for p in o.problems { out.push_str("$p\n") }
+        out.push_str("what happened:\n")
+        for n in o.notes { out.push_str("  $n\n") }
+        std.test.fail_msg(out.to_str())
+    }
+    assert o.counts.acked_writes > 0
+}
+
+/// The gate. It takes a seed only so that `--seeds` does not skip it, and
+/// does all its work at seed 0.
+@timeout(ms: 300000)
+test "sweep: the default sweep is linearizable and exactly-once under every fault" (seed: u64) {
+    if seed != 0 { return }
+    let s = provide { std.sys.Host } { sweep(0, DEFAULT_SEEDS, Plan {}, false) }
+    if s.failed.len() > 0 { std.test.fail_msg(s.failures()) }
+    let missing = s.exercised()
+    if missing.len() > 0 { std.test.fail_msg("the sweep never saw: $missing") }
+}
+
+@tag("slow")
+@timeout(ms: 7200000)
+test "sweep: the large sweep is linearizable and exactly-once under every fault" {
+    let s = provide { std.sys.Host } { sweep(DEFAULT_SEEDS, LARGE_SEEDS, Plan {}, false) }
+    if s.failed.len() > 0 { std.test.fail_msg(s.failures()) }
+    let missing = s.exercised()
+    if missing.len() > 0 { std.test.fail_msg("the sweep never saw: $missing") }
+}
+
+/// For `scripts/planted_kv.sh`: runs seeds in order until one fails and
+/// says which. With a planted bug it must fail; without, it passes.
+@tag("planted")
+@tag("slow")
+@timeout(ms: 3600000)
+test "sweep: seeds in order until the first failure" {
+    let s = provide { std.sys.Host } { sweep(0, 400, Plan {}, true) }
+    if s.failed.len() > 0 { std.test.fail_msg("FIRST FAILURE at seed ${s.failed[0]} after ${s.runs} runs\n${s.failures()}") }
+}
+
+test "sweep: a seed names a run exactly" {
+    for seed in [2u64, 11] {
+        let a = run_seed(seed, Plan { steps: 1200 }, BUDGET)
+        let b = run_seed(seed, Plan { steps: 1200 }, BUDGET)
+        assert a.history == b.history && a.notes == b.notes && a.counts == b.counts
+        assert a.history.len() > 0
+    }
+}
