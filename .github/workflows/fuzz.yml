@@ -1,8 +1,10 @@
-name: nightly
+name: fuzz
 
+# Once a week, to keep the cost down: every run takes blocks of seeds no
+# earlier run has used. It can also be started by hand.
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3 * * 0"
   workflow_dispatch:
 
 permissions:
@@ -15,7 +17,7 @@ env:
   BLOOD_TOOLCHAIN_AUTO: "1"
 
 jobs:
-  # A larger differential run on seeds no earlier run has used: each night
+  # A larger differential run on seeds no earlier run has used: each run
   # takes the next block of 100,000.
   diff:
     runs-on: ubuntu-24.04
@@ -56,7 +58,7 @@ jobs:
           echo "first seed: $first"
           ./interop/diff.sh 100000 "$first"
 
-  # The seeded simulations on seeds no earlier run has used: each night takes
+  # The seeded simulations on seeds no earlier run has used: each run takes
   # the next block. A failure prints the seed and the command that replays it.
   seeds:
     strategy:

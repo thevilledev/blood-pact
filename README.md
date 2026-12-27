@@ -34,7 +34,7 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 | M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | done: the node driver and the simulated cluster ([docs/node.md](docs/node.md)), the transport ([docs/net.md](docs/net.md)), the node runtime ([docs/runtime.md](docs/runtime.md)) |
 | M6 | `pactd` and `pactctl` | linearizability across the sweep; real-process kill test | done: a replicated key-value server with linearizable operations and exactly-once writes, its client, and the evidence ([docs/kv.md](docs/kv.md)); how to run it is in [docs/operations.md](docs/operations.md) |
 | M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | not started |
-| M8 | Hardening and release | 7 clean nightly fuzz runs, then `v0.1.0` | not started |
+| M8 | Hardening and release | 7 clean fuzz runs, then `v0.1.0` | in progress: 2 clean runs so far. The fuzz workflow (`.github/workflows/fuzz.yml`: 100,000 differential scripts, 20,000 simulated clusters, 2,000 seeds of the runtime's scenarios and 20,000 key-value histories, all on seeds no earlier run used) runs once a week, to keep the cost down, so the gate of seven is weeks away |
 
 ## Layout
 
