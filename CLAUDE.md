@@ -1,7 +1,7 @@
 # Working in this repository
 
-Blood Pact is a port of etcd-io/raft v3.7.0 to Blood. The plan, its parts and
-their gates are in `README.md` and `docs/design.md`.
+Blood Pact is a port of etcd-io/raft v3.7.0 to Blood. See `docs/testing.md`
+for test commands and `docs/design.md` for design decisions.
 
 ## Blood
 

@@ -91,7 +91,7 @@ It has no TLS, because `pkg/tls` in 0.0.24 cannot authenticate a client.
 Report: `docs/spikes/verify/REPORT.md`.
 
 - `verify.spec(model).explore`, liveness under weak or strong fairness,
-  `conform`, `refine`, mutation gates (`verify.breaks`, `assert_all_break`),
+  `conform`, `refine`, mutation tests (`verify.breaks`, `assert_all_break`),
   linearizability checking and `ReachTracker` all work on a toy 3-node election.
 - Exploration is exact, in-memory, single-threaded breadth-first search: about
   250,000 to 350,000 states per second in a dev build, 600,000 to 750,000 with
@@ -116,7 +116,7 @@ Consequences for the model checking:
 - The projection from implementation state to model state must canonicalise
   anything the model does not distinguish (message order, for example), or the
   64-states cap is hit.
-- Mutation gates decide whether a bound is large enough: a mutant that
+- Mutation tests decide whether a bound is large enough: a mutant that
   survives at a small bound is rerun at the next size.
 
 ### 4. `proto.gen` and `pkg/kv` from this repository: works; one open risk

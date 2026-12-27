@@ -1,8 +1,7 @@
 # Compatibility with etcd-io/raft v3.7.0
 
-Every claim of compatibility is a row here, with the check that proves it. A
-row is **proven** only when the check runs in CI and passes. The project is
-done when no row is unproven.
+The tables list the checks for each compatibility claim. **Proven** means
+the corresponding check passes in CI.
 
 One row is still unproven: behaviour on a real disk under a real power cut.
 Power cuts are simulated at every write edge of the store and real
