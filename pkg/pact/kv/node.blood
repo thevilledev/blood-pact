@@ -122,6 +122,10 @@ pub fn missing_addresses(members: [MemberInfo], known: [pact.runtime.Member], se
     out
 }
 
+/// Added to a leader's id in `keep`'s memory of what it has logged, to tell
+/// "known by its word" from "not reachable at all".
+priv const STRANGER_UNREACHED: u64 = 1 << 63
+
 /// Looks after the node from beside the loop: writes missing client
 /// addresses when this node leads, and logs what an operator wants to see.
 priv fn keep(cfg: NodeConfig, port: pact.runtime.Port, control: Control, log: Log) needs { std.sys.Clock, std.sys.Stdio } {
@@ -149,13 +153,23 @@ priv fn keep(cfg: NodeConfig, port: pact.runtime.Port, control: Control, log: Lo
             removed = true
             log.warn("this node has been removed from the cluster; it serves nothing more and can be stopped", " applied=${st.node.applied}")
         }
-        // A leader this node has no address for: it hears the leader and
-        // cannot answer. See docs/operations.md, "A member that does not
-        // know its leader".
+        // A leader that was added after the point this node has applied is
+        // not in its book. The leader says where it listens and the runtime
+        // takes it as a peer on its word (docs/runtime.md, "The peer
+        // table"). If it has not, this node hears the leader and cannot
+        // answer: docs/operations.md, "A member that does not know its
+        // leader".
         let lead: u64 = st.node.leader
         if lead != 0 && lead != id && st.leader_address.len() == 0 && !st.removed {
-            if stranger != lead {
+            let reachable: bool = false
+            for p in st.peers {
+                if p.id == lead { reachable = true }
+            }
+            if stranger != lead && reachable {
                 stranger = lead
+                log.info("the leader is not in this node's member table yet; it is answered at the address it gave", " leader=$lead applied=${st.node.applied}")
+            } else if stranger != lead + STRANGER_UNREACHED && !reachable {
+                stranger = lead + STRANGER_UNREACHED
                 log.warn("the leader is a member this node has no address for; it cannot answer it and will stay behind until another member leads", " leader=$lead applied=${st.node.applied}")
             }
         } else {

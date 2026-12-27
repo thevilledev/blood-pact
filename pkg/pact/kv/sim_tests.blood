@@ -204,8 +204,10 @@ struct Counts {
     installs: u64 = 0
     entries: u64 = 0
     lost_parcels: u64 = 0
-    /// Times the operator moved the leadership because a member that was
-    /// behind did not know its leader's address: see [[World.introduce]].
+    /// Times a member that was behind took a node it had no address for as
+    /// a peer on the node's word (`pact.runtime.Stats.peers_met`): without
+    /// that, a member cannot answer a leader that was added after the point
+    /// the member has applied, and stays behind while that leader leads.
     strangers: u64 = 0
 }
 
@@ -279,8 +281,6 @@ linear struct World {
     known: Vec<u64> = []
     /// Nodes that are down, and when each comes back.
     down: Vec<(u64, u64)> = []
-    /// Not before this time does the operator look for a stranger again.
-    stranger_at: u64 = 0
     /// When the partition in force ends; zero if there is none.
     heal_at: u64 = 0
     /// Disks armed to lose power at a write.
@@ -460,6 +460,7 @@ fn World.take_down(mut w: World, id: u64, how: Down) needs { std.sys.Fs, std.sys
         }
         let t = w.net.join(id)
         for p in rt.peers() { pact.net.Transport.remove_peer(t, p.id) }
+        w.counts.strangers += rt.status().stats.peers_met
         let _ = rt.close(port)
         port.close()
         w.net.set_up(id, false)
@@ -957,44 +958,6 @@ fn World.nemesis(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sim.Disk, 
     }
 }
 
-/// A hazard of the layer below, stepped around as an operator would.
-///
-/// A member's transport knows the peers of the configuration the member
-/// has applied. A member that was behind when a new member was added does
-/// not know the new one's address; if the new one is elected, the old one
-/// receives its messages and cannot answer, so the leader never learns
-/// how far behind it is and never sends what it lacks. It stays behind for
-/// as long as that leader leads. (etcd's transport solves this by sending
-/// the sender's URLs with every stream; `pact.net` does not, yet.)
-///
-/// The way out is to move the leadership to a member the one behind does
-/// know. The operator does that here, and `docs/operations.md` says so.
-fn World.introduce(mut w: World) needs { std.sys.Clock } {
-    let now: u64 = std.sys.Clock.now()
-    let lead: u64 = w.leader()
-    if lead == 0 || now < w.stranger_at { return }
-    let voters: Vec<u64> = w.hosts[w.at(lead)].rt.status().node.conf.voters.clone()
-    for i in 0..w.hosts.len() {
-        let st = w.hosts[i].rt.status()
-        if st.removed || st.node.id == lead { continue }
-        let knows: bool = false
-        for m in st.members {
-            if m.id == lead { knows = true }
-        }
-        if knows { continue }
-        // Someone it knows, who may lead.
-        for m in st.members {
-            if m.id != lead && m.id != st.node.id && voters.contains(m.id) && w.has(m.id) {
-                w.note("node ${st.node.id} does not know its leader $lead: the operator moves the leadership to ${m.id}")
-                w.arrive(lead, NOBODY, 0, .Transfer { target: m.id })
-                w.counts.strangers += 1
-                w.stranger_at = now + 400_000_000
-                return
-            }
-        }
-    }
-}
-
 /// What the operator's last call came to; `.None` while there is none.
 fn World.operator_heard(mut w: World) -> Option<Ending> { std.mem.replace(mut w.actors[w.operator()].last, .None) }
 
@@ -1125,7 +1088,6 @@ fn World.step(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.Tes
     }
     if w.counts.steps % 16 == 0 {
         w.upkeep()
-        w.introduce()
     }
     w.nemesis()
     w.operate()
@@ -1287,6 +1249,7 @@ fn run_world(seed: u64, plan: Plan, max_configs: u64) -> Run needs { std.sys.Fs,
         let st = w.hosts[i].rt.status()
         w.counts.snapshots += st.driver.snapshots
         w.counts.installs += st.driver.installs
+        w.counts.strangers += st.stats.peers_met
         w.counts.evicted += w.hosts[i].rt.app().store.tally.evicted
     }
     for a in w.actors {
