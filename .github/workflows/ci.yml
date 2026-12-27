@@ -155,5 +155,20 @@ jobs:
       - name: Fetch packages
         run: blood --frozen pkg fetch || blood pkg fetch
 
-      - name: Slow model-checking runs
-        run: blood test --release --tag slow
+      # One group at a time: each stays under 5 GB, all at once would not
+      # fit on a standard runner.
+      - name: Membership-change model
+        run: blood test --release --tag slow pkg/pact/confmodel/
+
+      - name: Raft model, exploration
+        run: blood test --release --tag slow pkg/pact/model/ -k explore
+
+      - name: Raft model, the core refines it
+        run: blood test --release --tag slow pkg/pact/model/ -k refine
+
+      - name: Raft model, planted bugs are caught
+        run: blood test --release --tag slow pkg/pact/model/ -k mutant
+
+      # Plants bugs in the core, one at a time: the refinement must fail.
+      - name: Core mutants are caught
+        run: scripts/mutants.sh

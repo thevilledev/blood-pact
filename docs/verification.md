@@ -1,9 +1,16 @@
 # Verification: the Raft model and the refinement proof
 
 This document covers the model checking of elections, log replication and
-commit (part of milestone M3). It says what is proved, at which bounds, at
-what cost, and what is not covered. The code is in `pkg/pact/model/`; the
-checker is Blood's `verify` package.
+commit (milestone M3). It says what is proved, at which bounds, at what cost,
+and what is not covered. The code is in `pkg/pact/model/`; the checker is
+Blood's `verify` package.
+
+Membership change (simple changes, joint consensus, changes taking effect on
+apply) has its own model in `pkg/pact/confmodel/`, described in
+[verification-confchange.md](verification-confchange.md). That document also
+records the one hazard model checking found: with etcd's entries-then-HardState
+write order, a crash between the two writes during a membership change can end
+in two leaders in one term. The store must write both in one batch.
 
 There are four kinds of result here.
 
@@ -198,7 +205,7 @@ the refinement alone.
 | `duplicates_forever` | 26,690 | 26,690 | 318,769 | 667,250 | 18 | 3.1 s | 0.6 s |
 | `one_entry_appends` | 87,795 | 87,795 | 386,359 | 4,653,135 | 98 | 10.2 s | 1.7 s |
 | `two_elections_by(1, 1)` | 103,431 | 103,431 | 532,191 | 4,757,826 | 71 | 11.8 s | 2.2 s |
-| `two_elections_by(1, 2)` | 333,891 | 333,891 | 1,688,177 | 26,377,389 | 156 | 55 s | 9.2 s |
+| `two_elections_by(1, 2)` (slow) | 333,891 | 333,891 | 1,688,177 | 26,377,389 | 156 | 55 s | 9.2 s |
 | `two_elections_by(a, b)`, `a` ≠ `b`, the other five (slow) | 333,891 each | 333,891 each | 1,688,177 each | 26,377,389 each | 156 | 55 s each | 10 s each |
 | `two_elections_by(2, 2)`, `(3, 3)` (slow) | 103,431 each | 103,431 each | 532,191 each | 4,757,826 each | 71 | 12 s each | 2.2 s each |
 | `one_entry_appends_with_value` (slow) | 380,247 | 380,247 | 1,908,205 | 30,800,007 | 164 | 64 s | 12 s |
@@ -209,8 +216,8 @@ any nodes, terms up to 2, logs of at most two entries (a leader's empty entry
 and one proposal, or two leaders' empty entries). It is refined as nine
 proofs, one for each ordered pair of nodes that time out. Every run of
 `two_elections` belongs to at least one of the nine, and the core never sees
-the bound, so the nine together prove the whole. Two of them are in the
-default run and seven are slow. Refining `two_elections` in one piece
+the bound, so the nine together prove the whole. One of them is in the
+default run and eight are slow. Refining `two_elections` in one piece
 (2,001,862 states, about 350 million applies) would take roughly twice as
 long as the nine and was not run.
 
@@ -358,7 +365,7 @@ Refinement catches the Figure 8 bug in the core at two elections, where the
 model's invariants need four: the unmutated model never commits the entry,
 so the first early commit is a difference.
 
-Survivors:
+Two mutants are out of this model's reach and pass the refinement:
 
 - `first-vote-overwritten` passes all twelve refinement tests, slow ones
   included. With three voters it is equivalent to the original: a candidate
@@ -370,10 +377,15 @@ Survivors:
   (check-quorum, heartbeats, ticks, snapshots, flow-control limits,
   configuration changes) are out of reach of these proofs.
 
-The script lists these two as known survivors and exits 0 while every other
-mutant is killed. It exits non-zero if any other mutant survives, if a known
-survivor is killed after all (the list would be stale), or if a mutant does
-not apply.
+Neither gets past etcd's own tests, and the script checks that: for a mutant
+listed as a known survivor it plants the bug again and runs the tracker's unit
+tests and the interaction files, which must fail. The first is killed by one
+tracker test, the second by 19 of the 28 interaction files. So each of the 18
+mutants is caught by some gate: 16 by refinement, 2 by etcd's tests.
+
+The script exits 0 only then. It exits non-zero if a mutant survives every
+gate, if a known survivor is killed by the refinement after all (the list
+would be stale), or if a mutant does not apply.
 
 ## What is not covered
 
@@ -409,21 +421,17 @@ times, and the trace of each violation. Add `BLOOD_NO_VERDICT_CACHE=1` to
 time a run that has passed before.
 
 `@tag("slow")` does not exclude a test: a bare `blood test` runs everything.
-The default set needs `--skip-tag slow`.
+CI therefore runs `blood test --skip-tag slow` in its `blood` job, on Linux
+and macOS, and the slow set in a `models` job, in a release build, one group
+after another so that memory stays under 5 GB:
 
-| Set | Tests | Dev | Release | Peak memory |
-| --- | ---: | ---: | ---: | ---: |
-| default (`--skip-tag slow`) | 25 | 2 min 18 s | 40 s | about 1.7 GB; 1.1 GB for the largest test |
-| slow (`--tag slow`) | 12 | about 3 min 30 s on 4 cores (measured: 3 min 3 s for eleven of them; the twelfth is 30 s of test time) | 1 min | 9.4 GB on 4 cores; 4.7 GB for the largest test (measured with `--release`) |
+| Step of the `models` job | Tests | Release, two cores | Peak memory |
+| --- | ---: | ---: | ---: |
+| `blood test --release --tag slow pkg/pact/confmodel/` | 7 | 47 s | 4.2 GB |
+| `blood test --release --tag slow pkg/pact/model/ -k explore` | 5 | 28 s | 5.0 GB |
+| `blood test --release --tag slow pkg/pact/model/ -k refine` | 6 | about 65 s | 0.6 GB |
+| `blood test --release --tag slow pkg/pact/model/ -k mutant` | 2 | 21 s | 4.9 GB |
+| `scripts/mutants.sh` | 18 mutants | 1 min 47 s (dev build, four cores) | under 2 GB |
 
-A bare `blood test` of the whole repository, which is what
-`.github/workflows/ci.yml` runs today, therefore includes the slow set in a
-dev build: 355 tests in 14 min 56 s here, with the memory above. CI should
-run `blood test --skip-tag slow` on every push and
-`blood test --release --tag slow pkg/pact/model/` as a separate job on a
-runner with at least 12 GB of memory.
-
-One test of the default set takes more than 20 s in a dev build:
-`refine: two elections, node 1 then node 2`, 57 s. It is the largest
-refinement that fits in a minute and is kept in the default set for that
-reason.
+All slow tests at once peak at about 9 GB on four cores, which is why they
+are not run in one command.

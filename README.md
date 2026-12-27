@@ -25,7 +25,7 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 | M0 | Bootstrap and spikes | CI green on the skeleton; spike results in `docs/design.md` | done |
 | M1 | Wire format and primitives | etcd's 13 quorum and confchange data files pass byte for byte; Go vectors round-trip | done |
 | M2 | Consensus core | etcd's 28 interaction files pass byte for byte; 10,000 random scripts match the Go oracle | done |
-| M3 | Model checking | models and refinement proved; every planted mutant caught | not started |
+| M3 | Model checking | models and refinement proved; every planted mutant caught | done |
 | M4 | Durable store | power-cut sweep passes on every write edge | not started |
 | M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | not started |
 | M6 | `pactd` and `pactctl` | linearizability across the sweep; real-process kill test | not started |
@@ -38,12 +38,15 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 pkg/pact/          the consensus core (no capabilities, no I/O)
 pkg/pact/pb/       raftpb wire codecs
 pkg/pact/testkit/  port of etcd's interaction test environment
+pkg/pact/model/    message-level Raft model; the core is proved to refine it
+pkg/pact/confmodel/ model of membership change
+scripts/mutants.sh plants bugs in the core; the proofs must fail
 tools/replay/      replays interaction scripts through the core
 testdata/etcd/     etcd's data-driven test files, unmodified (see PROVENANCE.md)
 testdata/oracle/   200 random scripts with etcd's recorded output
 interop/go/        Go harness built on the real etcd raft: wire vectors, script oracle
 interop/diff.sh    differential test against etcd-io/raft
-docs/              design notes and the compatibility ledger
+docs/              design notes, verification results and the compatibility ledger
 ```
 
 ## Building and testing
@@ -53,9 +56,15 @@ Install Blood 0.0.24 with its
 and put `~/.blood/bin` on `PATH`. Then, from the repository root:
 
 ```sh
-blood test                 # all tests
-blood check && blood lint  # finish gate
+blood test --skip-tag slow       # all tests but the large model-checking runs
+blood test --release --tag slow  # those (about 9 GB of memory all at once)
+blood check && blood lint        # finish gate
+scripts/mutants.sh               # 18 bugs planted in the core, each must be caught
 ```
+
+What the model checking proves, and at which bounds, is in
+[docs/verification.md](docs/verification.md) and
+[docs/verification-confchange.md](docs/verification-confchange.md).
 
 The Go harness needs Go 1.26 or newer:
 

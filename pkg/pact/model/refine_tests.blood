@@ -38,7 +38,8 @@ test "refine: two elections, node 1 twice" {
     provide { std.sys.Host } { expect_refined("two_elections_by(1, 1)", two_elections_by(1, 1), 103431) }
 }
 
-// The largest refinement of the default run: about a minute in a dev build.
+// About a minute in a dev build.
+@tag("slow")
 @timeout(ms: 300000)
 test "refine: two elections, node 1 then node 2" {
     provide { std.sys.Host } { expect_refined("two_elections_by(1, 2)", two_elections_by(1, 2), 333891) }

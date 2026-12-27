@@ -11,11 +11,13 @@
 #
 #   KILLED    the tests failed, as they must
 #   SURVIVED  the tests passed with the bug in place
-#   KNOWN     the tests passed, and the mutant is listed as one these bounds
-#             cannot catch (docs/verification.md says why)
+#   KNOWN     the refinement tests passed, the mutant is listed as one these
+#             bounds cannot catch (docs/verification.md says why), and the
+#             tests ported from etcd fail with it in place
 #   BROKEN    the mutant did not apply or did not compile: fix the table
 #
-# The exit status is 0 only if every mutant is KILLED or KNOWN. A mutant
+# The exit status is 0 only if every mutant is KILLED or KNOWN, so no mutant
+# gets past every gate. A mutant
 # listed as a known survivor that is killed after all counts as a failure,
 # so that the list stays true.
 set -u
@@ -73,6 +75,17 @@ run_tests() {
     # In the background, so that a signal reaches this script's trap at once
     # instead of after the tests end.
     blood test pkg/pact/model/ --skip-tag slow -k "$1" --show-output >"$work/out" 2>&1 &
+    child=$!
+    wait "$child"
+    status=$?
+    child=""
+    return "$status"
+}
+
+# run_suite: the tests ported from etcd that cover what the model leaves
+# out (the tracker's unit tests and the interaction files), into $work/out.
+run_suite() {
+    blood test pkg/pact/tracker/ pkg/pact/testkit/ >"$work/out" 2>&1 &
     child=$!
     wait "$child"
     status=$?
@@ -141,8 +154,22 @@ mutant() {
         fi
     elif [ "$status" = 0 ]; then
         if [ "$expect" = known ]; then
-            printf 'KNOWN     %-28s %s | survives, as listed\n' "$name" "$what"
-            known=$((known + 1))
+            # Out of the model's reach. It must still not get past etcd's
+            # own tests: plant it again and run those.
+            cp "$file" "$work/original"
+            mutated=$file
+            sed "$expr" "$work/original" >"$file"
+            run_suite
+            status=$?
+            restore
+            failed=$(summary failed)
+            if [ -n "$failed" ] && [ "$failed" != 0 ] && [ "$(summary refused)" = 0 ]; then
+                printf 'KNOWN     %-28s %s | survives refinement, as listed; killed by %s of etcd'"'"'s tests\n' "$name" "$what" "$failed"
+                known=$((known + 1))
+            else
+                printf 'SURVIVED  %-28s %s | passes refinement and etcd'"'"'s tests (status %s)\n' "$name" "$what" "$status"
+                bad=$((bad + 1))
+            fi
         else
             printf 'SURVIVED  %-28s %s | %s tests passed\n' "$name" "$what" "$executed"
             bad=$((bad + 1))
