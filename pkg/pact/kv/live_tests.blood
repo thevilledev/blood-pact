@@ -883,6 +883,8 @@ priv fn socket_story(base: str) -> Vec<str>
         // And a client of a node that is gone is told so in time.
         match r.call(.Get { key: bytes("k"), serializable: false }) {
             .Failed(f) => expect(mut log, f.code == .Unavailable, "a read at a stopped node: ${f.code}"),
+            // Somebody answered. Who: the port is not this node's any more.
+            .Done(reply) => log.push("a read at a stopped node was answered at $c1: cluster=${reply.header.cluster} member=${reply.header.member} term=${reply.header.term} revision=${reply.header.revision}"),
             other => log.push("a read at a stopped node: ${ending_name(other)}"),
         }
         r.close()
