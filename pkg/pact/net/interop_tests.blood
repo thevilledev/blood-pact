@@ -127,12 +127,16 @@ priv fn interop_run(own: str, go: str) -> Vec<str>
 @timeout(ms: 300000)
 test "interop: this transport and grpc-go exchange a probe, heartbeats, an append at the size limit and a snapshot; grpc-go refuses a wrong cluster and a wrong node" {
     provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let .Some(own) = std.sys.Env.var_non_empty("PACT_INTEROP_LISTEN") else { return }
-        let .Some(go) = std.sys.Env.var_non_empty("PACT_INTEROP_GO") else { return }
-        let wrong: Vec<str> = interop_run(own, go)?
+        // The bytes both sides send as snapshot data: the Go program has
+        // the same formula.
+        assert interop_pattern(4, 1) == [1u8, 132, 7, 138] && interop_pattern(257, 1)[256] == 8
+        let own: str = std.sys.Env.var_non_empty("PACT_INTEROP_LISTEN") ?? ""
+        let go: str = std.sys.Env.var_non_empty("PACT_INTEROP_GO") ?? ""
+        let ran: bool = !own.is_empty() && !go.is_empty()
+        let wrong: Vec<str> = if ran { interop_run(own, go)? } else { [] }
         assert told(wrong) == ""
         // The script's proof that this ran and passed.
-        if std.sys.Env.var_non_empty("PACT_INTEROP_DONE") is .Some(path) {
+        if ran && std.sys.Env.var_non_empty("PACT_INTEROP_DONE") is .Some(path) {
             std.sys.Fs.write(path, std.bytes.of_str("interop: exchanged everything with the Go transport at $go\n"))?
         }
     }

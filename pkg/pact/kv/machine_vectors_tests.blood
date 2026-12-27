@@ -125,7 +125,7 @@ priv fn mv_replay(text: str) -> u64 fails { MvBad } {
                 voters_outgoing: mv_ids(mv_word(parts, "outgoing", at)?, at)?,
                 learners_next: mv_ids(mv_word(parts, "next", at)?, at)?,
             }
-            pact.node.StateMachine.conf_change(mut m, index, term, mv_change(context.clone()), conf)
+            pact.node.StateMachine.conf_change(mut m, index, term, mv_change(context), conf)
             if has_late { pact.node.StateMachine.conf_change(mut late, index, term, mv_change(context), conf) }
         } else if kind == "digest" {
             if parts.len() != 3 { fail MvBad { message: "line $at: digest takes two words" } }
@@ -266,7 +266,7 @@ priv fn mv_corpus() -> str {
         } else if pick < 3 {
             let conf = pact.pb.ConfState { voters: mv_some_ids(mut rng, 5), learners: mv_some_ids(mut rng, 2), voters_outgoing: mv_some_ids(mut rng, 1), learners_next: mv_some_ids(mut rng, 1) }
             let context: Vec<u8> = mv_context(mut rng)
-            pact.node.StateMachine.conf_change(mut m, index, term, mv_change(context.clone()), conf)
+            pact.node.StateMachine.conf_change(mut m, index, term, mv_change(context), conf)
             out.push("conf $index $term ${mv_hex(context)} voters=${mv_list(conf.voters)} learners=${mv_list(conf.learners)} outgoing=${mv_list(conf.voters_outgoing)} next=${mv_list(conf.learners_next)}\n")
         } else {
             let command: Vec<u8> = mv_command(mut rng, sessions, index)

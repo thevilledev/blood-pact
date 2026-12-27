@@ -402,7 +402,7 @@ finish() {
         fail "a node wrote something that is not a log line"
     fi
     leaders=$(cat "$dir"/node*.log | grep -c "became leader at term")
-    numbers="operations=$(echo " $out" | field operations) acked_writes=$(echo " $out" | field acked_writes) unknown=$(echo " $out" | field unknown_writes)"
+    numbers="operations=$(echo " $out" | field operations) acked_writes=$(echo " $out" | field acked_writes) unknown=$(echo " $out" | field unknown_writes) retried=$(echo " $out" | field retries_after_maybe)"
     numbers="$numbers leader_changes=$(( leaders - 1 )) snapshots_blood_to_go=$installs_blood_to_go snapshots_go_to_blood=$installs_go_to_blood kills=$kills"
     numbers="$numbers digest_checks=$(( quiet_checks + 1 )) clean_stops=$clean_stops seconds=$(( $(date +%s) - scenario_started ))"
     results+=("$(printf '%-12s %s' "$name" "$numbers")")
