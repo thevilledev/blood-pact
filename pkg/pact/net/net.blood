@@ -23,6 +23,14 @@ pub enum Event {
     /// The transfer of a snapshot to peer `id` ended: `RawNode.report_snapshot`.
     /// Reported exactly once for every `MsgSnap` given to `send`.
     SnapshotStatus { id: u64, ok: bool },
+    /// A node that is not in this transport's peer table connected and said
+    /// that it is node `id` of this cluster, to be reached at `address`
+    /// (what it was given with `Transport.advertise`). Nothing is done with that here: an owner
+    /// that wants to answer the node calls `add_peer`. Without it, a
+    /// message from a node this side has no address for can be received
+    /// and never answered. Reported when such a node connects, not once
+    /// per message.
+    Introduced { id: u64, address: str },
 }
 
 /// The interface a node driver talks to. Every method returns at once and none
@@ -40,6 +48,12 @@ pub trait Transport {
     /// Changes the address of peer `id`; the link is reopened there. Unknown
     /// peers are added.
     fn update_peer(t: Self, id: u64, address: str);
+    /// Sets this node's own address as its peers are to dial it
+    /// (`host:port`). From then on it is told to every peer this node
+    /// connects to, so that a peer that has no address for this node can
+    /// learn one (`Event.Introduced`). Empty, as at the start: nothing is
+    /// told.
+    fn advertise(t: Self, address: str);
     /// Moves the events that have arrived into `out` and answers how many.
     fn poll(t: Self, mut out: Vec<Event>) -> u64;
 }
@@ -101,6 +115,9 @@ pub struct Stats {
     pub snapshots_rejected: u64 = 0
     /// Probes answered.
     pub probes_served: u64 = 0
+    /// `Event.Introduced` reported: a node without an entry in the peer
+    /// table said who it is and where it listens.
+    pub introduced: u64 = 0
     /// Connections accepted.
     pub accepted: u64 = 0
     /// Connections refused because `Config.max_inbound` were open.

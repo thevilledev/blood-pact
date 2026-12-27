@@ -418,6 +418,75 @@ test "mem: a leader removes itself, steps down, and the others elect" (seed: u64
     }
 }
 
+test "mem: a member that was cut off while a node was added follows that node as its leader, and catches up" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(3)?
+        let lead = m.elect()
+        let _ = m.converge()
+        let tally = Tally {}
+        // One follower hears nothing while node 4 is added, catches up and
+        // takes the lead.
+        let behind = without([1, 2, 3], lead)[seed % 2]
+        let ahead = without([1, 2, 3, 4], behind)
+        for o in ahead { m.net.cut(behind, o) }
+        assert m.change(lead, .AddVoter { id: 4, address: address(4) }) is .Applied { .. }
+        m.start(4, Start.Join { peers: members([1, 2, 3]) })?
+        for c in 1u64..6 { tally.note(c, m.propose(lead, c)) }
+        let _ = m.converge_among(ahead)
+        assert m.call(lead, .Transfer { to: 4 }, 5000) is .Done
+        assert m.elect_among(ahead) == 4
+        for c in 6u64..11 { tally.note(c, m.propose(4, c)) }
+        // Its book ends before node 4: it has no address for its leader.
+        assert m.status(behind).members == members([1, 2, 3])
+        assert peer_ids(m.status(behind).peers) == without([1, 2, 3], behind)
+        m.net.heal_all()
+        // Node 4 says who it is with its first message; the member takes it
+        // as a peer on its word, answers, and is sent what it lacks. Without
+        // that it would hear its leader for ever and never be heard.
+        let _ = m.converge()
+        assert m.leader() == 4
+        m.check([1, 2, 3, 4], tally)
+        let s = m.status(behind)
+        assert s.stats.peers_met == 1
+        // Now the book has the address, and the guest is an ordinary peer.
+        assert s.members == members([1, 2, 3, 4])
+        assert peer_ids(s.peers) == without([1, 2, 3, 4], behind)
+        // Nobody else needed it.
+        for id in ahead { assert m.status(id).stats.peers_met == 0 }
+    }
+}
+
+test "mem: a node the book knows as removed is not taken as a peer on its word" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let m = Mem.new(seed)
+        defer Mem.close(move m)
+        m.boot(4)?
+        let lead = m.elect()
+        let _ = m.converge()
+        let gone = without([1, 2, 3, 4], lead)[seed % 3]
+        let rest = without([1, 2, 3, 4], gone)
+        for o in rest { m.net.cut(gone, o) }
+        assert m.change(lead, .Remove { id: gone }) is .Applied { .. }
+        let _ = m.converge_among(rest)
+        // Long enough for the members to forget the peer.
+        m.run(2000)
+        for id in rest { assert peer_ids(m.status(id).peers) == without(rest, id) }
+        m.net.heal_all()
+        // It still calls, and says where it listens.
+        m.run(3000)
+        let dropped: u64 = 0
+        for id in rest {
+            let s = m.status(id)
+            dropped += s.stats.from_removed
+            assert s.stats.peers_met == 0
+            assert peer_ids(s.peers) == without(rest, id)
+        }
+        assert dropped > 0
+    }
+}
+
 test "mem: a node removed behind a partition is not heard by the members" (seed: u64) {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
         let m = Mem.new(seed)

@@ -828,6 +828,86 @@ test "sim: a snapshot with a bad checksum, a gap or a missing end is refused" (s
     }
 }
 
+/// Sends one probe to node `id` that says the sender listens at `address`.
+priv fn raw_probe_from(id: u64, req: pact.v1.ProbeRequest, address: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let md = grpc.Metadata.new()
+    if (try md.append(FROM_ADDRESS, address)) is .Err(st) { return status_line(st) }
+    let ch = match (try raw_channel(id)) {
+        .Ok(c) => c,
+        .Err(st) => return status_line(st),
+    }
+    let res = try grpc.Channel.unary(mut ch, pact.v1.RAFT_TRANSPORT_PROBE.path, req.encode().view_of(), grpc.CallOptions.default().with_metadata(move md))
+    grpc.Channel.close(move ch)
+    match res {
+        .Ok(_) => "ok",
+        .Err(st) => status_line(st),
+    }
+}
+
+/// The introductions among `events`, as `id@address`.
+priv fn introductions(events: Vec<Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    for ev in events {
+        if ev is .Introduced { id, address } { out.push("${id}@${address}") }
+    }
+    out
+}
+
+test "sim: a node that is not in the peer table says who it is and where it listens, and can then be answered" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_three(seed, { mut _c => () }) { a, b, c =>
+            let log: Vec<str> = []
+            // Node 3 knows nobody. Node 1 tells its address; node 2 does not.
+            Transport.remove_peer(c, 1)
+            Transport.remove_peer(c, 2)
+            Transport.advertise(a, sim_address(1))
+            Transport.send(a, beats(1, 3, 100, 3))
+            Transport.send(b, beats(2, 3, 200, 3))
+            let at_c: Vec<Event> = []
+            expect(mut log, sim_await(c, mut at_c, 2_000) { evs => commits_from(evs, 1).len() == 3 && commits_from(evs, 2).len() == 3 }, "c got ${at_c.len()} events")
+            let met: Vec<str> = introductions(at_c)
+            expect(mut log, met.len() >= 1, "nobody was introduced")
+            for m in met { expect(mut log, m == "1@${sim_address(1)}", "introduced: $m") }
+            // The introduction comes before the node's first message.
+            let first_from_1: u64 = at_c.len()
+            let first_met: u64 = at_c.len()
+            for i in 0..at_c.len() {
+                if at_c[i] is .Introduced { .. } && first_met == at_c.len() { first_met = i }
+                if at_c[i] is .Received { msg } && msg.from() == 1 && first_from_1 == at_c.len() { first_from_1 = i }
+            }
+            expect(mut log, first_met < first_from_1, "introduced at $first_met, first message at $first_from_1")
+            // Until the owner takes the node as a peer, it cannot be answered.
+            Transport.send(c, beats(3, 1, 300, 1))
+            expect(mut log, c.stats().dropped_no_peer == 1, "dropped ${c.stats().dropped_no_peer}")
+            Transport.add_peer(c, 1, sim_address(1))
+            Transport.send(c, beats(3, 1, 400, 2))
+            let at_a: Vec<Event> = []
+            expect(mut log, sim_await(a, mut at_a, 2_000) { evs => commits_from(evs, 3).len() == 2 }, "a got ${commits_from(at_a, 3)}")
+            // A peer in the table is not introduced again.
+            let before: u64 = c.stats().introduced
+            Transport.send(a, beats(1, 3, 500, 2))
+            let more: Vec<Event> = []
+            expect(mut log, sim_await(c, mut more, 2_000) { evs => commits_from(evs, 1).len() == 2 }, "c got ${commits_from(more, 1)}")
+            sim_pass(3_000)
+            let _ = Transport.poll(c, mut more)
+            expect(mut log, introductions(more).len() == 0 && c.stats().introduced == before, "introduced again: ${introductions(more)}")
+            // What is no address is not passed on; nor is the node itself.
+            let p1: str = raw_probe_from(3, pact.v1.ProbeRequest { cluster_id: SIM_CLUSTER, r#from: 7, to: 3 }, "no address")
+            let p2: str = raw_probe_from(3, pact.v1.ProbeRequest { cluster_id: SIM_CLUSTER, r#from: 3, to: 3 }, sim_address(3))
+            let p3: str = raw_probe_from(3, pact.v1.ProbeRequest { cluster_id: SIM_CLUSTER + 1, r#from: 8, to: 3 }, sim_address(1))
+            let p4: str = raw_probe_from(3, pact.v1.ProbeRequest { cluster_id: SIM_CLUSTER, r#from: 9, to: 3 }, "127.0.0.1:999")
+            expect(mut log, p1 == "ok" && p2 == "ok" && p4 == "ok", "probes: $p1, $p2, $p4")
+            expect(mut log, p3 == "Code.FailedPrecondition: cluster id mismatch", "probe from another cluster: $p3")
+            let last: Vec<Event> = []
+            let _ = Transport.poll(c, mut last)
+            expect(mut log, introductions(last) == ["9@127.0.0.1:999"], "after the raw probes: ${introductions(last)}")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
 test "sim: peers are added, removed and re-addressed while running" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
         // Node 2 exists twice: at its first address, and where it "moves" to.

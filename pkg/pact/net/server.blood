@@ -96,6 +96,22 @@ priv fn Service.deliver(h: Service, move msg: pact.pb.Message, snapshot: bool) -
     room
 }
 
+/// A node of this cluster has connected and said where it listens. If the
+/// peer table has no entry for it, the owner is told: it may want to answer.
+priv fn Service.meet(h: Service, from: u64, address: str) {
+    if from == 0 || from == h.id || address.len() == 0 || address.len() > 255 { return }
+    if (try HostPort.parse(address)).is_err() { return }
+    let known: bool = h.core.with { mut c =>
+        let found: bool = false
+        for p in c.peers {
+            if p.id == from { found = true }
+        }
+        if !found { c.stats.introduced += 1 }
+        found
+    }
+    if !known { let _ = h.inbox.try_send(.Introduced { id: from, address: address.clone() }) }
+}
+
 /// Counts a refusal and answers the status that tells the sender why.
 priv fn Service.refuse(h: Service, why: Reject) -> grpc.Status {
     match why {
@@ -224,6 +240,7 @@ impl pact.v1.RaftTransportServer for Service {
             .Err(why) => fail h.refuse(why),
         }
         h.count { mut s => s.probes_served += 1 }
+        h.meet(req.r#from, ctx.metadata().get(FROM_ADDRESS) ?? "")
         .Some(pact.v1.ProbeResponse { cluster_id: h.cluster_id, id: h.id })
     }
 

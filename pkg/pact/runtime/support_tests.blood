@@ -149,6 +149,11 @@ impl pact.net.Transport for Wire {
         pact.net.Transport.update_peer(inner, id, address)
     }
 
+    fn advertise(t: Self, address: str) {
+        let inner = t.net.join(t.id)
+        pact.net.Transport.advertise(inner, address)
+    }
+
     fn poll(t: Self, mut out: Vec<pact.net.Event>) -> u64 {
         let inner = t.net.join(t.id)
         pact.net.Transport.poll(inner, mut out)
@@ -200,6 +205,7 @@ impl pact.net.Transport for Recorder {
     fn add_peer(t: Self, id: u64, address: str) { t.note("add ${id} ${address}") }
     fn remove_peer(t: Self, id: u64) { t.note("remove ${id}") }
     fn update_peer(t: Self, id: u64, address: str) { t.note("update ${id} ${address}") }
+    fn advertise(t: Self, address: str) { let _ = address.len() }
     fn poll(t: Self, mut out: Vec<pact.net.Event>) -> u64 {
         let _ = out.len()
         0

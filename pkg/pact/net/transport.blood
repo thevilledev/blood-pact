@@ -78,6 +78,8 @@ priv struct Core {
     waiting: u64 = 0
     /// Why a link last failed.
     last_error: str = ""
+    /// This node's own address, told to the peers it connects to.
+    advertise: str = ""
 }
 
 /// The transport on Blood's `grpc`. Make one with [[GrpcTransport.new]], bind a
@@ -341,6 +343,10 @@ impl Transport for GrpcTransport {
         t.set_peer(id, address)
     }
 
+    fn advertise(t: Self, address: str) {
+        t.core.with { mut c => c.advertise = address.clone() }
+    }
+
     fn poll(t: Self, mut out: Vec<Event>) -> u64 {
         let before: u64 = out.len()
         let n: u64 = t.inbox.drain(mut out)
@@ -445,11 +451,22 @@ priv fn GrpcTransport.took(t: GrpcTransport, slot: u64, it: Outgoing) -> PeerVie
     }
 }
 
+/// The request header of a probe that carries the sender's own address
+/// (`Transport.advertise`). It is not part of `transport.proto`: a peer that
+/// does not know the header ignores it.
+pub const FROM_ADDRESS: str = "pact-from-address"
+
 /// Asks the peer who it is. Fails unless it is node `peer` of this cluster.
 priv fn GrpcTransport.probe(t: GrpcTransport, mut link: Link)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let req = pact.v1.ProbeRequest { cluster_id: t.cfg.cluster_id, r#from: t.cfg.id, to: link.peer }
     let opts = grpc.CallOptions.default().with_timeout_ms(t.cfg.call_timeout_ms)
+    // Who is asking, and where to find it: the peer may not know.
+    let own: str = t.core.with { mut c => c.advertise.clone() }
+    if own.len() > 0 {
+        let md = grpc.Metadata.new()
+        if (try md.append(FROM_ADDRESS, own)).is_ok() { opts = opts.with_metadata(move md) }
+    }
     let reply = grpc.Channel.unary(mut link.ch, pact.v1.RAFT_TRANSPORT_PROBE.path, req.encode().view_of(), move opts)?
     let resp: pact.v1.ProbeResponse = try {
         pact.v1.ProbeResponse.decode(reply.payload.view_of(), proto.Options.standard())?

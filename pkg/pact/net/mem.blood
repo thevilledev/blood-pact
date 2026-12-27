@@ -13,6 +13,12 @@ priv struct MemNode {
     waiting: u64 = 0
     /// Peers whose outage has been reported and not yet ended.
     down: Vec<u64> = []
+    /// The address this node tells its peers (`Transport.advertise`);
+    /// empty: none.
+    advertise: str = ""
+    /// Nodes outside the peer table that have been reported as
+    /// `Introduced` since this node came up.
+    met: Vec<u64> = []
     stats: Stats = Stats {}
 }
 
@@ -111,6 +117,7 @@ pub fn MemNetwork.set_up(n: MemNetwork, id: u64, up: bool) {
             s.nodes[i].up = up
             if !up {
                 s.nodes[i].inbox = []
+                s.nodes[i].met = []
                 s.nodes[i].waiting = 0
             }
         }
@@ -174,6 +181,13 @@ priv fn mem_send_one(mut s: MemState, from: u64, move msg: pact.pb.Message) {
         }
         return
     }
+    // A sender this node has no entry for says who it is first, as a
+    // connection of the network transport begins with a probe.
+    if !s.nodes[d].peers.contains(from) && !s.nodes[d].met.contains(from) && s.nodes[src].advertise.len() > 0 {
+        s.nodes[d].met.push(from)
+        s.nodes[d].stats.introduced += 1
+        s.nodes[d].inbox.push(.Introduced { id: from, address: s.nodes[src].advertise.clone() })
+    }
     s.nodes[d].inbox.push(.Received { msg })
     s.nodes[d].waiting += 1
     s.nodes[d].stats.received += 1
@@ -208,12 +222,20 @@ impl Transport for MemTransport {
             if s.index(me) is .Some(i) {
                 forget(mut s.nodes[i].peers, id)
                 forget(mut s.nodes[i].down, id)
+                forget(mut s.nodes[i].met, id)
             }
         }
     }
 
     fn update_peer(t: Self, id: u64, address: str) {
         Transport.add_peer(t, id, address)
+    }
+
+    fn advertise(t: Self, address: str) {
+        let me: u64 = t.id
+        t.net.state.with { mut s =>
+            if s.index(me) is .Some(i) { s.nodes[i].advertise = address.clone() }
+        }
     }
 
     fn poll(t: Self, mut out: Vec<Event>) -> u64 {

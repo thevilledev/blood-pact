@@ -171,6 +171,9 @@ pub struct Stats {
     pub peers_added: u64 = 0
     pub peers_updated: u64 = 0
     pub peers_removed: u64 = 0
+    /// Nodes that made themselves known with their address before the
+    /// book had one for them, and were taken into the peer table.
+    pub peers_met: u64 = 0
 }
 
 /// A node as its runtime sees it.
@@ -323,6 +326,15 @@ pub linear struct Runtime<M: Discard + pact.node.StateMachine + Query> {
     priv peers: Vec<Member> = []
     /// Addresses given at start, used until the book names this node.
     priv seeds: Vec<Member> = []
+    /// Nodes that said who they are and where they listen
+    /// (`pact.net.Event.Introduced`) while the book had no address for
+    /// them: peers until the book has. Oldest first, at most `MAX_GUESTS`.
+    priv guests: Vec<Member> = []
+    /// The peer table is to be brought in step although the book has not
+    /// changed.
+    priv resync: bool = false
+    /// The address the transport has been told to advertise.
+    priv advertised: str = ""
     /// Peers the configuration dropped, with the tick at which the
     /// transport is to forget them.
     priv leaving: Vec<(u64, u64)> = []
@@ -503,8 +515,50 @@ priv fn Runtime.on_event<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, 
         },
         .Unreachable { id } => try rt.node.report_unreachable(id),
         .SnapshotStatus { id, ok } => try rt.node.report_snapshot(id, if ok { pact.SnapshotStatus.Finish } else { pact.SnapshotStatus.Failure }),
+        .Introduced { id, address } => {
+            rt.meet(id, address)
+            .Ok(())
+        },
     }
     if done is .Err(e) { rt.died(e) }
+}
+
+/// Whether `members` holds `id` with an address.
+priv fn has_address(members: [Member], id: u64) -> bool {
+    for m in members {
+        if m.id == id && m.address.len() > 0 { return true }
+    }
+    false
+}
+
+/// How many nodes the book does not know can be peers at one time.
+priv const MAX_GUESTS: u64 = 4
+
+/// A node the transport has no entry for says that it is node `id` and
+/// listens at `address`.
+///
+/// A member that is behind does not have in its book the members that
+/// were added after the point it has applied. If one of those leads, this
+/// node hears it and, without an address, cannot answer; the leader then
+/// never learns what this node lacks and never sends it. So the node is
+/// taken as a peer on its word, until the book has an address for it. A
+/// node the book knows as removed is not taken, and what the book says
+/// always wins.
+priv fn Runtime.meet<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, id: u64, address: str) {
+    if id == 0 || id == rt.cfg.id || !valid_address(address) || rt.book().was_removed(id) { return }
+    if has_address(rt.book().members, id) { return }
+    match member_index(rt.guests, id) {
+        .Some(i) => {
+            if rt.guests[i].address == address { return }
+            rt.guests[i].address = address.clone()
+        },
+        .None => {
+            if rt.guests.len() >= MAX_GUESTS { let _ = try rt.guests.remove(0) }
+            rt.guests.push(Member { id, address: address.clone() })
+            rt.stats.peers_met += 1
+        },
+    }
+    rt.resync = true
 }
 
 priv fn member_index(members: [Member], id: u64) -> Option<u64> {
@@ -528,7 +582,22 @@ priv fn Runtime.desired<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Ve
             if s.id != rt.cfg.id && member_index(out, s.id) is .None && !book.was_removed(s.id) { out.push(s.clone()) }
         }
     }
+    for g in rt.guests {
+        if member_index(out, g.id) is .None && !book.was_removed(g.id) { out.push(g.clone()) }
+    }
     out
+}
+
+/// This node's own address, as far as it knows it: the book's, or the one
+/// given at start.
+priv fn Runtime.own_address<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> str {
+    for m in rt.book().members {
+        if m.id == rt.cfg.id && m.address.len() > 0 { return m.address.clone() }
+    }
+    for s in rt.seeds {
+        if s.id == rt.cfg.id { return s.address.clone() }
+    }
+    ""
 }
 
 /// Brings the transport's peer table in step with the book: new peers are
@@ -536,7 +605,21 @@ priv fn Runtime.desired<M: pact.node.StateMachine + Query>(rt: Runtime<M>) -> Ve
 /// leave; dropped ones are forgotten `linger_ticks` later.
 priv fn Runtime.sync_peers<M: pact.node.StateMachine + Query, T: ?Discard + pact.net.Transport>(mut rt: Runtime<M>, t: T) {
     rt.epoch_seen = rt.node.state_machine().epoch
+    rt.resync = false
     rt.removed = rt.book().was_removed(rt.cfg.id)
+    // What this node tells the peers it connects to about itself.
+    let own: str = rt.own_address()
+    if own.len() > 0 && own != rt.advertised {
+        pact.net.Transport.advertise(t, own)
+        rt.advertised = move own
+    }
+    // A guest the book has an address for, or has removed, is a guest no more.
+    let guests: Vec<Member> = []
+    for g in rt.guests {
+        let settled: bool = rt.book().was_removed(g.id) || has_address(rt.book().members, g.id)
+        if !settled { guests.push(g.clone()) }
+    }
+    rt.guests = move guests
     let want: Vec<Member> = rt.desired()
     for m in want {
         match member_index(rt.peers, m.id) {
@@ -886,6 +969,7 @@ pub fn Runtime.turn<M: pact.node.StateMachine + Query, T: ?Discard + pact.net.Tr
     let _ = port.events.drain(mut events)
     if !rt.cfg.pumped { let _ = pact.net.Transport.poll(t, mut events) }
     for ev in move events { rt.on_event(move ev) }
+    if rt.resync { rt.sync_peers(t) }
 
     // 2. The clock. After the messages: a heartbeat that was waiting is
     //    seen before the ticks that would have missed it.

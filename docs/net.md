@@ -17,6 +17,7 @@ pub trait Transport {
     fn add_peer(t: Self, id: u64, address: str);
     fn remove_peer(t: Self, id: u64);
     fn update_peer(t: Self, id: u64, address: str);
+    fn advertise(t: Self, address: str);       // this node's own address, told to peers
     fn poll(t: Self, mut out: Vec<Event>) -> u64;
 }
 
@@ -24,6 +25,7 @@ pub enum Event {
     Received { msg: pact.pb.Message },        // RawNode.step
     Unreachable { id: u64 },                  // RawNode.report_unreachable
     SnapshotStatus { id: u64, ok: bool },     // RawNode.report_snapshot
+    Introduced { id: u64, address: str },     // a node outside the peer table said who it is
 }
 ```
 
@@ -123,6 +125,15 @@ and writes them to the peer's stream.
   dial is followed by a `Probe`: the peer must answer with this cluster's id
   and the expected node id, or the connection is dropped and counted as a
   failed dial.
+- **The probe says who is calling.** Once `advertise(address)` has been
+  called, every probe carries the request header `pact-from-address` with this
+  node's own address. A receiver whose peer table has no entry for the sender
+  reports `Event.Introduced { id, address }` (counted in `Stats.introduced`)
+  and does nothing else: the owner decides whether to `add_peer`. Without
+  this, a node can receive from a peer it has no address for and never answer
+  it (`docs/runtime.md`, "The peer table"). The header is gRPC metadata, not
+  part of `transport.proto`; a receiver that does not know it ignores it, and
+  an address that does not parse as `host:port` is not passed on.
 - **One stream at a time.** Messages go out on one `Stream` call. The call is
   ended in order (the sender half-closes and reads the `StreamAck`) when it is
   `stream_max_age_ms` old, and the next message opens a new one. Renewing the
@@ -266,7 +277,10 @@ rather than offered as security.
 `heal`, `heal_all` and `set_up(id, bool)` make outages; a message to a cut or
 stopped peer is dropped with one `Unreachable` per outage, a full inbox drops
 the newest, and every `MsgSnap` gets its `SnapshotStatus`. Addresses are
-ignored. Messages are moved, not encoded.
+ignored, except that a node that has called `advertise` is introduced
+(`Event.Introduced`) to a receiver that has no entry for it, before its first
+message, as the network transport's probe does. Messages are moved, not
+encoded.
 
 ## Running on the simulator
 
@@ -306,7 +320,7 @@ keep working. The simulator tests use that as a one-way partition.
 ## What is tested
 
 `blood test pkg/pact/net`; `-k sim`, `-k live`, `-k wire`, `-k unit`, `-k mem`
-select the groups. There are 38 tests: 17 on
+select the groups. There are 39 tests: 18 on
 the simulator, 3 live, 4 wire, 10 unit and 4 for the in-process transport.
 All numbers below are from Blood 0.0.24 on Linux x86-64.
 
@@ -329,6 +343,7 @@ simulator and `Config.seed`):
 | full inbox | 10 envelopes into an inbox of 4: the answer says 4 accepted, 6 dropped; polling makes room |
 | wrong cluster, wrong node | such an envelope ends its stream with `FAILED_PRECONDITION`; the probe refuses the same |
 | two misconfigured transports | a node of another cluster, and a node with another id at a peer's address: nothing is sent, one report each |
+| a node outside the peer table | a sender that has called `advertise` is reported as `Introduced`, with its address, before its first message; it cannot be answered until the owner adds it and can afterwards; a sender that has not called it, a peer in the table, the node itself, another cluster's node and an address that is none are not reported |
 | malformed and oversized | garbage, a forged sender and a payload over the limit are refused one by one and the stream goes on; a message far over the limit is refused by gRPC; `send` refuses an oversized message |
 | bad snapshots | wrong checksum, flipped bit, gap, no last chunk, other cluster, over the size limit, not a snapshot: 7 refusals, 1 accepted |
 | peers at run time | unknown peer dropped; added; re-addressed to another listener; removed (the connection closes at both ends); messages queued for a removed peer are not sent to its successor; more peers than slots are refused |

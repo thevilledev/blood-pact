@@ -235,6 +235,21 @@ Until the book names this node itself, the addresses given at start
 (`Start.Join { peers }`) are in the table as well: a node that joins has an
 empty log and must be able to answer the leader that is filling it.
 
+**Guests.** The book follows what a node has *applied*. A member that is
+behind does not have the members that were added after that point, and one of
+those may be its leader: the member hears it and, without an address, cannot
+answer; the leader never learns what the member lacks and never sends it, for
+as long as it leads. So every runtime tells its transport its own address
+(`Transport.advertise`, from the book or, before that, from `Start`), the
+transport says it to the peers it connects to, and the receiving side reports
+a sender that is not in its table (`Event.Introduced { id, address }`). The
+runtime takes such a node as a peer on its word (`Stats.peers_met`): at most
+four at a time, never one the book knows as removed, and only until the book
+has an address for it, which then wins. etcd does the same by sending the
+sender's URLs with every stream. The cluster id must match, as for every
+message; like the rest of the transport this trusts the network
+(`docs/net.md`, "TLS").
+
 ### Changes
 
 | `Change` | Configuration change | Context |
@@ -464,7 +479,7 @@ the queue and messages in the transport.
 `-k "mem:"`, `-k "sim:"` and `-k "live:"`, and two unit tests of the context
 bytes and the address book.
 
-### Deterministic (`mem:`), 25 tests
+### Deterministic (`mem:`), 29 tests
 
 Whole nodes (runtime, driver, core, durable store) on the in-process transport
 (`MemNetwork`), the simulated file system and a test clock. No thread, no
@@ -494,6 +509,7 @@ once, every command answered with a definite "no" is absent, every
 | removed follower; leader removes itself; removed behind a partition | the removed node refuses requests; the others drop it from the peer table after `linger_ticks`; a removed leader steps down; a node that never saw its removal is not heard (`from_removed` counts) |
 | replace in one joint change | add and remove together; the joint configuration is left; the old node is gone from every book |
 | re-address | `Update` reaches every book and every transport (`update_peer`) |
+| a member that does not know its leader; a removed node's word | a follower is cut off while a fourth node is added and made leader; after the cut it has no address for its leader, takes it as a peer on its word (`peers_met` 1) and catches up; with `Runtime.meet` switched off the test fails ("did not converge"). A node the book knows as removed is not taken, whatever it says |
 | the transport is told | a recording transport sees `add`, `update` and, five ticks after the change, `remove`, for exactly the changes made, in order, with the addresses; messages were sent to both new peers |
 | leadership transfer | `Transfer` to a voter is `Done` once it leads; to a non-voter `Invalid`; at a follower `NotLeader` |
 | group commit, and its control | below |
