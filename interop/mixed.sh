@@ -23,6 +23,9 @@
 # What must hold at the end of every scenario:
 #   - the members agree on a leader, have applied the same index and hold
 #     the same state (the digest of `pactctl status --digest`);
+#   - where a Blood follower and a Go follower are left, a Go client asks
+#     both the same 29 questions over the client API and gets the same
+#     answers, refusals and redirects (interop/go/cmd/apicompare);
 #   - the history the workload recorded is linearizable (pactload check);
 #   - every node that was stopped with SIGTERM exited with 0, no process
 #     ended unless this script ended it, and no node logged an error or
@@ -110,18 +113,21 @@ fail() {
 
 # --- programs ---------------------------------------------------------------
 if [ -n "${MIXED_BIN:-}" ]; then
-    for p in pactd pactctl pactload gopactd; do cp "$MIXED_BIN/$p" "$work/bin/$p" || fail "no $p in $MIXED_BIN"; done
+    for p in pactd pactctl pactload gopactd apicompare; do cp "$MIXED_BIN/$p" "$work/bin/$p" || fail "no $p in $MIXED_BIN"; done
 else
-    say "building pactd, pactctl, pactload and gopactd"
+    say "building pactd, pactctl, pactload, gopactd and apicompare"
     for p in pactd pactctl pactload; do
         (cd "$root" && blood build "pact.$p.main" -o "$work/bin/$p") > "$work/log/build-$p.log" 2>&1 || { cat "$work/log/build-$p.log" >&2; fail "cannot build $p"; }
     done
-    (cd "$root/interop/go" && go build -o "$work/bin/gopactd" ./cmd/gopactd) > "$work/log/build-gopactd.log" 2>&1 || { cat "$work/log/build-gopactd.log" >&2; fail "cannot build gopactd"; }
+    for p in gopactd apicompare; do
+        (cd "$root/interop/go" && go build -o "$work/bin/$p" "./cmd/$p") > "$work/log/build-$p.log" 2>&1 || { cat "$work/log/build-$p.log" >&2; fail "cannot build $p"; }
+    done
 fi
 pactd="$work/bin/pactd"
 gopactd="$work/bin/gopactd"
 pactctl="$work/bin/pactctl"
 pactload="$work/bin/pactload"
+apicompare="$work/bin/apicompare"
 
 # --- addresses --------------------------------------------------------------
 # Below the ports the kernel hands to outgoing connections (from 32768 on
@@ -351,6 +357,8 @@ finish() {
     load_pid=""
     [ "$load_status" = 0 ] || { cat "$dir/pactload.err" >&2; fail "the workload ended with status $load_status"; }
     out=$(cat "$dir/pactload.out")
+    # shellcheck disable=SC2086
+    mark compare $members
 
     # The members hold the same state.
     # shellcheck disable=SC2086
@@ -368,6 +376,19 @@ finish() {
     say "$name: $(head -n 1 "$dir/check.txt" | cut -c1-300)"
     [ "$check_status" = 0 ] || wrong="$wrong${wrong:+; }the history is not linearizable (pactload check: exit $check_status; the whole verdict is in $dir/check.txt)"
     [ -z "$wrong" ] || fail "$wrong"
+
+    # A Blood follower and a Go follower, asked the same over the client
+    # API by a Go client, give the same answers.
+    local b="" g=""
+    for i in $members; do
+        [ "$i" = "$lead" ] && continue
+        if [ "${kind[$i]}" = go ]; then g=$i; else b=$i; fi
+    done
+    if [ -n "$b" ] && [ -n "$g" ]; then
+        "$apicompare" --blood "$(client "$b")" --go "$(client "$g")" --key mixed/compare > "$dir/apicompare.txt" 2>&1 \
+            || { cut -c1-600 "$dir/apicompare.txt" >&2; fail "nodes $b (blood) and $g (go) answer the client API differently"; }
+        say "$name: $(tail -n 1 "$dir/apicompare.txt")"
+    fi
 
     # Nobody ended by itself, everybody stops in order, and nobody complained.
     check_alive "the scenario ended"
@@ -598,6 +619,9 @@ scenario_kill() {
 }
 
 # --- the run ----------------------------------------------------------------
+# (In braces, so that the shell has read all of it before it starts: the
+# script can then be edited while it runs.)
+{
 say "seed $seed, work directory $work${sabotage:+, SABOTAGE: $sabotage}"
 for s in $scenarios; do
     case $s in
@@ -612,3 +636,4 @@ done
 echo "mixed: PASS (seed $seed, $(( $(date +%s) - started )) s)"
 for r in "${results[@]}"; do echo "  $r"; done
 exit 0
+}
