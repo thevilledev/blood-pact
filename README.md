@@ -31,7 +31,7 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 | M2 | Consensus core | etcd's 28 interaction files pass byte for byte; 10,000 random scripts match the Go oracle | done |
 | M3 | Model checking | models and refinement proved; every planted mutant caught | done |
 | M4 | Durable store | power-cut sweep passes on every write edge | done |
-| M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | parts 1 to 3 done: the node driver and the simulated cluster ([docs/node.md](docs/node.md)), the transport ([docs/net.md](docs/net.md)), the node runtime ([docs/runtime.md](docs/runtime.md)) |
+| M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | done: the node driver and the simulated cluster ([docs/node.md](docs/node.md)), the transport ([docs/net.md](docs/net.md)), the node runtime ([docs/runtime.md](docs/runtime.md)) |
 | M6 | `pactd` and `pactctl` | linearizability across the sweep; real-process kill test | done: a replicated key-value server with linearizable operations and exactly-once writes, its client, and the evidence ([docs/kv.md](docs/kv.md)); how to run it is in [docs/operations.md](docs/operations.md) |
 | M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | not started |
 | M8 | Hardening and release | 7 clean nightly fuzz runs, then `v0.1.0` | not started |

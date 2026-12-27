@@ -27,7 +27,9 @@ blood check && blood lint           # finish gate, once at the end
 blood pkg lock                      # after changing any deps
 (cd interop/go && go test ./...)    # Go harness
 ./interop/diff.sh 10000             # random scripts: Blood core vs etcd-io/raft
+./scripts/kill_test.sh 5            # real pactd processes, killed under load
 scripts/check_testdata.sh DIR       # vendored test data matches upstream
+scripts/gen_proto.sh check          # generated code matches proto/
 ```
 
 ## Rules
