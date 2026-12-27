@@ -1,0 +1,186 @@
+namespace pact.confmodel
+
+// The model's torn-append counterexample (torn_tests.blood), replayed on the
+// real core: three `pact.RawNode`s driven by hand, nothing goes through the
+// model. interop/go/tornappend runs the same schedule on etcd's Go code.
+//
+// The only thing that is not Raft's doing is one crash. etcd asks the
+// application to write the entries of a `Ready` first and its `HardState`
+// second; node 3 dies between the two, for the `Ready` that brings both the
+// second conf change and the news that the first one is committed.
+
+priv fn real_config(id: u64) -> pact.Config {
+    pact.Config { id, election_tick: 10, heartbeat_tick: 1, max_size_per_msg: pact.NO_LIMIT, max_inflight_msgs: 256 }
+}
+
+/// An empty disk of a member of (1 2 3).
+priv fn empty_disk() -> pact.MemoryStorage {
+    let ms = pact.MemoryStorage.new()
+    let meta = pact.pb.SnapshotMetadata { conf_state: .Some(pact.pb.ConfState { voters: [1, 2, 3] }), index: .Some(0), term: .Some(0) }
+    let restored = try ms.apply_snapshot(pact.pb.Snapshot { metadata: .Some(move meta) })
+    assert restored.is_ok()
+    ms
+}
+
+/// Does what an application does with every `Ready` until there is none:
+/// persist, apply conf changes, advance. The messages go to `sent`.
+///
+/// With `tear_at`, the node crashes while it persists the `Ready` that
+/// holds the entry at that index: the entries are written, the `HardState`
+/// is not, nothing is sent. The answer is then the commit index that was
+/// lost.
+priv fn settle(mut rn: pact.RawNode<pact.MemoryStorage>, mut sent: Vec<pact.pb.Message>, tear_at: u64) -> Option<u64> {
+    let rounds: u64 = 0
+    while rn.has_ready() && rounds < 20 {
+        let rd = rn.ready()
+        for e in rd.entries {
+            if tear_at != 0 && e.index() == tear_at {
+                rn.raft.raft_log.storage.append(rd.entries.view_of())
+                return match rd.hard_state {
+                    .Some(hs) => hs.commit,
+                    .None => .None,
+                }
+            }
+        }
+        if rd.hard_state is .Some(hs) { rn.raft.raft_log.storage.set_hard_state(hs.clone()) }
+        rn.raft.raft_log.storage.append(rd.entries.view_of())
+        for e in rd.committed_entries {
+            let cc = try pact.pb.ConfChangeI.from_entry(e)
+            if cc is .Ok(.Some(c)) {
+                let _ = rn.apply_conf_change(c)
+            }
+        }
+        for m in rd.messages { sent.push(m.clone()) }
+        rn.advance()
+        rounds += 1
+    }
+    .None
+}
+
+/// Hands `rn` the messages addressed to it. A node refuses responses from
+/// peers it has removed; that is not an error here.
+priv fn deliver(mut rn: pact.RawNode<pact.MemoryStorage>, msgs: [pact.pb.Message]) {
+    for m in msgs {
+        if m.to() != rn.raft.id { continue }
+        let stepped = try rn.step(m.clone())
+        if stepped.is_err() { assert !rn.raft.trk.progress.contains(m.from()) }
+    }
+}
+
+priv fn entry_on_disk(rn: pact.RawNode<pact.MemoryStorage>, index: u64) -> pact.pb.Entry {
+    let got = try rn.raft.raft_log.storage.entries(index, index + 1, pact.NO_LIMIT)
+    match got {
+        .Ok(ents) => if ents.len() == 1 { ents[0].clone() } else { pact.pb.Entry {} },
+        .Err(_) => pact.pb.Entry {},
+    }
+}
+
+test "real core: a node that knows its conf change is committed does not campaign" {
+    // What `hup` is there for: with the first conf change committed and not
+    // applied, the node stays a follower.
+    let disk = empty_disk()
+    let (kind, data) = pact.pb.marshal_conf_change(.Some(.V2(joint_auto(0, 6).to_conf_change())))
+    disk.append([
+        pact.pb.Entry { term: .Some(1), index: .Some(1) },
+        pact.pb.Entry { term: .Some(1), index: .Some(2), kind: .Some(kind), data },
+    ])
+    disk.set_hard_state(pact.pb.HardState { term: .Some(1), vote: .Some(1), commit: .Some(2) })
+    let n3 = pact.RawNode.new(real_config(3), move disk)?
+    n3.campaign()?
+    assert n3.raft.state is .Follower && n3.raft.term == 1
+}
+
+test "real core: after a torn append two leaders commit different entries at one index" {
+    let n1 = pact.RawNode.new(real_config(1), empty_disk())?
+    let n2 = pact.RawNode.new(real_config(2), empty_disk())?
+    let n3 = pact.RawNode.new(real_config(3), empty_disk())?
+    let out1: Vec<pact.pb.Message> = []
+    let out2: Vec<pact.pb.Message> = []
+    let out3: Vec<pact.pb.Message> = []
+
+    // Node 1 wins term 1 and everybody holds its empty entry.
+    n1.campaign()?
+    for round in 0..6 {
+        out1.clear()
+        let _ = settle(mut n1, mut out1, 0)
+        deliver(mut n2, out1.view_of())
+        deliver(mut n3, out1.view_of())
+        out2.clear()
+        let _ = settle(mut n2, mut out2, 0)
+        out3.clear()
+        let _ = settle(mut n3, mut out3, 0)
+        deliver(mut n1, out2.view_of())
+        deliver(mut n1, out3.view_of())
+    }
+    assert n1.raft.state is .Leader && n1.raft.term == 1
+    assert n1.raft.raft_log.committed == 1 && n3.raft.raft_log.committed == 1
+
+    // (1 2 3) becomes (1) through a joint configuration that Raft leaves by
+    // itself: the change is entry 2, the leave is entry 3. Node 3 crashes
+    // while it writes the `Ready` that holds entry 3.
+    n1.propose_conf_change(.V2(joint_auto(0, 6).to_conf_change()))?
+    let lost: Option<u64> = .None
+    let crashed = false
+    for round in 0..8 {
+        out1.clear()
+        let _ = settle(mut n1, mut out1, 0)
+        deliver(mut n2, out1.view_of())
+        out2.clear()
+        let _ = settle(mut n2, mut out2, 0)
+        deliver(mut n1, out2.view_of())
+        if crashed { continue }
+        deliver(mut n3, out1.view_of())
+        out3.clear()
+        lost = settle(mut n3, mut out3, 3)
+        if lost is .Some(_) {
+            crashed = true
+        } else {
+            deliver(mut n1, out3.view_of())
+        }
+    }
+    // The `Ready` that was torn said that entry 2, the conf change, is
+    // committed. The disk still says 1.
+    assert crashed && (lost ?? 0) >= 2
+    assert n3.raft.raft_log.storage.hard_state().commit == .Some(1)
+    assert entry_on_disk(n3, 3).kind() is .EntryConfChangeV2
+
+    // Node 1 finished the change with node 2 and is the only voter left. It
+    // is still the leader of term 1, and commits a proposal on its own.
+    assert n1.raft.trk.config.to_str() == "voters=(1)"
+    assert n1.raft.state is .Leader && n1.raft.term == 1
+    n1.propose(.Some(std.bytes.of_str("from node 1")))?
+    out1.clear()
+    let _ = settle(mut n1, mut out1, 0)
+    assert n1.raft.raft_log.committed == 4
+
+    // Node 3 restarts from its disk: three entries, commit index 1, and the
+    // configuration (1 2 3). No conf change lies between applied and
+    // committed, so `hup` lets it campaign.
+    let disk3 = n3.raft.raft_log.storage.clone()
+    n3 = pact.RawNode.new(real_config(3), move disk3)?
+    assert n3.raft.trk.config.to_str() == "voters=(1 2 3)"
+    assert n3.raft.raft_log.committed == 1 && n3.raft.raft_log.last_index() == 3
+    n3.campaign()?
+    assert n3.raft.state is .Candidate && n3.raft.term == 2
+
+    // Node 2 grants the vote: a voter does not look at configurations, and
+    // node 3's log is as long as its own. Node 3 leads term 2 and commits its
+    // empty entry with node 2, a quorum of (1 2 3). Nothing reaches node 1.
+    for round in 0..6 {
+        out3.clear()
+        let _ = settle(mut n3, mut out3, 0)
+        deliver(mut n2, out3.view_of())
+        out2.clear()
+        let _ = settle(mut n2, mut out2, 0)
+        deliver(mut n3, out2.view_of())
+    }
+    assert n3.raft.term == 2 && n3.raft.raft_log.committed == 4
+    assert n1.raft.term == 1 && n1.raft.raft_log.committed == 4
+
+    // Index 4 is committed twice.
+    let mine = entry_on_disk(n1, 4)
+    let theirs = entry_on_disk(n3, 4)
+    assert mine.term() == 1 && mine.data().to_vec() == std.bytes.of_str("from node 1")
+    assert theirs.term() == 2 && theirs.data().len() == 0
+    assert entry_on_disk(n2, 4) == theirs
+}

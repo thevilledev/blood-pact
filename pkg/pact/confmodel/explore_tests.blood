@@ -354,6 +354,7 @@ test "explore: the action filter drops nothing that step accepts" {
         Model.new(Params { max_term: 2, max_log: 3, max_changes: 1, max_normal: 1 }, [remove_node(3), joint_auto(0, 6)]),
         Model.new(Params { nodes: 4, max_term: 2, max_log: 3, max_changes: 2, max_normal: 0, mutant: .NoPendingCheck }, [add_voter(4), add_learner(4), joint_explicit(8, 1), leave_joint()]),
         Model.new(Params { nodes: 4, max_term: 2, max_log: 4, max_changes: 1, max_normal: 0, led: true, campaigners: 3, minimal_votes: true }, [joint_auto(8, 6)]),
+        Model.new(Params { max_term: 2, max_log: 4, max_changes: 2, max_normal: 0, torn_appends: true }, [remove_node(3), remove_node(2)]),
     ]
     for m in ms {
         let sp = verify.spec<Model, State, Action>(m.clone())

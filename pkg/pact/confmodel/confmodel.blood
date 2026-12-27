@@ -89,6 +89,10 @@ pub struct Params {
     /// instead of from the empty cluster.
     pub led: bool = false
     pub mutant: Mutant = .None
+    /// A fault of the storage, not of the rules: a follower may write the
+    /// entries of an append and crash before it writes the commit index that
+    /// came with them, and before it acknowledges (`Action.Torn`).
+    pub torn_appends: bool = false
     /// Also check the auxiliary invariants (`one-pending-change`).
     pub lemmas: bool = false
 }
@@ -340,6 +344,7 @@ pub fn Model.new(p: Params, offered: [Change]) -> Model {
     }
     assert changes.len() <= MAX_KINDS
     assert p.nodes.to_u64() <= MAX_NODES && p.max_log.to_u64() <= MAX_LOG && p.max_term <= MAX_TERM
+    assert p.max_changes <= 15 && p.max_normal <= 15
 
     let v2: Vec<pact.pb.ConfChangeV2> = []
     let wants_leave: Vec<bool> = []

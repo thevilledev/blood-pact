@@ -31,11 +31,19 @@ pub struct State {
     pub elected: [u8; 3]
     /// The nodes that are leader, as a mask.
     pub leaders: u8
-    /// Conf changes proposed by clients so far.
-    pub ncc: u8
-    /// Normal entries proposed by clients so far.
-    pub nnorm: u8
+    /// The nodes whose last append was torn (`Action.Torn`): they hold
+    /// entries their leader has no acknowledgement for.
+    pub torn: u8
+    /// What clients proposed so far: conf changes in the low four bits,
+    /// normal entries in the high four.
+    pub proposed: u8
 }
+
+/// Conf changes proposed by clients so far.
+pub fn State.changes(s: State) -> u8 { s.proposed & 15 }
+
+/// Normal entries proposed by clients so far.
+pub fn State.normals(s: State) -> u8 { s.proposed >> 4 }
 
 /// Hashes the state a word at a time. The derived hash takes one step per
 /// field element, which is most of the cost of exploring in a dev build.
@@ -51,7 +59,7 @@ impl std.Hash for State {
         }
         h = (h ^ (h >> 32) ^ s.chist) * k
         h = (h ^ (h >> 29) ^ s.ahist) * k
-        let rest: u64 = s.cterm.to_u64() | (s.elected[0].to_u64() << 32) | (s.elected[1].to_u64() << 36) | (s.elected[2].to_u64() << 40) | (s.leaders.to_u64() << 44) | (s.ncc.to_u64() << 52) | (s.nnorm.to_u64() << 58)
+        let rest: u64 = s.cterm.to_u64() | (s.elected[0].to_u64() << 32) | (s.elected[1].to_u64() << 36) | (s.elected[2].to_u64() << 40) | (s.leaders.to_u64() << 44) | (s.proposed.to_u64() << 51) | (s.torn.to_u64() << 59)
         h = (h ^ (h >> 32) ^ rest) * k
         h ^ (h >> 31)
     }
@@ -68,6 +76,11 @@ pub enum Action {
     /// index `upto`, carrying the leader's commit index. With nothing new
     /// for `to` it is a heartbeat: only the commit index moves.
     Replicate { from: u8, to: u8, upto: u8 }
+    /// `Replicate` cut short by a crash of `to` (`Params.torn_appends`): the
+    /// entries are on disk, the commit index that came with them is not, and
+    /// no acknowledgement was sent. etcd's storage contract writes entries
+    /// and `HardState` "in order", not atomically.
+    Torn { from: u8, to: u8, upto: u8 }
     /// `AdvanceCommit`: leader `n` commits what a quorum of its own
     /// configuration holds.
     Commit { n: u8 }
@@ -129,8 +142,8 @@ pub fn Model.fresh(_m: Model) -> State {
         config: [0u8; 5]
         elected: [0u8; 3]
         leaders: 0
-        ncc: 0
-        nnorm: 0
+        torn: 0
+        proposed: 0
     }
 }
 
@@ -182,6 +195,7 @@ priv fn observe_term(mut s: State, i: u64, term: u8) {
     if s.term[i] < term {
         s.term[i] = term
         s.vote[i] = 0
+        s.torn = s.torn & ~bit(i)
         step_down(mut s, i)
     }
 }
@@ -191,7 +205,8 @@ pub fn Model.step(m: Model, s: State, a: Action) -> Option<State> {
     match a {
         Action.Elect { n, term, voters } => m.elect(s, n.to_u64(), term, voters),
         Action.Propose { n, kind } => m.propose(s, n.to_u64(), kind),
-        Action.Replicate { from, to, upto } => m.replicate(s, from.to_u64(), to.to_u64(), upto.to_u64()),
+        Action.Replicate { from, to, upto } => m.replicate(s, from.to_u64(), to.to_u64(), upto.to_u64(), false),
+        Action.Torn { from, to, upto } => m.replicate(s, from.to_u64(), to.to_u64(), upto.to_u64(), true),
         Action.Commit { n } => m.commit(s, n.to_u64()),
         Action.Apply { n } => m.apply(s, n.to_u64()),
     }
@@ -269,16 +284,16 @@ priv fn Model.propose(m: Model, s: State, i: u64, kind: u8) -> Option<State> {
     if len >= m.p.max_log.to_u64() { return .None }
     let n: State = s
     if kind == 0 {
-        if s.nnorm >= m.p.max_normal { return .None }
-        n.nnorm += 1
+        if s.normals() >= m.p.max_normal { return .None }
+        n.proposed += 16
     } else {
-        if kind.to_u64() > m.client_kinds || s.ncc >= m.p.max_changes { return .None }
+        if kind.to_u64() > m.client_kinds || s.changes() >= m.p.max_changes { return .None }
         let unchecked = m.p.mutant == .NoPendingCheck || m.p.mutant == .ApplyOnAppend
         if !unchecked && s.pend[i] > s.applied[i] { return .None }
         let wants_leave = m.wants_leave[kind.to_u64() - 1]
         if info.joint != wants_leave { return .None }
         if m.p.validate && m.next_config(c, kind) == BAD_CONFIG { return .None }
-        n.ncc += 1
+        n.proposed += 1
         n.pend[i] = (len + 1).to_u8()
         if m.p.mutant.on_append() { n.config[i] = m.next_config(c, kind) }
     }
@@ -294,9 +309,16 @@ priv fn Model.propose(m: Model, s: State, i: u64, kind: u8) -> Option<State> {
 /// (`handleAppendEntries`, `raftLog.maybeAppend`, `findConflict`). The
 /// previous index is the last one at which the two logs hold the same term,
 /// which is where the leader's probing ends up.
-priv fn Model.replicate(m: Model, s: State, from: u64, to: u64, upto: u64) -> Option<State> {
+///
+/// With `torn` the follower crashes between writing the entries and writing
+/// the `HardState`: it keeps the entries, does not learn the commit index,
+/// and the leader has no acknowledgement until a later append gets through.
+/// Only offered to a follower already in the leader's term, so that the term
+/// is not part of what the crash loses.
+priv fn Model.replicate(m: Model, s: State, from: u64, to: u64, upto: u64, torn: bool) -> Option<State> {
     let nodes = m.p.nodes.to_u64()
     if from >= nodes || to >= nodes || from == to { return .None }
+    if torn && (!m.p.torn_appends || s.term[to] != s.term[from]) { return .None }
     if (s.leaders & bit(from)) == 0 || s.term[to] > s.term[from] { return .None }
     let c = s.config[from]
     if c == BAD_CONFIG || (m.info[c.to_u64()].tracked & bit(to)) == 0 { return .None }
@@ -315,6 +337,7 @@ priv fn Model.replicate(m: Model, s: State, from: u64, to: u64, upto: u64) -> Op
     }
     let n: State = s
     let appended = prev < upto
+    if torn && !appended { return .None }
     if appended {
         // A conflict below the follower's commit index: etcd ignores an
         // append whose previous index is behind the commit index and panics
@@ -323,7 +346,14 @@ priv fn Model.replicate(m: Model, s: State, from: u64, to: u64, upto: u64) -> Op
         n.log[to] = log_prefix(lt, prev) | (sent & ~log_prefix(sent, prev))
     }
     observe_term(mut n, to, s.term[from])
-    if !(appended && m.p.mutant == .AppendWithoutCommit) {
+    if torn {
+        n.torn = n.torn | bit(to)
+    } else if common_prefix(n.log[to], lf) <= upto {
+        // The acknowledgement covers everything the follower shares with
+        // the leader, the entries of a torn append included.
+        n.torn = n.torn & ~bit(to)
+    }
+    if !torn && !(appended && m.p.mutant == .AppendWithoutCommit) {
         let learned = std.num.min(s.commit[from].to_u64(), upto)
         if learned > s.commit[to].to_u64() { n.commit[to] = learned.to_u8() }
     }
@@ -334,7 +364,8 @@ priv fn Model.replicate(m: Model, s: State, from: u64, to: u64, upto: u64) -> Op
 
 /// The largest index a quorum of leader `i`'s configuration holds: the
 /// leader's own log, and the log of every node in the leader's term as far
-/// as it agrees with the leader's. etcd keeps this as `Progress.Match`.
+/// as it agrees with the leader's, unless its last append was torn. etcd
+/// keeps this as `Progress.Match`.
 pub fn Model.quorum_index(m: Model, s: State, i: u64) -> u64 {
     let c = s.config[i]
     if c == BAD_CONFIG { return 0 }
@@ -343,7 +374,7 @@ pub fn Model.quorum_index(m: Model, s: State, i: u64) -> u64 {
     while k > 0 {
         let acks: u8 = bit(i)
         for j in 0..m.p.nodes.to_u64() {
-            if j != i && s.term[j] == s.term[i] && common_prefix(s.log[j], li) >= k { acks = acks | bit(j) }
+            if j != i && s.term[j] == s.term[i] && (s.torn & bit(j)) == 0 && common_prefix(s.log[j], li) >= k { acks = acks | bit(j) }
         }
         if m.quorum(c, acks) { return k }
         k -= 1
@@ -425,8 +456,8 @@ pub fn Model.actions(m: Model, s: State, mut out: Vec<Action>) {
         if (s.leaders & me) != 0 {
             if m.quorum_index(s, i) > s.commit[i].to_u64() { out.push(Action.Commit { n }) }
             if len < max_log && (info.tracked & me) != 0 {
-                if s.nnorm < m.p.max_normal { out.push(Action.Propose { n, kind: 0 }) }
-                if s.ncc < m.p.max_changes {
+                if s.normals() < m.p.max_normal { out.push(Action.Propose { n, kind: 0 }) }
+                if s.changes() < m.p.max_changes {
                     for kind in 1..=m.client_kinds {
                         if info.joint == m.wants_leave[kind - 1] { out.push(Action.Propose { n, kind: kind.to_u8() }) }
                     }
@@ -436,8 +467,12 @@ pub fn Model.actions(m: Model, s: State, mut out: Vec<Action>) {
                 if j == i || s.term[j] > s.term[i] || (info.tracked & bit(j)) == 0 { continue }
                 // Nothing to tell a node in the same term that has the same
                 // log and knows the same commit index.
-                if s.term[j] == s.term[i] && s.log[j] == li && s.commit[j] >= s.commit[i] { continue }
+                let torn = (s.torn & bit(j)) != 0
+                if s.term[j] == s.term[i] && s.log[j] == li && s.commit[j] >= s.commit[i] && !torn { continue }
                 for upto in 1..=len { out.push(Action.Replicate { from: n, to: j.to_u8(), upto: upto.to_u8() }) }
+                if m.p.torn_appends && s.term[j] == s.term[i] {
+                    for upto in 1..=len { out.push(Action.Torn { from: n, to: j.to_u8(), upto: upto.to_u8() }) }
+                }
             }
         }
         if (m.p.campaigners & me) != 0 && (info.promotable & me) != 0 && len < max_log {
@@ -474,7 +509,10 @@ pub fn Model.candidates(m: Model, s: State, mut out: Vec<Action>) {
         out.push(Action.Commit { n })
         for kind in 0..=m.changes.len() { out.push(Action.Propose { n, kind: kind.to_u8() }) }
         for j in 0..nodes {
-            for upto in 0..=MAX_LOG { out.push(Action.Replicate { from: n, to: j.to_u8(), upto: upto.to_u8() }) }
+            for upto in 0..=MAX_LOG {
+                out.push(Action.Replicate { from: n, to: j.to_u8(), upto: upto.to_u8() })
+                out.push(Action.Torn { from: n, to: j.to_u8(), upto: upto.to_u8() })
+            }
         }
         for term in 0..=MAX_TERM {
             for set in 0..sets { out.push(Action.Elect { n, term, voters: set.to_u8() }) }
@@ -598,6 +636,7 @@ pub fn Model.action_str(m: Model, a: Action) -> str {
             }
         },
         Action.Replicate { from, to, upto } => "replicate(${from + 1}->${to + 1} upto $upto)",
+        Action.Torn { from, to, upto } => "torn-append(${from + 1}->${to + 1} upto $upto)",
         Action.Commit { n } => "commit(${n + 1})",
         Action.Apply { n } => "apply(${n + 1})",
     }
