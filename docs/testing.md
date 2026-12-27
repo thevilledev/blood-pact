@@ -1,7 +1,7 @@
 # Testing Blood Pact
 
-Install Blood 0.0.24 with its
-[official installer](https://github.com/anomalyco/blood/blob/v0.0.24/tools/install/install.sh)
+Install Blood 0.0.25 with its
+[official installer](https://github.com/anomalyco/blood/blob/v0.0.25/tools/install/install.sh)
 and put `~/.blood/bin` on `PATH`. Then, from the repository root:
 
 ```sh

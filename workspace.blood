@@ -1,7 +1,7 @@
 /// Blood Pact: an etcd-raft-compatible Raft for Blood.
 Workspace {
     members: ["pkg/**", "apps/*", "tools/*"]
-    toolchain: "0.0.24"
+    toolchain: "0.0.25"
     // What `grpc` (used by `pact.net`) passes on to its own dependencies.
     grants: [
         Grant { via: ["grpc", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

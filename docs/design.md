@@ -1,7 +1,7 @@
 # Design
 
 Blood Pact is a port of [etcd-io/raft](https://github.com/etcd-io/raft) v3.7.0
-(commit `b867cf13f6bc0dae21204302df97bc2355c3af55`) to Blood 0.0.24. This file
+(commit `b867cf13f6bc0dae21204302df97bc2355c3af55`) to Blood (toolchain 0.0.25 now; written and measured on 0.0.24). This file
 records the decisions the code depends on, the results of the first spikes, and
 every place the port departs from the original plan or from the Go source.
 
