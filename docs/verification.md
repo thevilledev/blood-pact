@@ -380,7 +380,7 @@ Two mutants are out of this model's reach and pass the refinement:
 Neither gets past etcd's own tests, and the script checks that: for a mutant
 listed as a known survivor it plants the bug again and runs the tracker's unit
 tests and the interaction files, which must fail. The first is killed by one
-tracker test, the second by 19 of the 28 interaction files. So each of the 18
+tracker test, the second by 15 of the 28 interaction files. So each of the 18
 mutants is caught by some gate: 16 by refinement, 2 by etcd's tests.
 
 The script exits 0 only then. It exits non-zero if a mutant survives every

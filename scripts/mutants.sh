@@ -85,7 +85,7 @@ run_tests() {
 # run_suite: the tests ported from etcd that cover what the model leaves
 # out (the tracker's unit tests and the interaction files), into $work/out.
 run_suite() {
-    blood test pkg/pact/tracker/ pkg/pact/testkit/ >"$work/out" 2>&1 &
+    blood test pkg/pact/tracker/ pkg/pact/testkit/interaction_tests.blood >"$work/out" 2>&1 &
     child=$!
     wait "$child"
     status=$?
