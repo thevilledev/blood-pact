@@ -1,0 +1,165 @@
+/// The checker itself: histories made by hand that it must accept, and
+/// histories it must refuse. Without the second kind a pass of the sweeps
+/// would say nothing.
+namespace pact.kv.check
+
+priv fn done(client: u64, key: u64, invoke: u64, ret: u64, op: Op) -> Event { Event { client, key, invoke, ret: .Some(ret), op } }
+
+priv fn lost(client: u64, key: u64, invoke: u64, op: Op) -> Event { Event { client, key, invoke, ret: .None, op } }
+
+priv fn history(events: [Event]) -> History {
+    let h = History.new()
+    for e in events { h.add(e) }
+    h
+}
+
+priv fn violated(events: [Event]) -> bool { history(events).check(1_000_000) is .Violation { .. } }
+
+priv fn passes(events: [Event]) -> bool { history(events).check(1_000_000) is .Linearizable { .. } }
+
+test "checker: a sequential history and an overlapping one that has an order are linearizable" {
+    assert passes([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        done(1, 0, 3, 4, .Get { value: 10, version: 1 }),
+        done(2, 0, 5, 6, .Put { value: 11, version: 2 }),
+        done(1, 0, 7, 8, .Delete { deleted: true }),
+        done(2, 0, 9, 10, .Get { value: 0, version: 0 }),
+        done(2, 0, 11, 12, .Delete { deleted: false }),
+        done(1, 0, 13, 14, .Cas { expect: 0, value: 12, succeeded: true, version: 1 }),
+        done(1, 0, 15, 16, .Cas { expect: 0, value: 13, succeeded: false, version: 1 }),
+    ])
+    // Two puts overlap; the read after both sees the one that came second
+    // in the only order the versions allow.
+    assert passes([
+        done(1, 0, 1, 10, .Put { value: 10, version: 2 }),
+        done(2, 0, 2, 9, .Put { value: 11, version: 1 }),
+        done(3, 0, 11, 12, .Get { value: 10, version: 2 }),
+    ])
+    // A read that overlaps a write may see either state.
+    assert passes([done(1, 0, 1, 10, .Put { value: 10, version: 1 }), done(2, 0, 2, 3, .Get { value: 0, version: 0 })])
+    assert passes([done(1, 0, 1, 10, .Put { value: 10, version: 1 }), done(2, 0, 2, 3, .Get { value: 10, version: 1 })])
+    // Keys are independent.
+    assert passes([done(1, 0, 1, 2, .Put { value: 10, version: 1 }), done(1, 1, 3, 4, .Get { value: 0, version: 0 })])
+}
+
+test "checker: a stale read is not linearizable" {
+    // The put was acknowledged before the read began; the read missed it.
+    assert violated([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        done(2, 0, 3, 4, .Get { value: 0, version: 0 }),
+    ])
+    // The read saw the first of two acknowledged puts after the second.
+    assert violated([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        done(1, 0, 3, 4, .Put { value: 11, version: 2 }),
+        done(2, 0, 5, 6, .Get { value: 10, version: 1 }),
+    ])
+    // Two reads in a row go back in time.
+    assert violated([
+        done(1, 0, 1, 20, .Put { value: 10, version: 1 }),
+        done(2, 0, 2, 3, .Get { value: 10, version: 1 }),
+        done(2, 0, 4, 5, .Get { value: 0, version: 0 }),
+    ])
+}
+
+test "checker: a write applied twice, a write that was lost and a write that was never made are not linearizable" {
+    // Applied twice: the version jumped by two.
+    assert violated([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        done(2, 0, 3, 4, .Get { value: 10, version: 2 }),
+    ])
+    // Acknowledged and gone.
+    assert violated([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        done(1, 0, 3, 4, .Put { value: 11, version: 2 }),
+        done(2, 0, 5, 6, .Get { value: 10, version: 1 }),
+    ])
+    // A value nobody wrote.
+    assert violated([done(2, 0, 5, 6, .Get { value: 99, version: 1 })])
+    // A delete that says the key was there when it was not.
+    assert violated([done(1, 0, 1, 2, .Delete { deleted: true })])
+    // A compare-and-swap that says it held when it could not have.
+    assert violated([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        done(2, 0, 3, 4, .Cas { expect: 0, value: 11, succeeded: true, version: 1 }),
+    ])
+    // Both of two compare-and-swaps on the same version succeeded.
+    assert violated([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        done(2, 0, 3, 8, .Cas { expect: 1, value: 11, succeeded: true, version: 2 }),
+        done(3, 0, 4, 9, .Cas { expect: 1, value: 12, succeeded: true, version: 2 }),
+    ])
+}
+
+test "checker: an operation without an answer may have happened at any later time, or never, but only once" {
+    let put = lost(1, 0, 1, .PutUnknown { value: 10 })
+    // Never.
+    assert passes([put, done(2, 0, 5, 6, .Get { value: 0, version: 0 })])
+    // At once.
+    assert passes([put, done(2, 0, 5, 6, .Get { value: 10, version: 1 })])
+    // Late: after a read that did not see it.
+    assert passes([put, done(2, 0, 5, 6, .Get { value: 0, version: 0 }), done(2, 0, 7, 8, .Get { value: 10, version: 1 })])
+    // But not before it began.
+    assert violated([done(2, 0, 1, 2, .Get { value: 10, version: 1 }), lost(1, 0, 3, .PutUnknown { value: 10 })])
+    // And not twice.
+    assert violated([put, done(2, 0, 5, 6, .Get { value: 10, version: 2 })])
+    assert violated([
+        put,
+        done(2, 0, 5, 6, .Get { value: 10, version: 1 }),
+        done(2, 0, 7, 8, .Put { value: 11, version: 2 }),
+        done(2, 0, 9, 10, .Get { value: 10, version: 3 }),
+    ])
+    // An unknown delete and an unknown compare-and-swap likewise.
+    assert passes([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        lost(3, 0, 3, .DeleteUnknown),
+        done(2, 0, 4, 5, .Get { value: 10, version: 1 }),
+        done(2, 0, 6, 7, .Get { value: 0, version: 0 }),
+    ])
+    assert passes([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        lost(3, 0, 3, .CasUnknown { expect: 1, value: 11 }),
+        done(2, 0, 6, 7, .Get { value: 11, version: 2 }),
+    ])
+    assert violated([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        lost(3, 0, 3, .CasUnknown { expect: 5, value: 11 }),
+        done(2, 0, 6, 7, .Get { value: 11, version: 2 }),
+    ])
+}
+
+test "checker: a history that is not one is refused as malformed, and a search out of budget decides nothing" {
+    assert history([done(1, 0, 5, 5, .Get { value: 0, version: 0 })]).check(1000) is .Malformed { .. }
+    assert history([done(1, 0, 1, 5, .Get { value: 0, version: 0 }), done(1, 0, 3, 8, .Get { value: 0, version: 0 })]).check(1000) is .Malformed { .. }
+    assert history([lost(1, 0, 1, .PutUnknown { value: 1 }), done(1, 0, 3, 8, .Get { value: 0, version: 0 })]).check(1000) is .Malformed { .. }
+    assert history([done(1, 0, 1, 2, .PutUnknown { value: 1 })]).check(1000) is .Malformed { .. }
+    assert history([lost(1, 0, 1, .Put { value: 1, version: 1 })]).check(1000) is .Malformed { .. }
+    // Eight overlapping puts and no budget to speak of.
+    let h = History.new()
+    for i in 0u64..8 { h.add(done(i, 0, 1 + i, 100 + i, .Put { value: 10 + i, version: 8 - i })) }
+    assert h.check(4) is .Undecided { .. }
+    assert h.check(1_000_000) is .Linearizable { .. }
+    // The empty history is linearizable.
+    assert History.new().check(10).ok()
+}
+
+test "checker: a history survives being written down and read back" {
+    let h = history([
+        done(1, 0, 1, 2, .Put { value: 10, version: 1 }),
+        lost(2, 3, 3, .PutUnknown { value: 11 }),
+        done(3, 0, 4, 5, .Get { value: 10, version: 1 }),
+        done(3, 0, 6, 7, .Delete { deleted: true }),
+        lost(4, 0, 8, .DeleteUnknown),
+        done(5, 0, 9, 10, .Cas { expect: 0, value: 12, succeeded: true, version: 1 }),
+        lost(6, 0, 11, .CasUnknown { expect: 1, value: 13 }),
+        lost(7, 0, 12, .Get { value: 0, version: 0 }),
+    ])
+    let text = h.encode()
+    let back = (try History.decode("# a comment\n\n${text}")).ok().get()?
+    assert back.events == h.events
+    assert back.unknown() == 4
+    assert back.check(100_000).ok()
+    assert (try History.decode("1 0 1 2 put 10 1 0\n")) is .Err(_)
+    assert (try History.decode("1 0 1 2 frob 10 1 0 0\n")) is .Err(_)
+    assert (try History.decode("1 0 x 2 put 10 1 0 0\n")) is .Err(_)
+}

@@ -1,0 +1,280 @@
+/// What the clients of a key-value store saw, and whether that can be
+/// explained by a store that does one operation at a time.
+///
+/// The check is black-box: it uses nothing but the operations, the time
+/// each began and ended, and the replies. The search for an order is
+/// `verify`'s linearizability checker (Wing and Gong's search with Lowe's
+/// memo of visited configurations), per key.
+namespace pact.kv.check
+
+/// One operation on one key, with its answer. Keys and values are numbers:
+/// the workloads write values that are never written twice, so that every
+/// write can be told from every other.
+///
+/// A value of zero means "no value": a get that found nothing. A version
+/// of zero is the version of a key that does not exist.
+@derive(Eq, Ord, Hash, Copy, Show)
+pub enum Op {
+    /// A put of `value`; the store said the key's version became `version`.
+    Put { value: u64, version: u64 }
+    /// A put whose answer never came.
+    PutUnknown { value: u64 }
+    /// A get that returned `value` at `version`.
+    Get { value: u64, version: u64 }
+    /// A delete; `deleted` is whether the store said the key was there.
+    Delete { deleted: bool }
+    DeleteUnknown
+    /// "Put `value` if the key's version is `expect`": whether the store
+    /// said the comparison held, and the key's version afterwards.
+    Cas { expect: u64, value: u64, succeeded: bool, version: u64 }
+    CasUnknown { expect: u64, value: u64 }
+}
+
+/// Whether the operation is one whose answer is not known.
+pub fn Op.unknown(o: Op) -> bool { o is .PutUnknown { .. } || o is .DeleteUnknown || o is .CasUnknown { .. } }
+
+/// Whether the operation can change the key.
+pub fn Op.writes(o: Op) -> bool { !(o is .Get { .. }) }
+
+/// One key of the model: its value and version; both zero if it is absent.
+@derive(Eq, Hash, Copy, Show)
+pub struct Cell {
+    pub value: u64 = 0
+    pub version: u64 = 0
+}
+
+/// The store, one key of it: a register with a version that counts the
+/// writes since the key was created.
+@derive(Copy)
+pub struct Register {}
+
+impl verify.Model<Cell, Op> for Register {
+    fn init(_m: Self, mut out: Vec<Cell>) { out.push(Cell {}) }
+
+    fn actions(_m: Self, s: Cell, mut out: Vec<Op>) {
+        out.push(Op.Get { value: s.value, version: s.version })
+        out.push(Op.Delete { deleted: s.version != 0 })
+    }
+
+    fn step(_m: Self, s: Cell, a: Op) -> Option<Cell> {
+        match (a) {
+            Op.Put { value, version } => if version == s.version + 1 { Option.Some(Cell { value, version }) } else { Option<Cell>.None },
+            Op.PutUnknown { value } => Option.Some(Cell { value, version: s.version + 1 }),
+            Op.Get { value, version } => if value == s.value && version == s.version { Option.Some(s) } else { Option<Cell>.None },
+            Op.Delete { deleted } => if deleted == (s.version != 0) { Option.Some(Cell {}) } else { Option<Cell>.None },
+            Op.DeleteUnknown => Option.Some(Cell {}),
+            Op.Cas { expect, value, succeeded, version } => {
+                if succeeded != (s.version == expect) { return Option<Cell>.None }
+                if !succeeded { return if version == s.version { Option.Some(s) } else { Option<Cell>.None } }
+                if version == s.version + 1 { Option.Some(Cell { value, version }) } else { Option<Cell>.None }
+            },
+            Op.CasUnknown { expect, value } => if s.version == expect { Option.Some(Cell { value, version: s.version + 1 }) } else { Option.Some(s) },
+        }
+    }
+}
+
+impl verify.Named<Op> for Register {
+    fn action_name(_m: Self, a: Op) -> str {
+        match (a) {
+            Op.Put { value, version } => "put ${value} -> v${version}",
+            Op.PutUnknown { value } => "put ${value} -> ?",
+            Op.Get { value, version } => "get -> ${value} v${version}",
+            Op.Delete { deleted } => "delete -> ${deleted}",
+            Op.DeleteUnknown => "delete -> ?",
+            Op.Cas { expect, value, succeeded, version } => "cas v${expect} ${value} -> ${succeeded} v${version}",
+            Op.CasUnknown { expect, value } => "cas v${expect} ${value} -> ?",
+        }
+    }
+}
+
+/// One operation as a client saw it.
+@derive(Copy, Eq, Show)
+pub struct Event {
+    /// Who made it. One client makes one operation at a time, and a client
+    /// that got no answer is never heard of again: whoever goes on in its
+    /// place has another number.
+    pub client: u64
+    pub key: u64
+    /// When it began and when its answer came, on one clock for all
+    /// clients. No answer: the operation may take effect at any time after
+    /// it began, or never.
+    pub invoke: u64
+    pub ret: Option<u64>
+    pub op: Op
+}
+
+/// A history: the operations of all clients.
+pub struct History {
+    pub events: Vec<Event> = []
+}
+
+pub fn History.new() -> History { History {} }
+
+pub fn History.len(h: History) -> u64 { h.events.len() }
+
+pub fn History.add(mut h: History, e: Event) { h.events.push(e) }
+
+/// How many operations have no answer.
+pub fn History.unknown(h: History) -> u64 {
+    let n: u64 = 0
+    for e in h.events {
+        if e.ret is .None { n += 1 }
+    }
+    n
+}
+
+/// What the check of a history said.
+pub enum Verdict {
+    /// There is an order of the operations, consistent with the times, in
+    /// which a one-at-a-time store gives every answer that was seen. The
+    /// search was complete: `configs` configurations over `keys` keys.
+    Linearizable { calls: u64, configs: u64, keys: u64 }
+    /// There is no such order. `detail` shows the operations that cannot
+    /// be explained.
+    Violation { detail: str }
+    /// The search gave up: nothing is known. `detail` says why.
+    Undecided { detail: str }
+    /// The history itself is not one: an answer before its question, a
+    /// client with two operations at once.
+    Malformed { detail: str }
+}
+
+pub fn Verdict.ok(v: Verdict) -> bool { v is .Linearizable { .. } }
+
+pub fn Verdict.describe(v: Verdict) -> str {
+    match v {
+        .Linearizable { calls, configs, keys } => "linearizable: $calls operations on $keys keys, $configs configurations searched",
+        .Violation { detail } => "NOT linearizable\n$detail",
+        .Undecided { detail } => "undecided: $detail",
+        .Malformed { detail } => "malformed history: $detail",
+    }
+}
+
+/// The history's own rules: every answer after its question, an unknown
+/// answer only for an operation of the unknown kind and the other way
+/// round, and no client with two operations at once or with one after an
+/// operation that got no answer.
+pub fn History.malformed(h: History) -> Option<str> {
+    let busy: std.Map<u64, u64> = std.Map.new()
+    let sorted: Vec<Event> = h.events.clone()
+    sorted.sort_by { a, b => a.invoke.cmp(b.invoke) }
+    for e in sorted {
+        match e.ret {
+            .Some(t) => {
+                if t <= e.invoke { return .Some("an operation of client ${e.client} on key ${e.key} ends at $t, not after it began at ${e.invoke}") }
+                if e.op.unknown() { return .Some("an operation of client ${e.client} on key ${e.key} has a time of return and no answer") }
+            },
+            .None => {
+                if !e.op.unknown() && e.op.writes() { return .Some("a write of client ${e.client} on key ${e.key} has an answer and no time of return") }
+            },
+        }
+        let until: u64 = busy.get(e.client) ?? 0
+        if until >= e.invoke { return .Some("client ${e.client} begins an operation at ${e.invoke}, before its last one is over") }
+        let _ = busy.replace(e.client, e.ret ?? std.u64.MAX)
+    }
+    .None
+}
+
+/// Checks the history. `max_configs` bounds the search: beyond it the
+/// verdict is `Undecided`, never a pass.
+pub fn History.check(h: History, max_configs: u64) -> Verdict {
+    match h.malformed() {
+        .Some(why) => return .Malformed { detail: why },
+        .None => (),
+    }
+    let calls: Vec<verify.Call<Op>> = []
+    for e in h.events {
+        match e.ret {
+            .Some(t) => calls.push(verify.Call.completed(e.client.to_u16(), e.invoke, t, e.key, e.op)),
+            .None => {
+                // A read without an answer told nobody anything.
+                if e.op.writes() { calls.push(verify.Call.indeterminate(e.client.to_u16(), e.invoke, e.key, e.op)) }
+            },
+        }
+    }
+    let sp = verify.spec<Register, Cell, Op>(Register {})
+    match sp.try_linearizable(move calls, verify.LinearOptions { max_configs, shrink_replays: 64, name: "pact.kv" }) {
+        .Proved { stats } => match stats {
+            .Linear { calls, configs, keys } => .Linearizable { calls, configs, keys: keys.to_u64() },
+            _ => .Undecided { detail: "the checker answered with statistics of another kind" },
+        },
+        .Violated { detail, .. } => .Violation { detail },
+        .Unknown { detail, .. } => .Undecided { detail },
+        .Bounded { .. } => .Undecided { detail: "the search stopped at a bound" },
+        .Sampled { .. } => .Undecided { detail: "the checker replayed a sample instead of searching" },
+    }
+}
+
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// The history as text, one operation per line:
+/// `client key invoke return kind a b c d`, where `return` is `-` for an
+/// operation without an answer and the four numbers are the operation's
+/// fields, zero where it has none.
+pub fn History.encode(h: History) -> str {
+    let out = std.text.Builder.new()
+    for e in h.events {
+        let ret: str = match e.ret {
+            .Some(t) => "$t",
+            .None => "-",
+        }
+        let rest: str = match e.op {
+            .Put { value, version } => "put $value $version 0 0",
+            .PutUnknown { value } => "put? $value 0 0 0",
+            .Get { value, version } => "get $value $version 0 0",
+            .Delete { deleted } => "del ${bit(deleted)} 0 0 0",
+            .DeleteUnknown => "del? 0 0 0 0",
+            .Cas { expect, value, succeeded, version } => "cas $expect $value ${bit(succeeded)} $version",
+            .CasUnknown { expect, value } => "cas? $expect $value 0 0",
+        }
+        out.push_str("${e.client} ${e.key} ${e.invoke} $ret $rest\n")
+    }
+    out.to_str()
+}
+
+/// A line that is not an operation.
+pub struct BadLine {
+    pub line: u64
+}
+
+priv fn number(word: str, line: u64) -> u64 fails { BadLine } {
+    try { std.text.parse_u64(word)? } catch { _ => fail BadLine { line } }
+}
+
+/// Reads [[History.encode]]'s text. Empty lines and lines that begin with
+/// `#` are skipped.
+pub fn History.decode(text: str) -> History fails { BadLine } {
+    let h = History.new()
+    let line: u64 = 0
+    for raw in text.split("\n") {
+        line += 1
+        let l: str = raw.trim()
+        if l.len() == 0 || l.starts_with("#") { continue }
+        let w: Vec<str> = l.split(" ")
+        if w.len() != 9 { fail BadLine { line } }
+        let ret: Option<u64> = if w[3] == "-" { .None } else { .Some(number(w[3], line)?) }
+        let a: u64 = number(w[5], line)?
+        let b: u64 = number(w[6], line)?
+        let c: u64 = number(w[7], line)?
+        let d: u64 = number(w[8], line)?
+        let op: Op = if w[4] == "put" {
+            Op.Put { value: a, version: b }
+        } else if w[4] == "put?" {
+            Op.PutUnknown { value: a }
+        } else if w[4] == "get" {
+            Op.Get { value: a, version: b }
+        } else if w[4] == "del" {
+            Op.Delete { deleted: a != 0 }
+        } else if w[4] == "del?" {
+            Op.DeleteUnknown
+        } else if w[4] == "cas" {
+            Op.Cas { expect: a, value: b, succeeded: c != 0, version: d }
+        } else if w[4] == "cas?" {
+            Op.CasUnknown { expect: a, value: b }
+        } else {
+            fail BadLine { line }
+        }
+        h.add(Event { client: number(w[0], line)?, key: number(w[1], line)?, invoke: number(w[2], line)?, ret, op })
+    }
+    h
+}
