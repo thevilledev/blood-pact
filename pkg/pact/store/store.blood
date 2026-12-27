@@ -1,0 +1,595 @@
+/// The durable store: the write side an application needs, on `kv`.
+///
+/// One `kv` database per node holds the log, the hard state and the snapshot
+/// metadata (see `keys.blood`); snapshot data lives in its own files. Every
+/// change is one atomic `kv` batch, synced before the call returns:
+///
+/// - `save` writes the entries, the `HardState` and the snapshot of one
+///   `Ready` together. They are never written apart: a node that restarts
+///   with the entries of a `Ready` but not its commit index can split the
+///   cluster (`docs/verification-confchange.md`, "Torn appends").
+/// - `create_snapshot` and `compact` are `MemoryStorage`'s, made durable.
+///
+/// Snapshot data file protocol: the file is written and synced under a new
+/// number first, then the batch that names it is committed, then the file it
+/// replaces is removed. A crash can leave a file no batch names (removed at
+/// the next open) but never a name without its file.
+namespace pact.store
+
+/// Which part of a store's files is not what the store wrote.
+@derive(Copy, Eq, Show)
+pub enum Damage {
+    /// `kv` refused its own files.
+    Kv
+    Meta
+    HardState
+    Snapshot
+    /// The snapshot data file is missing, or not the bytes that were saved.
+    SnapshotFile
+    /// The entries are not the contiguous run the meta record describes.
+    Entries
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// What `MemoryStorage` answers for the same call.
+    Storage(pact.StorageError)
+    /// A call `MemoryStorage` panics on: an append that leaves a gap, a
+    /// snapshot or a compaction past the last index. Nothing was written.
+    OutOfBound
+    /// The append would hold more than `Options.max_log_bytes` in memory.
+    /// Nothing was written; compact and try again.
+    LogFull
+    /// A file operation outside `kv` failed.
+    Io
+    /// `kv` failed.
+    Kv(kv.Error)
+    /// The files are not a store this code wrote. Nothing was changed.
+    Corrupt(Damage)
+    /// Another handle has the directory open.
+    Locked
+    /// An earlier write failed, so what is durable is not known: the write
+    /// may or may not survive. The store refuses everything until it is
+    /// closed and opened again.
+    Failed
+    /// The `Mirror` is not the one this store handed out, or it missed a
+    /// write.
+    Mismatch
+}
+
+/// The error `MemoryStorage` would give, if this is one.
+pub fn Error.storage(e: Error) -> Option<pact.StorageError> {
+    match e {
+        .Storage(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+priv fn from_kv(e: kv.Error) -> Error {
+    match e {
+        .Corrupt => .Corrupt(.Kv),
+        .Locked => .Locked,
+        _ => .Kv(e),
+    }
+}
+
+@derive(Copy)
+pub struct Options {
+    /// The `kv` engine's settings. Every batch is `Stable` whatever
+    /// `durability` says here. Blob files are off by default: entries are
+    /// deleted soon after they are written, and inline values are reclaimed
+    /// by `kv`'s own compaction with no separate collection pass.
+    pub kv: kv.Config = kv.Config { blob_threshold: 0 }
+    /// Cut a holed, unacknowledged final WAL frame at open (`repair.blood`).
+    /// Off only in tests that show what happens without it.
+    pub repair_wal_tail: bool = true
+    /// Refuse an append that would leave more than this many encoded entry
+    /// bytes in the mirror. Zero: no limit.
+    pub max_log_bytes: u64 = 0
+}
+
+/// The durable store of one node. Linear: end with `close` or `close_quiet`.
+pub linear struct Store {
+    priv db: kv.KvDb
+    priv dir: str
+    priv options: Options
+    priv id: u64
+    priv version: u64 = 0
+    priv failed: bool = false
+    priv meta: Meta
+    /// A hard state the mirror has and the disk does not: only its commit
+    /// index differs from the durable one. Written with the next batch.
+    priv deferred: Option<pact.pb.HardState> = .None
+    priv repaired_bytes: u64 = 0
+}
+
+priv fn kv_dir(dir: str) -> str { std.path.join(dir, "db") }
+
+priv fn snap_dir(dir: str) -> str { std.path.join(dir, "snap") }
+
+priv fn snap_name(seq: u64) -> str { "snap-${std.text.fmt_hex_u64(seq, 16)}.data" }
+
+/// The file holding the data of snapshot file number `seq`.
+pub fn snap_path(dir: str, seq: u64) -> str { std.path.join(snap_dir(dir), snap_name(seq)) }
+
+/// What the store decodes was written by the store, under `kv`'s checksums:
+/// the limits are `kv`'s, not the wire's.
+priv fn decode_options() -> proto.Options {
+    proto.Options { max_message_bytes: std.u64.MAX, max_unknown_bytes: std.u64.MAX }
+}
+
+priv fn open_kv_once(dir: str, config: kv.Config) -> Option<kv.KvDb> needs { std.sys.Fs } fails { Error } {
+    try { .Some(kv.KvDb.open_with(dir, config)?) } catch {
+        e => if e == kv.Error.Corrupt { .None } else { fail from_kv(e) },
+    }
+}
+
+/// Opens the `kv` database, repairing a holed final WAL frame if that is
+/// why `kv` refuses it. `repaired` is how many bytes the repair cut.
+priv fn open_kv(dir: str, options: Options, mut repaired: u64) -> kv.KvDb needs { std.sys.Fs } fails { Error } {
+    let config = kv.Config { durability: .Stable, ..options.kv }
+    if open_kv_once(dir, config)? is .Some(db) { return db }
+    if !options.repair_wal_tail { fail Error.Corrupt(.Kv) }
+    repaired = repair_wal_tail(dir)?
+    if repaired == 0 { fail Error.Corrupt(.Kv) }
+    try { kv.KvDb.open_with(dir, config)? } catch { e => fail from_kv(e) }
+}
+
+priv fn kv_get(mut db: kv.KvDb, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    try { db.get(key)? } catch { e => fail from_kv(e) }
+}
+
+/// Reads the snapshot data file `seq` and checks it against the meta record.
+priv fn read_snap_file(dir: str, seq: u64, len: u64, crc: u32) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(snap_path(dir, seq))? } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { fail Error.Corrupt(.SnapshotFile) } else { fail Error.Io },
+    }
+    if bytes.len() != len || std.hash.crc32c(bytes) != crc { fail Error.Corrupt(.SnapshotFile) }
+    bytes
+}
+
+/// Rebuilds the mirror from the database and checks it is a whole store.
+priv fn load(mut db: kv.KvDb, dir: str) -> (Mirror, Meta) needs { std.sys.Fs } fails { Error } {
+    let meta: Meta = match kv_get(mut db, META_KEY)? {
+        .Some(bytes) => Meta.decode(bytes) ?? fail Error.Corrupt(.Meta),
+        .None => Meta {},
+    }
+    let log = Mirror {}
+    if kv_get(mut db, HARD_STATE_KEY)? is .Some(bytes) {
+        log.hard_state = try { pact.pb.HardState.decode(bytes, decode_options())? } catch { proto.Error { .. } => fail Error.Corrupt(.HardState) }
+    }
+    match kv_get(mut db, SNAPSHOT_KEY)? {
+        .Some(bytes) => {
+            let snap = try { pact.pb.Snapshot.decode(bytes, decode_options())? } catch { proto.Error { .. } => fail Error.Corrupt(.Snapshot) }
+            if snap.data is .Some(_) { fail Error.Corrupt(.Snapshot) }
+            match meta.snap_data {
+                .Absent => (),
+                .Empty => snap.data = .Some([]),
+                .File { seq, len, crc } => snap.data = .Some(read_snap_file(dir, seq, len, crc)?),
+            }
+            log.snapshot = move snap
+        },
+        .None => if !(meta.snap_data is .Absent) { fail Error.Corrupt(.Snapshot) },
+    }
+    // The entries: exactly offset + 1 ..= last, each under its own index.
+    log.ents = [pact.pb.Entry { term: .Some(meta.offset_term), index: .Some(meta.offset) }]
+    let next: u64 = meta.offset + 1
+    let sound: bool = true
+    let options = decode_options()
+    let scanned: Result<kv.ScanStats, kv.Error> = try db.scan_prefix_each_while(ENTRY_PREFIX) { k, v =>
+        let decoded: Result<pact.pb.Entry, proto.Error> = try pact.pb.Entry.decode(v, options)
+        match decoded {
+            .Ok(e) => {
+                if entry_index(k) == .Some(next) && e.index() == next && next <= meta.last {
+                    log.log_bytes += e.size()
+                    log.ents.push(e.clone())
+                    next += 1
+                } else {
+                    sound = false
+                }
+            },
+            .Err(_) => sound = false,
+        }
+        sound
+    }
+    if scanned is .Err(e) { fail from_kv(e) }
+    if !sound || next != meta.last + 1 { fail Error.Corrupt(.Entries) }
+    (log, meta)
+}
+
+/// Removes every snapshot data file but the one the meta record names:
+/// what a crash between writing a file and committing its batch, or between
+/// a commit and removing the replaced file, leaves behind.
+priv fn remove_orphan_snapshots(dir: str, meta: Meta) needs { std.sys.Fs } fails { Error } {
+    let keep: str = match meta.snap_data {
+        .File { seq, .. } => snap_name(seq),
+        _ => "",
+    }
+    let sdir = snap_dir(dir)
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(sdir)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    for entry in entries {
+        if entry.name != keep {
+            try { std.sys.Fs.remove(std.path.join(sdir, entry.name))? } catch { std.sys.IoError { .. } => fail Error.Io }
+        }
+    }
+}
+
+/// Opens the store in `dir`, creating it when the directory is new, and
+/// answers it with the `Mirror` to give the core.
+///
+/// Recovery, in order: a holed final WAL frame is cut if `kv` refuses the
+/// directory because of one; `kv` replays its log; the mirror is rebuilt
+/// from the database and checked against the meta record; snapshot files
+/// the meta record does not name are removed. A store that fails any check
+/// is refused with `Corrupt` and left as it is, except that a holed frame
+/// may already have been cut (the cut bytes are kept beside the log).
+///
+/// The store checks its own shape (a contiguous log under the right keys,
+/// the snapshot file). That the commit index lies inside the log and terms
+/// do not decrease is Raft's doing: the store returns what it was given,
+/// whole batch by whole batch.
+pub fn Store.open(dir: str, options: Options) -> (Store, Mirror) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(kv_dir(dir))?
+        std.sys.Fs.make_dir_all(snap_dir(dir))?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    let repaired: u64 = 0
+    let db = open_kv(kv_dir(dir), options, mut repaired)?
+    errdefer kv.KvDb.close_quiet(move db)
+    let (log, meta) = load(mut db, dir)?
+    remove_orphan_snapshots(dir, meta)?
+    // Different for every directory and after every write to it: a mirror
+    // from another store, or from before a restart, does not pass for this
+    // one's.
+    let id = std.hash.xxh64(dir, db.stats().next_seq) | 1
+    log.owner = id
+    (Store { db: move db, dir: dir.clone(), options, id, meta, repaired_bytes: repaired }, log)
+}
+
+/// Writes a deferred hard state, then closes the database.
+pub fn Store.close(move st: Store) needs { std.sys.Fs } fails { Error } {
+    let flushed: Result<(), Error> = try store_sync(mut st)
+    let Store { db, failed, .. } = move st
+    if failed {
+        kv.KvDb.close_quiet(move db)
+    } else {
+        try { kv.KvDb.close(move db)? } catch { e => fail from_kv(e) }
+    }
+    if flushed is .Err(e) { fail e }
+}
+
+/// Closes without reporting a failure: the shape for `defer`.
+pub fn Store.close_quiet(move st: Store) needs { std.sys.Fs } {
+    let _ = try store_sync(mut st)
+    let Store { db, .. } = move st
+    kv.KvDb.close_quiet(move db)
+}
+
+/// Whether an earlier write failed and the store must be reopened.
+pub fn Store.is_failed(st: Store) -> bool { st.failed }
+
+/// Bytes of a holed final WAL frame that this open cut off. Zero after a
+/// clean shutdown or a crash `kv` recovered by itself.
+pub fn Store.repaired_bytes(st: Store) -> u64 { st.repaired_bytes }
+
+/// Whether the mirror holds a hard state that is not on disk yet.
+pub fn Store.has_deferred(st: Store) -> bool { st.deferred is .Some(_) }
+
+/// The engine's counters: memtable size, levels, WAL id.
+pub fn Store.kv_stats(st: Store) -> kv.Stats { st.db.stats() }
+
+/// The snapshot data file in use, if the snapshot's data is in one.
+pub fn Store.snapshot_file(st: Store) -> Option<str> {
+    match st.meta.snap_data {
+        .File { seq, .. } => .Some(snap_path(st.dir, seq)),
+        _ => .None,
+    }
+}
+
+priv fn store_check(st: Store, log: Mirror) fails { Error } {
+    if st.failed { fail Error.Failed }
+    if log.owner != st.id || log.version != st.version { fail Error.Mismatch }
+}
+
+/// One atomic, synced batch. Any failure leaves the store `Failed`: `kv`
+/// cannot always say whether the frame will survive.
+priv fn store_write(mut st: Store, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Error } {
+    if batch.fault() is .Some(f) { fail Error.Kv(f) }
+    try { st.db.write_batch_with(batch, kv.Durability.Stable)? } catch {
+        e => {
+            st.failed = true
+            fail from_kv(e)
+        },
+    }
+}
+
+/// Makes a deferred hard state durable.
+priv fn store_sync(mut st: Store) needs { std.sys.Fs } fails { Error } {
+    if st.failed { fail Error.Failed }
+    let .Some(hs) = st.deferred.clone() else { return }
+    let batch = kv.WriteBatch.new()
+    batch.put(HARD_STATE_KEY, hs.encode())
+    store_write(mut st, batch)?
+    st.deferred = .None
+}
+
+/// Makes everything `save` accepted so far durable: a hard state whose only
+/// change was the commit index may have been held back.
+pub fn Store.sync(mut st: Store) needs { std.sys.Fs } fails { Error } { store_sync(mut st)? }
+
+priv fn put_deferred(st: Store, mut batch: kv.WriteBatch) {
+    if st.deferred is .Some(hs) { batch.put(HARD_STATE_KEY, hs.encode()) }
+}
+
+priv fn done(mut st: Store, mut log: Mirror) {
+    st.version += 1
+    log.version = st.version
+}
+
+/// Writes `bytes` as the file `name` in `dir` so that after a crash the name
+/// holds all of them or does not exist: a temporary file, synced, renamed,
+/// and the directory synced.
+priv fn write_file_durably(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let tmp = "${path}.tmp"
+    {
+        let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.rename(tmp, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// Writes snapshot data to a new file, durable under its name before this
+/// returns, and sets how the meta record will refer to it. Data that is
+/// absent or empty needs no file.
+priv fn write_snap_data(st: Store, mut meta: Meta, data: Option<Vec<u8>>) needs { std.sys.Fs } fails { Error } {
+    let .Some(bytes) = data else {
+        meta.snap_data = .Absent
+        return
+    }
+    if bytes.len() == 0 {
+        meta.snap_data = .Empty
+        return
+    }
+    let seq = meta.snap_seq + 1
+    try { write_file_durably(snap_dir(st.dir), snap_name(seq), bytes)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    meta.snap_seq = seq
+    meta.snap_data = .File { seq, len: bytes.len(), crc: std.hash.crc32c(bytes) }
+}
+
+/// Removes the data file `old` named once `st.meta` no longer does. A file
+/// that stays is removed at the next open.
+priv fn drop_snap_file(st: Store, old: Meta) needs { std.sys.Fs } {
+    if old.snap_data is .File { seq, .. } {
+        if old.snap_data != st.meta.snap_data {
+            let _ = try std.sys.Fs.remove(snap_path(st.dir, seq))
+        }
+    }
+}
+
+/// `snap` as the `s` key holds it: everything but the data.
+priv fn snapshot_record(snap: pact.pb.Snapshot) -> Vec<u8> {
+    pact.pb.Snapshot { data: .None, metadata: snap.metadata.clone(), unknown: snap.unknown.clone() }.encode()
+}
+
+priv fn delete_entries(mut batch: kv.WriteBatch, from: u64, to: u64) {
+    let i = from
+    while i <= to {
+        batch.delete(entry_key(i))
+        i += 1
+    }
+}
+
+/// Persists one `Ready`: its snapshot, its entries and its hard state, in
+/// one atomic batch that is durable when this returns.
+///
+/// - `snapshot`, when present and not empty, replaces the log, as
+///   `MemoryStorage.ApplySnapshot` does (and fails `SnapOutOfDate` as it
+///   does). Entries of the same `Ready` are appended after it.
+/// - `entries` are appended as `MemoryStorage.Append` does: entries already
+///   compacted are skipped, and appending at index `i` discards every stored
+///   entry with index `>= i`.
+/// - `hard_state`, when present, replaces the stored one.
+///
+/// `must_sync` is `Ready.must_sync`. When it is false and the only change is
+/// the hard state's commit index, nothing is written yet: the new hard state
+/// goes out with the next batch, or at `sync` or `close`. Raft allows the
+/// commit index to be lost. Everything else is synced whatever `must_sync`
+/// says.
+///
+/// On any failure nothing in the mirror changes. After a failed write the
+/// store is `Failed`: the application must not `advance`, and restarts from
+/// a fresh `open`, which finds the batch whole or not at all.
+pub fn Store.save(
+    mut st: Store, mut log: Mirror, hard_state: Option<pact.pb.HardState>, entries: [pact.pb.Entry],
+    snapshot: Option<pact.pb.Snapshot>, must_sync: bool,
+) needs { std.sys.Fs } fails { Error } {
+    if snapshot is .Some(snap) {
+        if !snap.is_empty() {
+            save_ready(mut st, mut log, hard_state, entries, snapshot, must_sync)?
+            return
+        }
+    }
+    save_ready(mut st, mut log, hard_state, entries, .None, must_sync)?
+}
+
+/// `save` with the fields of a `Ready`: the one call an application makes
+/// between taking a `Ready` and sending its messages.
+pub fn Store.save_ready(mut st: Store, mut log: Mirror, rd: pact.Ready) needs { std.sys.Fs } fails { Error } {
+    st.save(mut log, rd.hard_state, rd.entries, rd.snapshot, rd.must_sync)?
+}
+
+/// Replaces the store's contents with `snap`, as
+/// `MemoryStorage.ApplySnapshot` does. `save` does the same for the snapshot
+/// of a `Ready`, together with its hard state.
+pub fn Store.apply_snapshot(mut st: Store, mut log: Mirror, snap: pact.pb.Snapshot) needs { std.sys.Fs } fails { Error } {
+    save_ready(mut st, mut log, .None, [], .Some(snap.clone()), true)?
+}
+
+priv fn save_ready(
+    mut st: Store, mut log: Mirror, hard_state: Option<pact.pb.HardState>, entries: [pact.pb.Entry],
+    snapshot: Option<pact.pb.Snapshot>, must_sync: bool,
+) needs { std.sys.Fs } fails { Error } {
+    store_check(st, log)?
+    let offset = mirror_offset(log)
+    let last = mirror_last(log)
+
+    // The snapshot, as MemoryStorage.ApplySnapshot.
+    let base_offset = offset
+    let base_last = last
+    if snapshot is .Some(snap) {
+        let have = log.snapshot.index()
+        if have != 0 && have >= snap.index() { fail Error.Storage(.SnapOutOfDate) }
+        base_offset = snap.index()
+        base_last = snap.index()
+    }
+
+    // The entries, as MemoryStorage.Append.
+    let from: u64 = entries.len()
+    let new_last = base_last
+    if entries.len() > 0 {
+        let e0 = entries[0].index()
+        for k in 0..entries.len() {
+            if entries[k].index() != e0 + k { fail Error.OutOfBound }
+        }
+        let e_last = e0 + entries.len() - 1
+        let first = base_offset + 1
+        // Otherwise everything was compacted already.
+        if e_last >= first {
+            from = if first > e0 { first - e0 } else { 0 }
+            // etcd panics here ("missing log entry").
+            if e0 + from > base_last + 1 { fail Error.OutOfBound }
+            new_last = e_last
+        }
+    }
+    if st.options.max_log_bytes > 0 && from < entries.len() {
+        let held: u64 = 0
+        if snapshot is .None {
+            held = log.log_bytes
+            for j in entries[from].index() - offset..log.ents.len() { held -= log.ents[j].size() }
+        }
+        for k in from..entries.len() { held += entries[k].size() }
+        if held > st.options.max_log_bytes { fail Error.LogFull }
+    }
+
+    // The hard state.
+    let hs_change: Option<pact.pb.HardState> = .None
+    let commit_only: bool = false
+    if hard_state is .Some(hs) {
+        if hs != log.hard_state {
+            commit_only = hs.term == log.hard_state.term && hs.vote == log.hard_state.vote
+            hs_change = .Some(hs.clone())
+        }
+    }
+
+    // The batch. Old entry keys that are not in the new log go: those up to
+    // the new placeholder and those past the new last index.
+    let batch = kv.WriteBatch.new()
+    let meta = st.meta
+    if snapshot is .Some(_) || new_last < last {
+        if offset < base_offset { delete_entries(mut batch, offset + 1, std.num.min(last, base_offset)) }
+        delete_entries(mut batch, std.num.max(offset, new_last) + 1, last)
+    }
+    for k in from..entries.len() { batch.put(entry_key(entries[k].index()), entries[k].encode()) }
+    if snapshot is .Some(snap) {
+        let ensured = pact.pb.ensure_snapshot(snap)
+        write_snap_data(st, mut meta, ensured.data)?
+        batch.put(SNAPSHOT_KEY, snapshot_record(ensured))
+        meta.offset = snap.index()
+        meta.offset_term = snap.term()
+    }
+    meta.last = new_last
+    if meta != st.meta { batch.put(META_KEY, meta.encode()) }
+
+    if batch.is_empty() {
+        let .Some(hs) = hs_change else {
+            if must_sync { store_sync(mut st)? }
+            return
+        }
+        if commit_only && !must_sync {
+            log.hard_state = hs.clone()
+            st.deferred = .Some(hs.clone())
+            done(mut st, mut log)
+            return
+        }
+    }
+    match hs_change {
+        .Some(hs) => batch.put(HARD_STATE_KEY, hs.encode()),
+        .None => put_deferred(st, mut batch),
+    }
+    store_write(mut st, batch)?
+
+    // Durable: now the mirror.
+    let old = st.meta
+    st.meta = meta
+    st.deferred = .None
+    if snapshot is .Some(snap) { mirror_install(mut log, snap) }
+    if from < entries.len() { mirror_append(mut log, entries[from..]) }
+    if hs_change is .Some(hs) { log.hard_state = hs.clone() }
+    done(mut st, mut log)
+    drop_snap_file(st, old)
+}
+
+/// Makes a snapshot at index `i`, which must be applied already, with the
+/// given membership and state-machine data, and makes it durable. Entries
+/// are kept; call `compact` to drop them. `MemoryStorage.CreateSnapshot`.
+pub fn Store.create_snapshot(
+    mut st: Store, mut log: Mirror, i: u64, cs: Option<pact.pb.ConfState>, data: Option<Vec<u8>>,
+) -> pact.pb.Snapshot needs { std.sys.Fs } fails { Error } {
+    store_check(st, log)?
+    if i <= log.snapshot.index() { fail Error.Storage(.SnapOutOfDate) }
+    let offset = mirror_offset(log)
+    // etcd panics on both ("snapshot %d is out of bound lastindex(%d)", and
+    // an index before the placeholder).
+    if i > mirror_last(log) || i < offset { fail Error.OutOfBound }
+    let ensured = pact.pb.ensure_snapshot(pact.pb.Snapshot { data: .None, metadata: log.snapshot.metadata.clone(), unknown: log.snapshot.unknown.clone() })
+    let md = ensured.metadata.clone() ?? pact.pb.SnapshotMetadata {}
+    md.index = .Some(i)
+    md.term = .Some(log.ents[i - offset].term())
+    if cs is .Some(c) { md.conf_state = .Some(c.clone()) }
+    let snap = pact.pb.Snapshot { data: data.clone(), metadata: .Some(move md), unknown: ensured.unknown.clone() }
+
+    let batch = kv.WriteBatch.new()
+    let meta = st.meta
+    write_snap_data(st, mut meta, snap.data)?
+    batch.put(SNAPSHOT_KEY, snapshot_record(snap))
+    if meta != st.meta { batch.put(META_KEY, meta.encode()) }
+    put_deferred(st, mut batch)
+    store_write(mut st, batch)?
+
+    let old = st.meta
+    st.meta = meta
+    st.deferred = .None
+    log.snapshot = snap.clone()
+    done(mut st, mut log)
+    drop_snap_file(st, old)
+    snap
+}
+
+/// Discards entries up to and including `compact_index`, durably. The
+/// application must not compact past what it has applied.
+/// `MemoryStorage.Compact`.
+pub fn Store.compact(mut st: Store, mut log: Mirror, compact_index: u64) needs { std.sys.Fs } fails { Error } {
+    store_check(st, log)?
+    let offset = mirror_offset(log)
+    if compact_index <= offset { fail Error.Storage(.Compacted) }
+    // etcd panics here ("compact %d is out of bound lastindex(%d)").
+    if compact_index > mirror_last(log) { fail Error.OutOfBound }
+
+    let batch = kv.WriteBatch.new()
+    let meta = st.meta
+    delete_entries(mut batch, offset + 1, compact_index)
+    meta.offset = compact_index
+    meta.offset_term = log.ents[compact_index - offset].term()
+    batch.put(META_KEY, meta.encode())
+    put_deferred(st, mut batch)
+    store_write(mut st, batch)?
+
+    st.meta = meta
+    st.deferred = .None
+    mirror_compact(mut log, compact_index)
+    done(mut st, mut log)
+}

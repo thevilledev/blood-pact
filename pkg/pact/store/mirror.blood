@@ -1,0 +1,119 @@
+/// The read side of the durable store.
+namespace pact.store
+
+/// What the core reads: the hard state, the latest snapshot and every entry
+/// since the last compaction, held in memory and kept equal to what the
+/// `Store` it came from has made durable.
+///
+/// The core's `Storage` trait is pure (a trait method cannot need the file
+/// system), so reads cannot go to `kv`. They do not have to: the store owns
+/// every write, so it can keep this mirror complete. It is the same state
+/// `MemoryStorage` holds, and the same split etcd's server uses (its
+/// `MemoryStorage` beside its WAL).
+///
+/// Only a `Store` can change a `Mirror`. Size: `log_bytes()` is the encoded
+/// size of the entries held, which compaction bounds; `Options.max_log_bytes`
+/// makes that a hard limit. The latest snapshot is held whole, with its data.
+///
+/// `ents[0]` is a placeholder holding the index and term of the last
+/// compacted entry, as in `MemoryStorage`.
+pub struct Mirror {
+    priv hard_state: pact.pb.HardState = pact.pb.HardState {}
+    /// Starts as etcd's `EnsureSnapshot(nil)`: every optional field present
+    /// and zero.
+    priv snapshot: pact.pb.Snapshot = pact.pb.Snapshot { metadata: .Some(pact.pb.SnapshotMetadata { conf_state: .Some(pact.pb.ConfState { auto_leave: .Some(false) }), index: .Some(0), term: .Some(0) }) }
+    priv ents: Vec<pact.pb.Entry> = [pact.pb.Entry {}]
+    /// Encoded size of `ents[1..]`.
+    priv log_bytes: u64 = 0
+    /// Which store this mirror belongs to, and how many writes it has seen.
+    priv owner: u64 = 0
+    priv version: u64 = 0
+}
+
+/// Port of etcd-io/raft v3.7.0 storage.go, the read methods of
+/// `MemoryStorage`.
+impl pact.Storage for Mirror {
+    fn initial_state(s: Self) -> (pact.pb.HardState, pact.pb.ConfState) {
+        (s.hard_state.clone(), pact.pb.ensure_conf_state(s.snapshot.conf_state()))
+    }
+
+    fn entries(s: Self, lo: u64, hi: u64, max_size: u64) -> Vec<pact.pb.Entry> fails { pact.StorageError } {
+        let offset = s.ents[0].index()
+        if lo <= offset { fail pact.StorageError.Compacted }
+        // etcd panics here ("entries' hi(%d) is out of bound lastindex(%d)").
+        assert hi <= mirror_last(s) + 1
+        // Only the placeholder: nothing to return.
+        if s.ents.len() == 1 { fail pact.StorageError.Unavailable }
+        pact.limit_size(s.ents.view_of()[lo - offset..hi - offset], max_size)
+    }
+
+    fn term(s: Self, i: u64) -> u64 fails { pact.StorageError } {
+        let offset = s.ents[0].index()
+        if i < offset { fail pact.StorageError.Compacted }
+        if i - offset >= s.ents.len() { fail pact.StorageError.Unavailable }
+        s.ents[i - offset].term()
+    }
+
+    fn last_index(s: Self) -> u64 { mirror_last(s) }
+
+    fn first_index(s: Self) -> u64 { s.ents[0].index() + 1 }
+
+    fn snapshot(s: Self) -> pact.pb.Snapshot fails { pact.StorageError } { pact.pb.ensure_snapshot(s.snapshot) }
+}
+
+/// The saved hard state.
+pub fn Mirror.hard_state(s: Mirror) -> pact.pb.HardState { s.hard_state.clone() }
+
+/// Encoded size of the entries held in memory.
+pub fn Mirror.log_bytes(s: Mirror) -> u64 { s.log_bytes }
+
+/// Number of entries held in memory.
+pub fn Mirror.log_len(s: Mirror) -> u64 { s.ents.len() - 1 }
+
+priv fn mirror_last(s: Mirror) -> u64 { s.ents[0].index() + s.ents.len() - 1 }
+
+/// Index of the last compacted entry: the placeholder.
+priv fn mirror_offset(s: Mirror) -> u64 { s.ents[0].index() }
+
+priv fn mirror_offset_term(s: Mirror) -> u64 { s.ents[0].term() }
+
+/// `MemoryStorage.ApplySnapshot` after its check: the snapshot replaces the
+/// log.
+priv fn mirror_install(mut s: Mirror, snap: pact.pb.Snapshot) {
+    s.snapshot = pact.pb.ensure_snapshot(snap)
+    s.ents = [pact.pb.Entry { term: .Some(snap.term()), index: .Some(snap.index()) }]
+    s.log_bytes = 0
+}
+
+/// `MemoryStorage.Compact` after its checks.
+priv fn mirror_compact(mut s: Mirror, compact_index: u64) {
+    let i = compact_index - s.ents[0].index()
+    let ents: Vec<pact.pb.Entry> = Vec.with_capacity(s.ents.len() - i)
+    ents.push(pact.pb.Entry { index: .Some(s.ents[i].index()), term: .Some(s.ents[i].term()) })
+    let dropped: u64 = 0
+    for j in 1..=i { dropped += s.ents[j].size() }
+    let j = i + 1
+    while j < s.ents.len() {
+        ents.push(s.ents[j].clone())
+        j += 1
+    }
+    s.ents = move ents
+    s.log_bytes -= dropped
+}
+
+/// `MemoryStorage.Append` after its checks: `entries` start at an index in
+/// `[first, last + 1]` and replace everything from there on.
+priv fn mirror_append(mut s: Mirror, entries: [pact.pb.Entry]) {
+    if entries.len() == 0 { return }
+    let offset = entries[0].index() - s.ents[0].index()
+    let j = offset
+    while j < s.ents.len() {
+        s.log_bytes -= s.ents[j].size()
+        j += 1
+    }
+    s.ents.truncate(offset)
+    for e in entries {
+        s.log_bytes += e.size()
+        s.ents.push(e.clone())
+    }
+}

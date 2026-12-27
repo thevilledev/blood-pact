@@ -1,0 +1,418 @@
+/// The store's own behaviour: what is on disk, what is held back, what is
+/// refused.
+namespace pact.store
+
+/// A store with entries 1..=10 in terms 1 and 2, a hard state, and a
+/// snapshot at 6 with data, compacted to 4.
+priv fn small_script() -> Vec<Step> {
+    let v: Vec<u64> = [1, 2, 3]
+    [
+        Step.Save { hs: .Some(hard_state(1, 1, 3)), ents: entries(1, 6, 1, 20), snap: .None, sync: true },
+        Step.Save { hs: .Some(hard_state(2, 2, 6)), ents: entries(5, 10, 2, 20), snap: .None, sync: true },
+        Step.Snapshot { index: 6, voters: v, data: .Some(blob(6, 300)) },
+        Step.Compact { index: 4 },
+    ]
+}
+
+/// Runs `script` on an empty disk and closes the store.
+priv fn build(script: [Step]) needs { std.sim.Disk, std.sys.Fs } fails { Error } {
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Reset)
+    let (st, log) = Store.open(DIR, Options {})?
+    defer Store.close_quiet(move st)
+    for step in script { store_step(mut st, mut log, step)? }
+}
+
+priv fn open_error(options: Options) -> Option<Error> needs { std.sys.Fs } {
+    let opened: Result<(), Error> = try {
+        let (st, _) = Store.open(DIR, options)?
+        Store.close_quiet(move st)
+    }
+    match opened {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+/// Opens the store's `kv` database directly, as a test may and an
+/// application must not.
+priv fn raw_put(key: [u8], value: [u8]) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open_with("${DIR}/db", kv.Config { blob_threshold: 0 })?
+    defer kv.KvDb.close_quiet(move db)
+    let batch = kv.WriteBatch.new()
+    batch.put(key, value)
+    db.write_batch_with(batch, kv.Durability.Stable)?
+}
+
+priv fn raw_delete(key: [u8]) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open_with("${DIR}/db", kv.Config { blob_threshold: 0 })?
+    defer kv.KvDb.close_quiet(move db)
+    let batch = kv.WriteBatch.new()
+    batch.delete(key)
+    db.write_batch_with(batch, kv.Durability.Stable)?
+}
+
+test "store: a new store is MemoryStorage.new(), and what is saved is there after a reopen" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = small_script()
+        {
+            let (st, log) = Store.open(DIR, Options {})?
+            defer Store.close_quiet(move st)
+            assert show(log) == show(pact.MemoryStorage.new())
+            assert log.first_index() == 1 && log.last_index() == 0
+            for step in script { store_step(mut st, mut log, step)? }
+            assert show(log) == show(model_after(script, script.len())?)
+        }
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        assert show(log) == show(model_after(script, script.len())?)
+        assert log.first_index() == 5 && log.last_index() == 10
+        assert log.hard_state() == hard_state(2, 2, 6)
+        assert log.log_len() == 6
+    }
+}
+
+// The wire check: every value in the database is the `pact.pb` encoding of
+// the message, which `interop/go` pins to raftpb's bytes. Nothing here has
+// a format of its own except the keys and the meta record.
+test "wire: the stored bytes are the raftpb encodings" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let script = small_script()
+        build(script)?
+        let model = model_after(script, script.len())?
+        let snap = model.snapshot()?
+
+        assert std.enc.hex_str(entry_key(0x0102030405060708)) == "650102030405060708"
+        let db = kv.KvDb.open_with("${DIR}/db", kv.Config { blob_threshold: 0 })?
+        defer kv.KvDb.close_quiet(move db)
+        // The entries: exactly 5..=10, each under its index, each the
+        // encoding of the entry the model holds. Entries 1..=4 were
+        // compacted and the first versions of 5 and 6 overwritten.
+        let want = model.entries(5, 11, std.u64.MAX)?
+        let n: u64 = 0
+        let same = true
+        let _ = db.scan_prefix_each(ENTRY_PREFIX) { k, v =>
+            if n >= want.len() || k.to_vec() != entry_key(want[n].index()) || v.to_vec() != want[n].encode() { same = false }
+            n += 1
+        }?
+        assert same && n == 6
+        assert db.get(HARD_STATE_KEY)? == .Some(hard_state(2, 2, 6).encode())
+        // The snapshot record is the snapshot without its data.
+        let record = pact.pb.Snapshot { data: .None, metadata: snap.metadata.clone() }
+        assert db.get(SNAPSHOT_KEY)? == .Some(record.encode())
+        // The meta record names the data file, and the file is the data.
+        let meta = Meta.decode(db.get(META_KEY)? ?? []) ?? Meta {}
+        let data = snap.data.clone() ?? []
+        assert meta == Meta { offset: 4, offset_term: 1, last: 10, snap_seq: 1, snap_data: .File { seq: 1, len: 300, crc: std.hash.crc32c(data) } }
+        assert std.sys.Fs.read(snap_path(DIR, 1))? == data
+        // "PSM1", offset 4, its term 1, last 10, file counter 1, kind 2
+        // (a file), file 1, 300 bytes, CRC-32C.
+        let crc = std.enc.hex_str(be32(std.hash.crc32c(data)))
+        assert std.enc.hex_str(meta.encode()) == "50534d3100000000000000040000000000000001000000000000000a0000000000000001020000000000000001000000000000012c${crc}"
+        // Nothing else is in the database.
+        let keys: u64 = 0
+        let _ = db.scan_prefix_each([]) { _, _ => keys += 1 }?
+        assert keys == 6 + 3
+    }
+}
+
+priv fn be32(v: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(v)
+    out
+}
+
+test "keys: the meta record round-trips and rejects what it did not write" {
+    let metas: Vec<Meta> = [
+        Meta {},
+        Meta { offset: 7, offset_term: 3, last: 9 },
+        Meta { offset: 7, offset_term: 3, last: 7, snap_data: .Empty, snap_seq: 4 },
+        Meta { offset: std.u64.MAX - 1, offset_term: 5, last: std.u64.MAX, snap_data: .File { seq: 9, len: 1 << 40, crc: 0xdeadbeef }, snap_seq: 9 },
+    ]
+    for m in metas {
+        assert Meta.decode(m.encode()) == .Some(m)
+    }
+    let good = Meta { offset: 7, offset_term: 3, last: 9, snap_data: .File { seq: 2, len: 10, crc: 1 }, snap_seq: 2 }.encode()
+    assert Meta.decode(good[0..56]) == .None
+    let bad_magic = good.clone()
+    bad_magic[3] = '2'
+    assert Meta.decode(bad_magic) == .None
+    let bad_kind = good.clone()
+    bad_kind[36] = 3
+    assert Meta.decode(bad_kind) == .None
+    // A last index before the first, a file number never handed out.
+    assert Meta.decode(Meta { offset: 7, last: 6 }.encode()) == .None
+    assert Meta.decode(Meta { snap_data: .File { seq: 3, len: 1, crc: 1 }, snap_seq: 2 }.encode()) == .None
+    assert entry_index(entry_key(77)) == .Some(77)
+    assert entry_index(b"h") == .None
+}
+
+test "store: a hard state that only moves the commit index waits for the next batch" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        {
+            let (st, log) = Store.open(DIR, Options {})?
+            defer Store.close_quiet(move st)
+            st.save(mut log, .Some(hard_state(1, 1, 0)), entries(1, 3, 1, 10), .None, true)?
+            // Only the commit index, and `must_sync` false: nothing is
+            // written, the mirror has it.
+            let (edges_before, _) = { let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: false })?; cut_state()? }
+            st.save(mut log, .Some(hard_state(1, 1, 2)), [], .None, false)?
+            let (edges, _) = cut_state()?
+            assert edges == edges_before && st.has_deferred()
+            assert log.hard_state() == hard_state(1, 1, 2)
+            // A power loss now loses the commit index and nothing else.
+            std.sim.Disk.crash(3)
+        }
+        {
+            let (st, log) = Store.open(DIR, Options {})?
+            defer Store.close_quiet(move st)
+            assert log.hard_state() == hard_state(1, 1, 0) && log.last_index() == 3
+            // Held back again, then carried by the next batch.
+            st.save(mut log, .Some(hard_state(1, 1, 2)), [], .None, false)?
+            assert st.has_deferred()
+            st.compact(mut log, 1)?
+            assert !st.has_deferred()
+            // A new term or vote is never held back.
+            st.save(mut log, .Some(hard_state(2, 0, 2)), [], .None, false)?
+            assert !st.has_deferred()
+            // Held back, then written by `must_sync` with nothing else to do.
+            st.save(mut log, .Some(hard_state(2, 0, 3)), [], .None, false)?
+            assert st.has_deferred()
+            st.save(mut log, .None, [], .None, true)?
+            assert !st.has_deferred()
+            st.save(mut log, .Some(hard_state(2, 0, 3)), [], .None, false)?
+            assert !st.has_deferred()
+            std.sim.Disk.crash(4)
+        }
+        {
+            // And `close` writes what is held back.
+            let held: Vec<Step> = [Step.Save { hs: .Some(hard_state(2, 0, 1)), ents: [], snap: .None, sync: false }]
+            run_and_close(DIR, held, 0, 1)?
+            let (st, log) = Store.open(DIR, Options {})?
+            defer Store.close_quiet(move st)
+            assert log.hard_state() == hard_state(2, 0, 1) && log.first_index() == 2
+        }
+    }
+}
+
+test "store: a mirror that is not this store's current one is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        let stale: Mirror = {
+            let (st, log) = Store.open(DIR, Options {})?
+            defer Store.close_quiet(move st)
+            st.save(mut log, .Some(hard_state(1, 1, 0)), entries(1, 3, 1, 10), .None, true)?
+            log
+        }
+        let other: Mirror = {
+            let (st, log) = Store.open("/other", Options {})?
+            defer Store.close_quiet(move st)
+            log
+        }
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        st.save(mut log, .None, entries(4, 4, 1, 10), .None, true)?
+        // A mirror from before the last write, one from before the restart,
+        // one from another directory, one never opened.
+        let copy = log.clone()
+        st.save(mut log, .None, entries(5, 5, 1, 10), .None, true)?
+        let fresh = Mirror {}
+        assert (try st.save(mut copy, .None, entries(6, 6, 1, 10), .None, true)) == .Err(Error.Mismatch)
+        assert (try st.save(mut stale, .None, entries(4, 4, 1, 10), .None, true)) == .Err(Error.Mismatch)
+        assert (try st.compact(mut other, 1)) == .Err(Error.Mismatch)
+        assert (try st.apply_snapshot(mut fresh, snapshot_at(9, 1, [1], .None))) == .Err(Error.Mismatch)
+        assert (try st.create_snapshot(mut copy, 2, .None, .None)).err() == .Some(Error.Mismatch)
+        // Nothing was written, and the right mirror still works.
+        assert !st.is_failed()
+        st.save(mut log, .None, entries(6, 6, 1, 10), .None, true)?
+        assert log.last_index() == 6
+    }
+}
+
+test "store: max_log_bytes bounds the mirror" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        let one = entry(1, 1, 100).size()
+        let (st, log) = Store.open(DIR, Options { max_log_bytes: 4 * one })?
+        defer Store.close_quiet(move st)
+        st.save(mut log, .None, entries(1, 3, 1, 100), .None, true)?
+        assert log.log_bytes() == 3 * one && log.log_len() == 3
+        // Two more would make five.
+        assert (try st.save(mut log, .None, entries(4, 5, 1, 100), .None, true)) == .Err(Error.LogFull)
+        assert log.last_index() == 3 && !st.is_failed()
+        // Replacing a suffix counts what stays, not what goes.
+        st.save(mut log, .None, entries(2, 4, 1, 100), .None, true)?
+        assert log.log_bytes() == 4 * one
+        // Compaction makes room.
+        st.compact(mut log, 2)?
+        assert log.log_bytes() == 2 * one
+        st.save(mut log, .None, entries(5, 6, 1, 100), .None, true)?
+        assert log.log_bytes() == 4 * one
+        // A snapshot empties the log.
+        st.apply_snapshot(mut log, snapshot_at(20, 2, [1], .None))?
+        assert log.log_bytes() == 0 && log.log_len() == 0
+    }
+}
+
+test "store: one handle per directory" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        let (st, _) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        assert open_error(Options {}) == .Some(Error.Locked)
+    }
+}
+
+test "store: snapshot files that no batch names are removed at open" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        build(small_script())?
+        let stray: Vec<u8> = b"left by a crash"
+        std.sys.Fs.write("${DIR}/snap/snap-0000000000000002.data", stray)?
+        std.sys.Fs.write("${DIR}/snap/snap-0000000000000002.data.tmp", stray)?
+        std.sys.Fs.write("${DIR}/snap/unrelated", stray)?
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("${DIR}/snap")? { names.push(e.name.clone()) }
+        assert names == ["snap-0000000000000001.data"]
+        // A new snapshot takes the next number and the old file goes; data
+        // that is absent or empty has no file.
+        let _ = st.create_snapshot(mut log, 8, .None, .Some(blob(8, 50)))?
+        assert st.snapshot_file() == .Some("${DIR}/snap/snap-0000000000000002.data")
+        assert std.sys.Fs.list("${DIR}/snap")?.len() == 1
+        let _ = st.create_snapshot(mut log, 9, .None, .Some([]))?
+        assert st.snapshot_file() == .None && std.sys.Fs.list("${DIR}/snap")?.len() == 0
+        let _ = st.create_snapshot(mut log, 10, .None, .Some(blob(10, 50)))?
+        assert st.snapshot_file() == .Some("${DIR}/snap/snap-0000000000000003.data")
+    }
+}
+
+test "store: a missing or changed snapshot file is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        build(small_script())?
+        let path = snap_path(DIR, 1)
+        let data = std.sys.Fs.read(path)?
+        std.sys.Fs.remove(path)?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.SnapshotFile))
+        let changed = data.clone()
+        changed[17] = changed[17] ^ 1
+        std.sys.Fs.write(path, changed)?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.SnapshotFile))
+        std.sys.Fs.write(path, data.view_of()[0..299].to_vec())?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.SnapshotFile))
+        // Refused means untouched: with the file back, the store opens.
+        std.sys.Fs.write(path, data)?
+        assert open_error(Options {}) == .None
+    }
+}
+
+test "store: a database that is not a whole store is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // An entry missing from the middle of the log.
+        build(small_script())?
+        raw_delete(entry_key(7))?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.Entries))
+        // An entry past the last index, one before the first.
+        build(small_script())?
+        raw_put(entry_key(11), entry(11, 2, 5).encode())?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.Entries))
+        build(small_script())?
+        raw_put(entry_key(4), entry(4, 1, 5).encode())?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.Entries))
+        // An entry under another entry's key, and bytes that are no entry.
+        build(small_script())?
+        raw_put(entry_key(7), entry(8, 2, 5).encode())?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.Entries))
+        build(small_script())?
+        raw_put(entry_key(7), b"\xff\xff\xff")?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.Entries))
+        // The other records.
+        build(small_script())?
+        raw_put(META_KEY, b"PSM1 but short")?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.Meta))
+        build(small_script())?
+        raw_put(HARD_STATE_KEY, b"\xff\xff\xff")?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.HardState))
+        build(small_script())?
+        raw_put(SNAPSHOT_KEY, b"\xff\xff\xff")?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.Snapshot))
+        build(small_script())?
+        raw_delete(SNAPSHOT_KEY)?
+        assert open_error(Options {}) == .Some(Error.Corrupt(.Snapshot))
+    }
+}
+
+test "store: entries and snapshot data of several megabytes" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        // Larger than the 4 MiB a `pact.pb` message may be on the wire.
+        let big: Vec<pact.pb.Entry> = [entry(1, 1, 5 << 20), entry(2, 1, 100)]
+        let data = blob(9, 6 << 20)
+        {
+            let (st, log) = Store.open(DIR, Options {})?
+            defer Store.close_quiet(move st)
+            st.save(mut log, .Some(hard_state(1, 1, 2)), big, .None, true)?
+            let _ = st.create_snapshot(mut log, 2, .None, .Some(data.clone()))?
+        }
+        let (st, log) = Store.open(DIR, Options {})?
+        defer Store.close_quiet(move st)
+        assert log.entries(1, 3, std.u64.MAX)? == big
+        assert log.snapshot()?.data == .Some(data)
+        assert log.log_bytes() == big[0].size() + big[1].size()
+    }
+}
+
+test "store: the real file system" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("pact-store")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.join("node")?
+        let script = sweep_script(PAYLOAD)
+        // Three lives: the first half of the workload, the second half,
+        // and a last look.
+        let half = script.len() / 2
+        {
+            let (st, log) = Store.open(dir, Options {})?
+            defer Store.close_quiet(move st)
+            for i in 0..half { store_step(mut st, mut log, script[i])? }
+            assert show(log) == show(model_after(script, half)?)
+            assert open_error_at(dir) == .Some(Error.Locked)
+        }
+        {
+            // The script ends on a held-back hard state: `close` writes it.
+            run_and_close(dir, script, half, script.len())?
+            let (again, log2) = Store.open(dir, Options {})?
+            defer Store.close_quiet(move again)
+            assert show(log2) == show(model_after(script, script.len())?)
+            assert again.repaired_bytes() == 0
+            // One snapshot data file at most, and it is the one in use.
+            let files = std.sys.Fs.list(std.path.join(dir, "snap"))?
+            assert files.len() == (if again.snapshot_file() is .Some(_) { 1 } else { 0 })
+        }
+    }
+}
+
+/// One life of a store: opens it, runs steps `from..to`, and closes it
+/// with `Store.close`, which reports a failure to write what was held back.
+priv fn run_and_close(dir: str, script: [Step], from: u64, to: u64) needs { std.sys.Fs } fails { Error } {
+    let (st, log) = Store.open(dir, Options {})?
+    let ran: Result<(), Error> = try {
+        for i in from..to { store_step(mut st, mut log, script[i])? }
+    }
+    if ran is .Err(e) {
+        Store.close_quiet(move st)
+        fail e
+    }
+    Store.close(move st)?
+}
+
+priv fn open_error_at(dir: str) -> Option<Error> needs { std.sys.Fs } {
+    let opened: Result<(), Error> = try {
+        let (st, _) = Store.open(dir, Options {})?
+        Store.close_quiet(move st)
+    }
+    match opened {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}

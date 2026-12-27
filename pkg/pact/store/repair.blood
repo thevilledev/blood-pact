@@ -1,0 +1,244 @@
+/// Recovery of a `kv` write-ahead log whose last, unsynced frame has a hole.
+///
+/// `kv` appends one frame per batch to `wal-<id>.log` and, for a `Stable`
+/// batch, syncs the file before it answers. When power fails between the
+/// write and the sync, the frame's 512-byte sectors reach the disk in any
+/// combination. `kv` itself recovers when a prefix of the frame survived
+/// (it cuts the tail and keeps it in `wal-<id>.log.torn-<seq>`), but when a
+/// later sector survived and an earlier one did not, it refuses to open:
+/// it reads a zero sector before non-zero bytes as damage. For this store
+/// that state is an ordinary power cut, and nothing in the frame was ever
+/// acknowledged, because the store syncs every batch it writes: at most one
+/// frame is in flight, and it is the last one in the file.
+///
+/// So when `kv` refuses a directory as `Corrupt`, the store looks at the
+/// active log once, with `classify_wal`, and cuts the tail only if it is
+/// exactly that: one final frame with a lost sector before a surviving
+/// one. Everything else stays refused and untouched.
+///
+/// The frame and sector layout below restates `pkg/kv/wal.blood` and
+/// `pkg/kv/wal/scan.blood` of Blood 0.0.24; only `kv.internal.wal_frame_at`,
+/// `kv.internal.manifest_load` and the two header length constants are
+/// public there. `kv` checks the whole log again when it opens the repaired
+/// directory, so a mistake here can refuse a repair but cannot make `kv`
+/// accept a bad log.
+namespace pact.store
+
+priv const WAL_SECTOR: u64 = 512
+/// Frame bytes in the first sector, after the 32-byte segment header.
+priv const WAL_HEAD_BYTES: u64 = 480
+/// Frame bytes in every later sector, after its one-byte mark.
+priv const WAL_SECTOR_BYTES: u64 = 511
+/// The byte every written sector after the first starts with.
+priv const WAL_SECTOR_MARK: u8 = 0xa5
+priv const WAL_MAGIC: [u8; 4] = b"B2W2"
+priv const WAL_VERSION: u16 = 3
+priv const WAL_SEG_KIND: u16 = 0xffff
+/// No frame the store writes comes near this; a header that claims more is
+/// not one.
+priv const WAL_SANE_BODY: u64 = 0x100_0000_0000
+
+/// What follows the last whole frame of a log.
+@derive(Copy, Eq, Show)
+pub enum WalTail {
+    /// Nothing this module repairs: no tail, a tail `kv` cuts by itself, or
+    /// damage. `kv`'s verdict stands.
+    Leave
+    /// One final frame with a lost sector before a surviving one. The file
+    /// is sound up to `keep` bytes; the frame would have started at
+    /// sequence `next_seq`.
+    Holed { keep: u64, next_seq: u64 }
+}
+
+// Offsets below are "slice" offsets, as in kv: 0 is file offset 32, where the
+// frames start. Frame offsets count frame bytes only; slice offsets count the
+// sector marks too.
+
+/// The slice offset just past `n` frame bytes. kv's `wal_phys_end`.
+priv fn wal_phys_end(n: u64) -> u64 {
+    if n <= WAL_HEAD_BYTES { return n }
+    let m = n - WAL_HEAD_BYTES
+    let part = m % WAL_SECTOR_BYTES
+    WAL_HEAD_BYTES + (m / WAL_SECTOR_BYTES) * WAL_SECTOR + (if part == 0 { 0 } else { 1 + part })
+}
+
+/// The slice offset of frame byte `n`. kv's `wal_phys_at`.
+priv fn wal_phys_at(n: u64) -> u64 {
+    if n < WAL_HEAD_BYTES { return n }
+    let m = n - WAL_HEAD_BYTES
+    WAL_HEAD_BYTES + (m / WAL_SECTOR_BYTES) * WAL_SECTOR + 1 + m % WAL_SECTOR_BYTES
+}
+
+/// Where the sector holding slice offset `p` starts. kv's `wal_sector_start`.
+priv fn wal_sector_start(p: u64) -> u64 {
+    if p < WAL_HEAD_BYTES { 0 } else { WAL_HEAD_BYTES + ((p - WAL_HEAD_BYTES) / WAL_SECTOR) * WAL_SECTOR }
+}
+
+/// Where the sector after the one holding `p` starts. kv's `wal_sector_end`.
+priv fn wal_sector_end(p: u64) -> u64 {
+    if p < WAL_HEAD_BYTES { WAL_HEAD_BYTES } else { wal_sector_start(p) + WAL_SECTOR }
+}
+
+/// The frame bytes of `phys` with the sector marks taken out, or `.None`
+/// when a mark is neither the mark byte nor the zero of a lost sector.
+/// kv's `wal_unmark`.
+priv fn wal_unmark(phys: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(phys.len())
+    let s: u64 = if phys.len() < WAL_HEAD_BYTES { phys.len() } else { WAL_HEAD_BYTES }
+    out.push_bytes(phys[0..s])
+    while s < phys.len() {
+        let mark = phys[s]
+        if mark != WAL_SECTOR_MARK && mark != 0 { return .None }
+        let end: u64 = if phys.len() - s < WAL_SECTOR { phys.len() } else { s + WAL_SECTOR }
+        out.push_bytes(phys[s + 1..end])
+        s = end
+    }
+    .Some(out)
+}
+
+/// Whether every sector the frame bytes `[at, end)` touch, past the first,
+/// carries the mark. kv's `wal_frame_marked`.
+priv fn wal_frame_marked(phys: [u8], at: u64, end: u64) -> bool {
+    let stop = wal_phys_end(end)
+    let p = wal_sector_start(wal_phys_at(at))
+    while p < stop {
+        if p >= WAL_HEAD_BYTES && phys[p] != WAL_SECTOR_MARK { return false }
+        p = wal_sector_end(p)
+    }
+    true
+}
+
+priv fn all_zero(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0 { return false }
+    }
+    true
+}
+
+priv fn has_wal_magic(bytes: [u8], at: u64) -> bool {
+    at + 4 <= bytes.len() && bytes[at] == WAL_MAGIC[0] && bytes[at + 1] == WAL_MAGIC[1] && bytes[at + 2] == WAL_MAGIC[2] && bytes[at + 3] == WAL_MAGIC[3]
+}
+
+/// The end, in frame bytes, of the frame whose header starts at `at`, when
+/// that header is whole (its own checksum holds) and is the one the log
+/// would write next. `.Some(.None)` is a whole header that is not that:
+/// damage.
+priv fn wal_next_frame_end(body: [u8], at: u64, next_seq: u64) -> Option<Option<u64>> {
+    if at + kv.internal.WAL_HEADER_LEN > body.len() || !has_wal_magic(body, at) { return .None }
+    let want = std.bytes.load_u32_le(body, at + 28)
+    let got = (std.hash.xxh64(body[at..at + 28], 0) & 0xffff_ffff).to_u32()
+    if want != got { return .None }
+    let version = std.bytes.load_u16_le(body, at + 4)
+    let csum = body[at + 6]
+    let flags = body[at + 7]
+    let body_len = std.bytes.load_u64_le(body, at + 8)
+    let base_seq = std.bytes.load_u64_le(body, at + 16)
+    if version != WAL_VERSION || csum > 1 || flags > 1 || base_seq != next_seq || body_len > WAL_SANE_BODY {
+        return .Some(.None)
+    }
+    let tag: u64 = if csum == 0 { 8 } else { 32 }
+    .Some(.Some(at + kv.internal.WAL_HEADER_LEN + body_len + tag))
+}
+
+/// Judges `file`, the whole active log `wal-<wal_id>.log` of a database
+/// whose manifest says everything up to sequence `flushed_seq` is in
+/// tables.
+///
+/// `Holed` needs all of:
+/// - a sound segment header, and whole frames in sequence from the start;
+/// - after the last whole frame, sectors that are each either all zero or
+///   start with the mark, and a zero one before a non-zero one (without that
+///   it is a tail `kv` handles, or one it is right to refuse);
+/// - proof that the tail is one frame and the last: either its header
+///   survived, names the next sequence, and the file ends within the frame,
+///   or part of the header is in a lost sector and no whole frame follows
+///   anywhere in the tail.
+pub fn classify_wal(file: [u8], wal_id: u32, flushed_seq: u64) -> WalTail {
+    let seg = kv.internal.WAL_SEG_HEADER_LEN
+    if file.len() < seg || !has_wal_magic(file, 0) { return .Leave }
+    if std.bytes.load_u16_le(file, 4) != WAL_VERSION || std.bytes.load_u16_le(file, 6) != WAL_SEG_KIND { return .Leave }
+    if std.bytes.load_u32_le(file, 8) != wal_id || std.bytes.load_u64_le(file, 16) != flushed_seq + 1 { return .Leave }
+    let phys: [u8] = file[seg..]
+    let .Some(body) = wal_unmark(phys) else { return .Leave }
+
+    // The whole frames.
+    let at: u64 = 0
+    let next_seq: u64 = flushed_seq + 1
+    while kv.internal.wal_frame_at(body, at) is .Some(f) {
+        if !wal_frame_marked(phys, at, f.end) { break }
+        if f.base_seq != next_seq { return .Leave }
+        next_seq = f.base_seq + f.op_count.to_u64()
+        at = f.end
+    }
+    let ps = wal_phys_end(at)
+    if ps >= phys.len() { return .Leave }
+
+    // The tail, sector by sector.
+    let lost_before: bool = false
+    let holed: bool = false
+    let head_lost: bool = false
+    let head_end = wal_phys_end(at + kv.internal.WAL_HEADER_LEN)
+    let a = wal_sector_start(ps)
+    while a < phys.len() {
+        let b: u64 = if wal_sector_end(a) < phys.len() { wal_sector_end(a) } else { phys.len() }
+        let lo: u64 = if a < ps { ps } else { a }
+        if all_zero(phys[lo..b]) {
+            lost_before = true
+            if lo < head_end { head_lost = true }
+        } else {
+            if a >= WAL_HEAD_BYTES && a >= ps && phys[a] != WAL_SECTOR_MARK { return .Leave }
+            if lost_before { holed = true }
+        }
+        a = wal_sector_end(a)
+    }
+    if !holed { return .Leave }
+
+    // One frame, and the last.
+    match wal_next_frame_end(body, at, next_seq) {
+        .Some(.Some(end)) => {
+            if phys.len() > wal_phys_end(end) { return .Leave }
+        },
+        .Some(.None) => return .Leave,
+        .None => {
+            // A header that is all there and still does not check out was
+            // changed, not lost.
+            if !head_lost && phys.len() >= head_end { return .Leave }
+            let o = at + 1
+            while o + 4 <= body.len() {
+                if has_wal_magic(body, o) && kv.internal.wal_frame_at(body, o) is .Some(_) { return .Leave }
+                o += 1
+            }
+        },
+    }
+    .Holed { keep: seg + ps, next_seq }
+}
+
+/// The active log file of the `kv` database in `kv_dir`, by `kv`'s naming.
+priv fn wal_path(kv_dir: str, wal_id: u32) -> str {
+    std.path.join(kv_dir, "wal-${std.text.fmt_hex_u64(wal_id.to_u64(), 8)}.log")
+}
+
+/// Looks at the active log of the `kv` database in `kv_dir`, which `kv` has
+/// just refused, and cuts a holed final frame off it. Answers how many bytes
+/// it cut: zero when the log is not in that state and nothing was touched.
+///
+/// The cut bytes are first kept beside the log as `wal-<id>.log.holed-<seq>`
+/// (`kv` keeps its own cut tails as `.torn-<seq>`), then the log is
+/// truncated and synced. A crash in between leaves the hole in place and the
+/// next open repairs it again.
+priv fn repair_wal_tail(kv_dir: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let loaded: Option<kv.ManifestState> = try { kv.internal.manifest_load(kv_dir)? } catch { e => fail from_kv(e) }
+    let .Some(manifest) = loaded else { return 0 }
+    if manifest.wal_id == 0 { return 0 }
+    let path = wal_path(kv_dir, manifest.wal_id)
+    let file: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    let .Holed { keep, next_seq } = classify_wal(file, manifest.wal_id, manifest.flushed_seq) else { return 0 }
+    try {
+        std.sys.Fs.write("${path}.holed-${next_seq}", file.view_of()[keep..].to_vec())?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, keep)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    file.len() - keep
+}

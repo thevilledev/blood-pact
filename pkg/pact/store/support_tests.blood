@@ -1,0 +1,150 @@
+/// Shared by the store's tests: a scripted workload, its model on
+/// `MemoryStorage`, and the checks of the recovery contract.
+namespace pact.store
+
+priv const DIR: str = "/node"
+
+/// An entry whose payload is `size` bytes derived from its index and term.
+priv fn entry(index: u64, term: u64, size: u64) -> pact.pb.Entry {
+    let data: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { data.push(((index * 131 + term * 17 + i * 7) & 255).to_u8()) }
+    pact.pb.Entry { term: .Some(term), index: .Some(index), data: .Some(move data) }
+}
+
+/// Entries `from ..= to`, all of `term`.
+priv fn entries(from: u64, to: u64, term: u64, size: u64) -> Vec<pact.pb.Entry> {
+    let out: Vec<pact.pb.Entry> = []
+    for i in from..=to { out.push(entry(i, term, size)) }
+    out
+}
+
+priv fn hard_state(term: u64, vote: u64, commit: u64) -> pact.pb.HardState {
+    pact.pb.HardState { term: .Some(term), vote: .Some(vote), commit: .Some(commit) }
+}
+
+priv fn blob(seed: u64, size: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { data.push(((seed * 29 + i * 13 + 1) & 255).to_u8()) }
+    data
+}
+
+priv fn conf_state(voters: Vec<u64>) -> pact.pb.ConfState {
+    pact.pb.ConfState { voters: voters.clone(), auto_leave: .Some(false) }
+}
+
+/// A snapshot as a leader sends it.
+priv fn snapshot_at(index: u64, term: u64, voters: Vec<u64>, data: Option<Vec<u8>>) -> pact.pb.Snapshot {
+    pact.pb.Snapshot {
+        data: data.clone(),
+        metadata: .Some(pact.pb.SnapshotMetadata { conf_state: .Some(conf_state(voters)), index: .Some(index), term: .Some(term) }),
+    }
+}
+
+/// One call an application makes on its store.
+priv enum Step {
+    /// `Store.save`: one `Ready`.
+    Save { hs: Option<pact.pb.HardState>, ents: Vec<pact.pb.Entry>, snap: Option<pact.pb.Snapshot>, sync: bool }
+    /// `Store.create_snapshot`.
+    Snapshot { index: u64, voters: Vec<u64>, data: Option<Vec<u8>> }
+    /// `Store.compact`.
+    Compact { index: u64 }
+}
+
+/// Applies `step` to the model, as an application on `MemoryStorage` would
+/// (`process_append` in `pact.testkit`): snapshot, entries, hard state.
+priv fn model_step(mut m: pact.MemoryStorage, step: Step) fails { pact.StorageError } {
+    match step {
+        .Save { hs, ents, snap, .. } => {
+            if snap is .Some(s) { m.apply_snapshot(s)? }
+            m.append(ents)
+            if hs is .Some(h) { m.set_hard_state(h.clone()) }
+        },
+        .Snapshot { index, voters, data } => {
+            let _ = m.create_snapshot(index, .Some(conf_state(voters)), data)?
+        },
+        .Compact { index } => m.compact(index)?,
+    }
+}
+
+/// The model after the first `k` steps of `script`.
+priv fn model_after(script: [Step], k: u64) -> pact.MemoryStorage fails { pact.StorageError } {
+    let m = pact.MemoryStorage.new()
+    for i in 0..k { model_step(mut m, script[i])? }
+    m
+}
+
+/// Applies `step` to the durable store.
+priv fn store_step(mut st: Store, mut log: Mirror, step: Step) needs { std.sys.Fs } fails { Error } {
+    match step {
+        .Save { hs, ents, snap, sync } => st.save(mut log, hs, ents, snap, sync)?,
+        .Snapshot { index, voters, data } => {
+            let _ = st.create_snapshot(mut log, index, .Some(conf_state(voters)), data)?
+        },
+        .Compact { index } => st.compact(mut log, index)?,
+    }
+}
+
+/// Everything a `Storage` shows through the trait, for comparing two.
+@derive(Eq)
+priv struct Shown {
+    hard_state: pact.pb.HardState
+    conf_state: pact.pb.ConfState
+    first: u64
+    last: u64
+    /// Term of the placeholder before the first entry.
+    base_term: Option<u64>
+    ents: Vec<pact.pb.Entry>
+    snapshot: Option<pact.pb.Snapshot>
+}
+
+priv fn show<S: pact.Storage>(s: S) -> Shown {
+    let (hard_state, conf_state) = s.initial_state()
+    let first = s.first_index()
+    let last = s.last_index()
+    let ents: Vec<pact.pb.Entry> = if last >= first { (try s.entries(first, last + 1, std.u64.MAX)).ok() ?? [] } else { [] }
+    Shown {
+        hard_state, conf_state, first, last,
+        base_term: (try s.term(first - 1)).ok(),
+        ents,
+        snapshot: (try s.snapshot()).ok(),
+    }
+}
+
+/// The invariants of a store that follows Raft's rules: a contiguous log,
+/// terms that never decrease, a commit index inside the log, and a snapshot
+/// whose term agrees with the log where the log still covers it.
+priv fn invariants_hold(v: Shown) -> bool {
+    if v.last + 1 < v.first || v.ents.len() != v.last + 1 - v.first { return false }
+    let .Some(base) = v.base_term else { return false }
+    let prev = base
+    for i in 0..v.ents.len() {
+        if v.ents[i].index() != v.first + i || v.ents[i].term() < prev { return false }
+        prev = v.ents[i].term()
+    }
+    let commit = v.hard_state.commit()
+    if commit > v.last { return false }
+    if v.hard_state.term() < prev { return false }
+    let .Some(snap) = v.snapshot else { return false }
+    let si = snap.index()
+    if si + 1 == v.first && snap.term() != base { return false }
+    if si >= v.first && si <= v.last && snap.term() != v.ents[si - v.first].term() { return false }
+    // After a snapshot is installed the hard state of the same Ready names
+    // it: a commit index below the first index would be a separated batch.
+    commit + 1 >= v.first
+}
+
+/// A seeded generator: no global randomness in tests either.
+@derive(Copy)
+priv struct Rng {
+    state: u64
+}
+
+priv fn next(mut r: Rng) -> u64 {
+    let b: Vec<u8> = []
+    b.push_u64_be(r.state)
+    r.state = std.hash.xxh64(b, 0x5eed)
+    r.state >> 8
+}
+
+/// A number in `0..n`.
+priv fn below(mut r: Rng, n: u64) -> u64 { next(mut r) % n }
