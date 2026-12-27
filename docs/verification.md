@@ -421,8 +421,8 @@ times, and the trace of each violation. Add `BLOOD_NO_VERDICT_CACHE=1` to
 time a run that has passed before.
 
 `@tag("slow")` does not exclude a test: a bare `blood test` runs everything.
-CI therefore runs `blood test --skip-tag slow` in its `blood` job, on Linux
-and macOS, and the slow set in a `models` job, in a release build, one group
+On Linux, CI runs `blood test --skip-tag slow` in the `blood` job and the
+slow set in the `models` job, in a release build, one group
 after another so that memory stays under 5 GB:
 
 | Step of the `models` job | Tests | Release, two cores | Peak memory |

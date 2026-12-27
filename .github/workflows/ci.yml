@@ -21,11 +21,7 @@ env:
 
 jobs:
   blood:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +82,7 @@ jobs:
         run: blood test pkg/pact/runtime/ -k "mem:" --seeds 0:200
 
   go:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -107,7 +103,7 @@ jobs:
   # etcd-io/raft, then replayed through the Blood port. Every output must
   # match byte for byte.
   diff:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -146,7 +142,7 @@ jobs:
   # larger bounds and the store's full power-cut sweeps. The smaller ones run
   # in the blood job with everything else.
   models:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -213,7 +209,7 @@ jobs:
   # history must be linearizable and the nodes must end in the same state
   # (docs/kv.md, scripts/kill_test.sh).
   kill:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -261,7 +257,7 @@ jobs:
   # workload: the members must end in the same state, and the recorded
   # history must be linearizable (docs/interop.md, interop/mixed.sh).
   mixed:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
