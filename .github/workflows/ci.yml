@@ -68,8 +68,10 @@ jobs:
 
       # The large model-checking runs are tagged "slow" and run in the
       # models job, in a release build.
+      # The longest tests take about 20 s on four cores; the default limit of
+      # 30 s per test is too tight for a two-core runner.
       - name: Test
-        run: blood test --skip-tag slow
+        run: blood test --skip-tag slow --timeout 300
 
       # 256 seeds, one test each, and the sweep that requires every
       # "sometimes" site to be reached (docs/node.md).
