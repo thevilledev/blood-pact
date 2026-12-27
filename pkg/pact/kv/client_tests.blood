@@ -1,0 +1,38 @@
+namespace pact.kv
+
+priv fn client_header() -> Header { Header { cluster: 1, member: 1, term: 1, revision: 1 } }
+
+test "client: a failed redirect advances past the follower that supplied it" {
+    let c = Client.new(ClientOptions { endpoints: ["first:1", "second:2"] })
+    let op = c.begin(.Get { key: b"k".to_vec(), serializable: false }, 0)
+    let hint = Fault { code: .NotLeader, message: "", address: "old:3" }
+    let redirected = c.advance(mut op, 1, .Reply(Reply { header: client_header(), fault: .Some(hint) }))
+    assert redirected is .Send { to, .. } && to == "old:3"
+    let retry = c.advance(mut op, 2, .Unreached("offline"))
+    assert retry is .Send { to, .. } && to == "second:2"
+}
+
+test "client: a late or zero session id cannot start a write" {
+    let ids: Vec<u64> = [0, 1]
+    for id in ids {
+        let c = Client.new(ClientOptions { endpoints: ["first:1"], timeout_ms: 1 })
+        let op = c.begin(.Delete { session: 0, seq: 0, key: b"k".to_vec() }, 0)
+        assert c.advance(mut op, 0, .Nothing) is .Send { call: .OpenSession, .. }
+        let reply = Reply { header: client_header(), body: .Session { id } }
+        let now: u64 = if id == 0 { 1 } else { 1_000_000 }
+        assert c.advance(mut op, now, .Reply(reply)) is .End(.Failed(_))
+        assert c.stats.attempts == 1
+    }
+}
+
+test "client: an expired session at the deadline cannot start another session" {
+    let c = Client.new(ClientOptions { endpoints: ["first:1"], timeout_ms: 1 })
+    let op = c.begin(.Delete { session: 0, seq: 0, key: b"k".to_vec() }, 0)
+    assert c.advance(mut op, 0, .Nothing) is .Send { call: .OpenSession, .. }
+    let opened = Reply { header: client_header(), body: .Session { id: 1 } }
+    assert c.advance(mut op, 1, .Reply(opened)) is .Send { call: .Delete { .. }, .. }
+    let expired = Fault { code: .SessionNotFound, message: "evicted" }
+    let reply = Reply { header: client_header(), fault: .Some(expired) }
+    assert c.advance(mut op, 1_000_000, .Reply(reply)) is .End(.Failed(_))
+    assert c.stats.attempts == 2
+}

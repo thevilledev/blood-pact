@@ -160,7 +160,10 @@ pub fn Client.begin(mut c: Client, move call: Call, now: u64) -> Operation {
 }
 
 priv fn Client.send(mut c: Client, op: Operation, now: u64, after_ms: u64) -> Move {
-    let left_ms: u64 = if op.deadline > now { (op.deadline - now) / 1_000_000 } else { 0 }
+    if now >= op.deadline {
+        return op.end(Fault { code: .Unavailable, message: "the deadline passed before the next attempt" })
+    }
+    let left_ms: u64 = (op.deadline - now) / 1_000_000
     c.stats.attempts += 1
     if op.maybe { c.stats.retries_after_maybe += 1 }
     let wait: u64 = if left_ms > after_ms { left_ms - after_ms } else { 1 }
@@ -179,7 +182,8 @@ priv fn Operation.end(op: Operation, fault: Fault) -> Move {
 priv fn Client.again(mut c: Client, mut op: Operation, now: u64, move why: Fault, rotate: bool) -> Move {
     if rotate { c.rotate() }
     op.hops = 0
-    op.pause_ms = if op.pause_ms == 0 { c.options.backoff_ms } else if op.pause_ms * 2 > c.options.max_backoff_ms { c.options.max_backoff_ms } else { op.pause_ms * 2 }
+    let pause = if op.pause_ms == 0 { c.options.backoff_ms } else { op.pause_ms.saturating_mul(2) }
+    op.pause_ms = std.num.min(pause, c.options.max_backoff_ms)
     if now.saturating_add(op.pause_ms.saturating_mul(1_000_000)) >= op.deadline {
         return op.end(Fault { code: if op.maybe { why.code } else if why.code.maybe() { Code.Unavailable } else { why.code }, message: "gave up at the deadline; the last attempt: ${why.message}" })
     }
@@ -195,10 +199,7 @@ pub fn Client.advance(mut c: Client, mut op: Operation, now: u64, move heard: He
     // one too many does no harm.
     let repeatable: bool = !write || op.opening || op.call.session().0 != 0
     match move heard {
-        .Nothing => {
-            if now >= op.deadline { return op.end(Fault { code: .Unavailable, message: "the deadline passed before the first attempt" }) }
-            c.send(op, now, 0)
-        },
+        .Nothing => c.send(op, now, 0),
         .Unreached(why) => c.again(mut op, now, Fault { code: .Unavailable, message: "not reached: $why" }, true),
         .Broken(why) => {
             let fault = Fault { code: .UnknownOutcome, message: "no reply: $why" }
@@ -215,6 +216,7 @@ pub fn Client.advance(mut c: Client, mut op: Operation, now: u64, move heard: He
                     // The session is open: now the write itself, at the
                     // member that just answered.
                     let .Session { id } = reply.body else { return op.end(Fault { code: .Unavailable, message: "a session was opened and the reply does not name it" }) }
+                    if id == 0 { return op.end(Fault { code: .Unavailable, message: "the server returned a zero session id" }) }
                     c.session = id
                     c.seq = 1
                     c.stats.sessions_opened += 1
@@ -229,7 +231,9 @@ pub fn Client.advance(mut c: Client, mut op: Operation, now: u64, move heard: He
             match code {
                 .NotLeader => {
                     if fault.address.len() > 0 && op.hops < 3 && now < op.deadline {
-                        // Straight to the leader.
+                        // Resume at the next configured endpoint if this hint
+                    // fails. The same follower may keep giving a stale hint.
+                    if c.leader.len() == 0 { c.rotate() }
                         c.leader = fault.address.clone()
                         c.stats.redirects += 1
                         op.hops += 1
