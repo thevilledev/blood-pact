@@ -112,6 +112,9 @@ pub struct Config {
     pub seed: u64 = 0
 }
 
+/// The largest election interval whose randomized upper bound (2n - 1) fits in u64.
+pub const MAX_ELECTION_TICK: u64 = 0x8000_0000_0000_0000
+
 /// Checks the configuration and fills in defaults.
 pub fn Config.validate(mut c: Config) fails { ConfigError } {
     if c.id == NONE { fail ConfigError { what: "cannot use none as id" } }
@@ -119,6 +122,9 @@ pub fn Config.validate(mut c: Config) fails { ConfigError } {
     if c.heartbeat_tick == 0 { fail ConfigError { what: "heartbeat tick must be greater than 0" } }
     if c.election_tick <= c.heartbeat_tick {
         fail ConfigError { what: "election tick must be greater than heartbeat tick" }
+    }
+    if c.election_tick > MAX_ELECTION_TICK {
+        fail ConfigError { what: "election tick is too large to randomize" }
     }
     if c.max_uncommitted_entries_size == 0 { c.max_uncommitted_entries_size = NO_LIMIT }
     // By default, as many committed entries per Ready as fit in one message.

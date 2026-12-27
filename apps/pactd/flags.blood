@@ -207,6 +207,8 @@ priv fn Flags.finish(mut f: Flags) fails { BadFlags } {
     if f.tick_ms == 0 || f.tick_ms > 60_000 { fail BadFlags { message: "--tick-ms must be between 1 and 60000" } }
     if f.heartbeat_ticks == 0 { fail BadFlags { message: "--heartbeat-ticks must not be 0" } }
     if f.election_ticks <= f.heartbeat_ticks { fail BadFlags { message: "--election-ticks must be greater than --heartbeat-ticks" } }
+    if f.election_ticks > pact.MAX_ELECTION_TICK { fail BadFlags { message: "--election-ticks is too large to randomize" } }
+    if f.request_timeout_ms > std.u64.MAX / 1_000_000 { fail BadFlags { message: "--request-timeout-ms is too large for nanoseconds" } }
     if f.snapshot_every == 0 { fail BadFlags { message: "--snapshot-every must not be 0" } }
     if f.max_connections == 0 { fail BadFlags { message: "--max-connections must not be 0" } }
     if f.request_timeout_ms == 0 { fail BadFlags { message: "--request-timeout-ms must not be 0" } }

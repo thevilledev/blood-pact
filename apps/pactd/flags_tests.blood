@@ -68,3 +68,11 @@ test "flags: what is refused, and why" {
     assert bad(["--id", "1", "--data-dir", "d", "--log-level", "loud"]) == "--log-level: 'loud' is not debug, info, warn or error"
     assert bad(["--id", "1", "--data-dir", "d", "--listen-client", "nope"]) == "--listen-client: 'nope' is not host:port"
 }
+
+test "flags: the largest representable election and request intervals" {
+    let f = parse(["--id=1", "--data-dir=d", "--election-ticks=9223372036854775808", "--request-timeout-ms=18446744073709"])?
+    assert f.election_ticks == pact.MAX_ELECTION_TICK
+    assert f.request_timeout_ms == std.u64.MAX / 1_000_000
+    assert bad(["--id=1", "--data-dir=d", "--election-ticks=9223372036854775809"]) == "--election-ticks is too large to randomize"
+    assert bad(["--id=1", "--data-dir=d", "--request-timeout-ms=18446744073710"]) == "--request-timeout-ms is too large for nanoseconds"
+}
