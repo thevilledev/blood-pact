@@ -29,7 +29,8 @@ priv struct Outgoing {
     data: Vec<u8>
 }
 
-priv fn Outgoing.bytes(o: Outgoing) -> u64 { o.wire.len() + o.data.len() }
+/// What the item counts for against `Config.queue_max_bytes`.
+priv fn Outgoing.bytes(o: Outgoing) -> u64 { o.wire.len() }
 
 /// One slot of the peer table. A slot is free while `id` is 0. Its queue
 /// counters belong to the slot, not to the occupant: what was queued for a
@@ -60,6 +61,7 @@ priv struct PeerView {
 }
 
 /// One accepted connection's place in the books.
+@derive(Copy)
 priv struct Inbound {
     busy: bool = false
     /// Grows with everything that arrives, so that the connection's task can
@@ -93,7 +95,8 @@ pub struct GrpcTransport {
     priv halt: std.sync.Atomic<u32>
 }
 
-pub fn GrpcTransport.new(cfg: Config) -> GrpcTransport fails { ConfigError } {
+pub fn GrpcTransport.new(config: Config) -> GrpcTransport fails { ConfigError } {
+    let cfg: Config = config
     cfg.validate()?
     let peers: Vec<Peer> = []
     let queues: Vec<std.sync.Channel<Outgoing>> = Vec.new_linear()
@@ -195,6 +198,7 @@ priv fn GrpcTransport.snapshot_failed(t: GrpcTransport, to: u64) {
 }
 
 /// What `send` decided about one message.
+@derive(Copy)
 priv enum Admit {
     Queued { slot: u64, gen: u64 },
     NoPeer,
@@ -211,7 +215,10 @@ priv fn GrpcTransport.send_one(t: GrpcTransport, move msg: pact.pb.Message) {
     let snap: bool = is_snapshot(m)
     let data: Vec<u8> = if snap { take_snapshot_data(mut m) } else { [] }
     let size: u64 = m.size()
-    let bytes: u64 = size + data.len()
+    // Snapshot data is not counted against the queue's byte bound: Raft sends
+    // a peer one snapshot at a time, and the data is the caller's already.
+    let bytes: u64 = size
+    let too_large: bool = size > t.cfg.max_message_bytes || data.len() > t.cfg.max_snapshot_bytes
     let cfg: Config = t.cfg
     let verdict: Admit = t.core.with { mut c =>
         let found: Option<u64> = .None
@@ -226,7 +233,7 @@ priv fn GrpcTransport.send_one(t: GrpcTransport, move msg: pact.pb.Message) {
                 Admit.NoPeer
             },
             .Some(i) => {
-                if size > cfg.max_message_bytes {
+                if too_large {
                     c.stats.dropped_oversize += 1
                     Admit.Oversize
                 } else if c.peers[i].queued >= cfg.queue_capacity || c.peers[i].queued_bytes + bytes > cfg.queue_max_bytes {
@@ -373,6 +380,7 @@ pub fn GrpcTransport.run(t: GrpcTransport, listener: Listener)
 // ---------------------------------------------------------------------------
 // Sending
 
+@derive(Copy)
 priv struct StreamHandles {
     tx: grpc.CallSender
     rx: grpc.CallReceiver
@@ -448,11 +456,10 @@ priv fn GrpcTransport.probe(t: GrpcTransport, mut link: Link)
     } catch {
         proto.Error { .. } => fail grpc.Status.internal("probe answer does not decode"),
     }
-    if resp.cluster_id != t.cfg.cluster_id {
-        fail grpc.Status.failed_precondition("peer belongs to another cluster")
-    }
-    if resp.id != link.peer {
-        fail grpc.Status.failed_precondition("peer at this address is node ${resp.id}, not ${link.peer}")
+    match (try check_probe_answer(resp.cluster_id, resp.id, t.cfg.cluster_id, link.peer)) {
+        .Ok(_) => (),
+        .Err(.WrongCluster) => fail grpc.Status.failed_precondition("peer belongs to another cluster"),
+        .Err(_) => fail grpc.Status.failed_precondition("peer at this address is node ${resp.id}, not ${link.peer}"),
     }
     link.last_answer = std.sys.Clock.now()
     link.unread = 0
@@ -758,7 +765,7 @@ priv fn GrpcTransport.nap(t: GrpcTransport, link: Option<Link>) -> u64 needs { s
 /// failure. Ends when the transport stops.
 priv fn GrpcTransport.sender_loop(t: GrpcTransport, slot: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
-    let s = Sender { slot, jitter: Jitter.new(t.cfg.seed ^ (t.cfg.id << 32) ^ (slot + 1)) }
+    let s = Sender { slot, jitter: Jitter.for_link(t.cfg.seed, t.cfg.id, slot) }
     let queue: view std.sync.Channel<Outgoing> = t.queues[slot]
     let link: Option<Link> = .None
     loop {

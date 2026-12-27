@@ -27,6 +27,12 @@ test "unit: the default settings are valid and nonsense is refused" {
     c.queue_capacity = 0
     assert config_error(c) == "queue_capacity must not be zero"
     c = Config.new(1, 1)
+    c.max_inbound = 0
+    assert config_error(c) == "max_inbound must not be zero"
+    c = Config.new(1, 1)
+    c.inbound_idle_ms = 0
+    assert config_error(c) == "timeouts must not be zero"
+    c = Config.new(1, 1)
     c.call_timeout_ms = 0
     assert config_error(c) == "timeouts must not be zero"
     match (try GrpcTransport.new(c)) {
@@ -82,6 +88,19 @@ test "unit: backoff doubles to the cap, stays in the upper half, and follows the
     // A huge attempt count neither overflows nor leaves the cap.
     let far = backoff_ms(mut j, 1_000_000, 100, 5_000)
     assert far >= 2_500 && far <= 5_000
+}
+
+test "unit: links get generators of their own, whatever the ids" {
+    // Node ids are any 64-bit number: the largest must not trap.
+    let big = Jitter.for_link(7, 18_446_744_073_709_551_615, 15)
+    let _ = big.next()
+    let a = Jitter.for_link(7, 1, 0)
+    let b = Jitter.for_link(7, 1, 1)
+    let c = Jitter.for_link(7, 2, 0)
+    let again = Jitter.for_link(7, 1, 0)
+    let first: u64 = a.next()
+    assert first == again.next()
+    assert first != b.next() && first != c.next()
 }
 
 test "unit: SplitMix64 gives its published first outputs" {
@@ -209,4 +228,11 @@ test "unit: unseal checks cluster, destination, size, payload and sender, in tha
     assert (try unseal(seal_encoded(9, 1, 2, [0xff, 0xff]), 9, 2, 1_000)).err() == .Some(Reject.Malformed)
     assert (try unseal(seal_encoded(9, 3, 2, msg.encode()), 9, 2, 1_000)).err() == .Some(Reject.Malformed)
     assert (try unseal(seal_encoded(9, 1, 2, beat(1, 3, 100).encode()), 9, 2, 1_000)).err() == .Some(Reject.Malformed)
+}
+
+test "unit: a probe answer must come from the expected node of the same cluster" {
+    assert (try check_probe_answer(9, 2, 9, 2)).is_ok()
+    assert (try check_probe_answer(8, 2, 9, 2)).err() == .Some(Reject.WrongCluster)
+    assert (try check_probe_answer(9, 3, 9, 2)).err() == .Some(Reject.WrongDestination)
+    assert (try check_probe_answer(8, 3, 9, 2)).err() == .Some(Reject.WrongCluster)
 }

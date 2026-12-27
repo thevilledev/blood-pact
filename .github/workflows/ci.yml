@@ -62,6 +62,10 @@ jobs:
       - name: Lint
         run: blood lint
 
+      # The Blood code generated from proto/ must be what the generator writes.
+      - name: Generated code is current
+        run: scripts/gen_proto.sh check
+
       # The large model-checking runs are tagged "slow" and run in the
       # models job, in a release build.
       - name: Test

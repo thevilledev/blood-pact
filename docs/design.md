@@ -83,6 +83,9 @@ for a multi-node cluster under a nemesis. So:
 
 Not covered by the spike: TLS, a multi-node mesh, `reset_socket(fd)`.
 
+The transport is built: `docs/net.md` describes it, its limits and its tests.
+It has no TLS, because `pkg/tls` in 0.0.24 cannot authenticate a client.
+
 ### 3. Model checking with `pkg/verify`: works, with size limits
 
 Report: `docs/spikes/verify/REPORT.md`.

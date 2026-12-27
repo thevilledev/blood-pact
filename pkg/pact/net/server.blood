@@ -37,6 +37,7 @@ pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
 }
 
 /// The count kept for one open message stream.
+@derive(Copy)
 priv struct StreamTally {
     call: u32
     accepted: u64 = 0
@@ -240,8 +241,9 @@ priv fn serve(t: view GrpcTransport, handoff: std.sync.Channel<std.os.Fd>, slot:
 priv fn serve_socket(t: view GrpcTransport, handoff: std.sync.Channel<std.os.Fd>, slot: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Some(peer) = (try handoff.recv()).ok() else { return }
-    let accepted: Option<http.H2Socket> = try { .Some(http.H2Socket.accept(move peer, http.H2Config.streaming())?) } catch { _ => .None }
-    let .Some(socket) = move accepted else { return }
+    // A socket that cannot be prepared is closed by `accept`; there is
+    // nothing to serve.
+    let .Some(socket) = (try http.H2Socket.accept(move peer, http.H2Config.streaming())).ok() else { return }
     let service = Service {
         cluster_id: t.cfg.cluster_id,
         id: t.cfg.id,
@@ -279,7 +281,7 @@ priv fn wait_readable(mut poller: Option<std.sys.Poller>, timeout_ns: u64) needs
         .Some(p) => {
             let q: std.sys.Poller = p
             let events: Vec<std.sys.PollEvent> = []
-            let ok: bool = try { let _ = std.sys.Poll.wait(mut q, mut events, .Some(timeout_ns))?; true } catch { _ => false }
+            let ok: bool = (try std.sys.Poll.wait(mut q, mut events, .Some(timeout_ns))).is_ok()
             poller = .Some(q)
             if !ok { std.sys.Clock.sleep(std.time.nanos(timeout_ns)) }
         },
@@ -287,15 +289,19 @@ priv fn wait_readable(mut poller: Option<std.sys.Poller>, timeout_ns: u64) needs
     }
 }
 
+/// A poller that wakes when the listener has a connection waiting.
+priv fn listener_poller(listener: Listener) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p: std.sys.Poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut p, listener.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    p
+}
+
 /// Accepts connections until the transport stops, each on a task of its own.
 priv fn accept_loop(t: GrpcTransport, listener: Listener)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let _ = try std.sys.Net.set_nonblocking(listener.fd, true)
-    let poller: Option<std.sys.Poller> = try {
-        let p: std.sys.Poller = std.sys.Poll.open()?
-        std.sys.Poll.register_fd(mut p, listener.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-        .Some(p)
-    } catch { _ => .None }
+    // Without a poller the loop still works: it looks once per slice.
+    let poller: Option<std.sys.Poller> = (try listener_poller(listener)).ok()
     // Accepted sockets reach their tasks through this channel: a task cannot
     // be given a socket directly.
     let handoff = std.sync.Channel.unbounded<std.os.Fd>()
@@ -304,8 +310,8 @@ priv fn accept_loop(t: GrpcTransport, listener: Listener)
         let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         while !t.stopping() {
             loop {
-                let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener.fd)?) } catch { _ => .None }
-                let .Some(peer) = move got else { break }
+                // Nothing waiting, or an accept that failed: look again later.
+                let .Some(peer) = (try std.sys.Net.accept_nonblocking(listener.fd)).ok() else { break }
                 let place: Option<u64> = t.core.with { mut c =>
                     let free: Option<u64> = .None
                     for i in 0..c.inbound.len() {

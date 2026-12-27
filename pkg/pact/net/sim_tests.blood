@@ -266,7 +266,7 @@ priv fn raw_snapshot(id: u64, chunks: Vec<pact.v1.SnapshotChunk>, finish: bool) 
 
 test "sim: two endpoints exchange messages both ways, in order" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
-        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+        let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { a, b =>
             let log: Vec<str> = []
             let n: u64 = 20
             let out_a: Vec<pact.pb.Message> = []
@@ -299,7 +299,7 @@ test "sim: two endpoints exchange messages both ways, in order" (seed: u64) {
 
 test "sim: three endpoints exchange messages every way, each stream in order" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
-        let wrong: Vec<str> = sim_three(seed, { mut c => () }) { a, b, c =>
+        let wrong: Vec<str> = sim_three(seed, { mut _c => () }) { a, b, c =>
             let log: Vec<str> = []
             let n: u64 = 8
             Transport.send(a, beats(1, 2, 120, n))
@@ -332,7 +332,7 @@ test "sim: three endpoints exchange messages every way, each stream in order" (s
 
 test "sim: a partition loses messages, is reported once, and heals onto a new connection" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
-        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+        let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { a, b =>
             let log: Vec<str> = []
             let at_a: Vec<Event> = []
             let at_b: Vec<Event> = []
@@ -382,7 +382,7 @@ test "sim: a partition loses messages, is reported once, and heals onto a new co
 
 test "sim: a connection reset is reported and the next messages use a new connection" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
-        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+        let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { a, b =>
             let log: Vec<str> = []
             let at_a: Vec<Event> = []
             let at_b: Vec<Event> = []
@@ -412,21 +412,28 @@ test "sim: a connection reset is reported and the next messages use a new connec
 
 test "sim: added delay slows delivery and keeps the order" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
-        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+        let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { a, b =>
             let log: Vec<str> = []
             let at_b: Vec<Event> = []
             // Each chunk now takes 5 to 8 ms, each way.
             std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 5_000_000, max_jitter_ns: 3_000_000 })
+            // The first batch waits for the dial's probe and its answer, then
+            // travels itself: at least three delays.
             let t0: u64 = std.tasks.fiber_now()
-            for round in 0..6 {
+            Transport.send(a, beats(1, 2, 100, 5))
+            expect(mut log, sim_await(b, mut at_b, 3_000) { evs => has_received(evs, 5) }, "b got ${commits(at_b)}")
+            let first_ms: u64 = (std.tasks.fiber_now() - t0) / 1_000_000
+            expect(mut log, first_ms >= 15, "the first delayed batch arrived in $first_ms ms")
+            // Each later batch takes at least one delay.
+            let fastest: u64 = 1_000
+            for round in 1..6 {
+                let t1: u64 = std.tasks.fiber_now()
                 Transport.send(a, beats(1, 2, 100 + round * 5, 5))
-                sim_pass(3)
+                expect(mut log, sim_await(b, mut at_b, 3_000) { evs => has_received(evs, 5 * (round + 1)) }, "round $round: b got ${commits(at_b)}")
+                fastest = std.num.min(fastest, (std.tasks.fiber_now() - t1) / 1_000_000)
             }
-            expect(mut log, sim_await(b, mut at_b, 3_000) { evs => has_received(evs, 30) }, "b got ${commits(at_b)}")
-            let took_ms: u64 = (std.tasks.fiber_now() - t0) / 1_000_000
+            expect(mut log, fastest >= 5, "a delayed batch arrived in $fastest ms")
             expect(mut log, commits(at_b) == [100 + i for i in 0..30], "out of order: ${commits(at_b)}")
-            // A dial, a probe and its answer, then the messages: at least three delays.
-            expect(mut log, took_ms >= 15, "30 delayed messages arrived in $took_ms ms")
             expect(mut log, a.stats().unreachable == 0, "delay was taken for an outage")
             log
         }?
@@ -613,12 +620,22 @@ test "sim: a full queue drops the newest, counts it and stays bounded" (seed: u6
             // The byte bound: two appends of 1,500 bytes fit in 4,000, the third does not.
             Transport.send(a, [append(1, 2, 1, 1_500), append(1, 2, 2, 1_500), append(1, 2, 3, 1_500)])
             expect(mut log, a.queued(2) == 2, "queued by bytes ${a.queued(2)}")
-            // A snapshot that does not fit is reported failed at once.
+            let _ = Transport.poll(a, mut at_a)
+            expect(mut log, unreachable_count(at_a, 2) == 2, "second overflow reported ${unreachable_count(at_a, 2) - 1} times")
+            expect(mut log, a.stats().dropped_queue_full == 13, "dropped in all ${a.stats().dropped_queue_full}")
+            // Snapshot data does not count against the byte bound, but a
+            // snapshot into a queue that is full by count is reported failed
+            // at once.
             Transport.send(a, [snapshot(1, 2, 900, snapshot_bytes(5_000, seed))])
+            expect(mut log, a.queued(2) == 3, "a snapshot larger than the byte bound was not queued: ${a.queued(2)}")
+            Transport.send(a, beats(1, 2, 500, 5))
+            Transport.send(a, [snapshot(1, 2, 901, snapshot_bytes(100, seed))])
             let _ = Transport.poll(a, mut at_a)
             expect(mut log, snapshot_reports(at_a, 2) == [false], "snapshot into a full queue: ${snapshot_reports(at_a, 2)}")
-            expect(mut log, unreachable_count(at_a, 2) == 2, "second overflow reported ${unreachable_count(at_a, 2) - 1} times")
-            expect(mut log, a.stats().dropped_queue_full == 14, "dropped in all ${a.stats().dropped_queue_full}")
+            expect(mut log, a.stats().dropped_queue_full == 14, "dropped in the end ${a.stats().dropped_queue_full}")
+            // The first snapshot goes through.
+            expect(mut log, sim_await(a, mut at_a, 2_000) { evs => snapshot_reports(evs, 2).len() >= 2 }, "no status for the queued snapshot")
+            expect(mut log, snapshot_reports(at_a, 2) == [false, true], "snapshot statuses ${snapshot_reports(at_a, 2)}")
             log
         }?
         assert told(wrong) == ""
@@ -627,7 +644,7 @@ test "sim: a full queue drops the newest, counts it and stays bounded" (seed: u6
 
 test "sim: a full inbox drops what arrives and says so in the stream's answer" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
-        let wrong: Vec<str> = sim_two(seed, { mut c => c.inbox_capacity = 4 }) { a, b =>
+        let wrong: Vec<str> = sim_two(seed, { mut c => c.inbox_capacity = 4 }) { _a, b =>
             let log: Vec<str> = []
             let envelopes: Vec<pact.v1.Envelope> = [seal(SIM_CLUSTER, beat(1, 2, 100 + i)) for i in 0..10]
             let answer: str = raw_stream(2, envelopes)
@@ -647,7 +664,7 @@ test "sim: a full inbox drops what arrives and says so in the stream's answer" (
 
 test "sim: envelopes for another cluster or another node end the stream and are counted" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
-        let wrong: Vec<str> = sim_two(seed, { mut c => () }) { a, b =>
+        let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { _a, b =>
             let log: Vec<str> = []
             let good = seal(SIM_CLUSTER, beat(1, 2, 100))
             let other_cluster = seal(SIM_CLUSTER + 1, beat(1, 2, 101))
@@ -800,6 +817,11 @@ test "sim: a snapshot with a bad checksum, a gap or a missing end is refused" (s
             expect(mut log, at_b.len() == 1, "b was handed ${at_b.len()} snapshots")
             let st: Stats = b.stats()
             expect(mut log, st.snapshots_received == 1 && st.snapshots_rejected == 7, "b counted ${st.snapshots_received} received, ${st.snapshots_rejected} rejected")
+            // The sending side refuses a snapshot over the limit before it is queued.
+            Transport.send(a, [snapshot(1, 2, 950, snapshot_bytes(60_000, 2))])
+            let at_a: Vec<Event> = []
+            let _ = Transport.poll(a, mut at_a)
+            expect(mut log, snapshot_reports(at_a, 2) == [false] && a.stats().dropped_oversize == 1, "an oversized snapshot at send: ${snapshot_reports(at_a, 2)}, ${a.stats().dropped_oversize} dropped")
             log
         }?
         assert told(wrong) == ""
@@ -843,10 +865,13 @@ test "sim: peers are added, removed and re-addressed while running" (seed: u64) 
             let _ = Transport.poll(b, mut at_b)
             expect(mut log, commits(at_b) == [101] && commits(at_m) == [102], "old address ${commits(at_b)}, new address ${commits(at_m)}")
             expect(mut log, a.stats().connects == 2, "connects after the move ${a.stats().connects}")
-            // Removed: dropped again, and the link is closed.
+            // Removed: dropped again, and the link is closed, at both ends.
+            let open_before: u64 = std.sim.NetCtrl.open_socket_count()
             Transport.remove_peer(a, 2)
             Transport.send(a, [beat(1, 2, 103)])
             sim_pass(100)
+            let open_after: u64 = std.sim.NetCtrl.open_socket_count()
+            expect(mut log, open_after + 2 == open_before, "remove_peer left the link open: $open_before sockets before, $open_after after")
             let _ = Transport.poll(moved, mut at_m)
             expect(mut log, commits(at_m) == [102], "after remove_peer the peer got ${commits(at_m)}")
             expect(mut log, a.stats().dropped_no_peer == 2, "after remove_peer dropped ${a.stats().dropped_no_peer}")
@@ -878,5 +903,97 @@ test "sim: peers are added, removed and re-addressed while running" (seed: u64) 
         }
         assert told(wrong) == ""
         assert std.sim.NetCtrl.open_socket_count() == 3
+    }
+}
+
+test "sim: a quiet link is no outage: its stream is renewed, and an idle connection is closed and reopened" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(seed, { mut c => c.idle_close_ms = 1_500 }) { a, b =>
+            let log: Vec<str> = []
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            Transport.send(a, [beat(1, 2, 100)])
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 1) }, "first message: ${commits(at_b)}")
+            let busy: u64 = std.sim.NetCtrl.open_socket_count()
+            // Quiet for longer than a stream may live (200 ms, deadline at 400 ms).
+            sim_pass(800)
+            let quiet: Stats = a.stats()
+            expect(mut log, quiet.streams_closed == 1, "streams ended while quiet: ${quiet.streams_closed}")
+            Transport.send(a, [beat(1, 2, 101)])
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 2) }, "after a quiet spell: ${commits(at_b)}")
+            let again: Stats = a.stats()
+            expect(mut log, again.connects == 1 && again.link_failures == 0, "after a quiet spell: ${again.connects} connects, ${again.link_failures} link failures")
+            // Quiet for longer than a connection is kept: it is closed at both ends.
+            sim_pass(2_000)
+            let idle: u64 = std.sim.NetCtrl.open_socket_count()
+            expect(mut log, idle + 2 == busy, "sockets open: $busy while busy, $idle after the idle close")
+            Transport.send(a, [beat(1, 2, 102)])
+            expect(mut log, sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 3) }, "after the idle close: ${commits(at_b)}")
+            let _ = Transport.poll(a, mut at_a)
+            let end: Stats = a.stats()
+            expect(mut log, end.connects == 2, "connects after the idle close: ${end.connects}")
+            expect(mut log, end.link_failures == 0 && end.unreachable == 0 && at_a.len() == 0, "a quiet link was taken for an outage: ${end.link_failures} link failures, ${end.unreachable} unreachable")
+            expect(mut log, commits(at_b) == [100, 101, 102], "b got ${commits(at_b)}")
+            // A peer that goes away during a quiet spell is found out by the
+            // probe before the next message is written into the void. (Within
+            // 200 ms of its last answer the peer is trusted without one.)
+            sim_pass(700)
+            sim_cut(2)
+            Transport.send(a, [beat(1, 2, 103)])
+            expect(mut log, sim_await(a, mut at_a, 1_000) { evs => unreachable_count(evs, 2) == 1 }, "the vanished peer was not reported")
+            let gone: Stats = a.stats()
+            expect(mut log, gone.sent == 3 && gone.dropped_unreachable == 1, "to a vanished peer: ${gone.sent} sent in all, ${gone.dropped_unreachable} dropped")
+            log
+        }?
+        assert told(wrong) == ""
+    }
+}
+
+/// VM steps spent from `since` until now, in thousands.
+priv fn ksteps(since: u64) -> u64 { (std.perf.steps() - since) / 1_000 }
+
+test "sim: cost: VM steps for a dial, a message, a stream renewal, a snapshot and an idle second" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let wrong: Vec<str> = sim_two(1, { mut c =>
+            c.snapshot_chunk_bytes = 8_192
+            c.stream_max_bytes = 32_768
+        }) { a, b =>
+            let log: Vec<str> = []
+            let at_a: Vec<Event> = []
+            let at_b: Vec<Event> = []
+            // 1. The first message: dial, probe, open the stream, send.
+            let s0: u64 = std.perf.steps()
+            Transport.send(a, [beat(1, 2, 1)])
+            let _ = sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 1) }
+            let dial: u64 = ksteps(s0)
+            // 2. A hundred messages on the open stream.
+            let s1: u64 = std.perf.steps()
+            Transport.send(a, beats(1, 2, 100, 100))
+            let _ = sim_await(b, mut at_b, 1_000) { evs => has_received(evs, 101) }
+            let hundred: u64 = ksteps(s1)
+            // 3. A quiet second: one stream renewal, then nothing but waiting.
+            let s2: u64 = std.perf.steps()
+            sim_pass(1_000)
+            let quiet: u64 = ksteps(s2)
+            let s3: u64 = std.perf.steps()
+            sim_pass(1_000)
+            let idle: u64 = ksteps(s3)
+            // 4. A snapshot of 100,000 bytes in chunks of 8 KiB.
+            let s4: u64 = std.perf.steps()
+            Transport.send(a, [snapshot(1, 2, 900, snapshot_bytes(100_000, 1))])
+            let _ = sim_await(a, mut at_a, 5_000) { evs => snapshot_reports(evs, 2).len() >= 1 }
+            let snap: u64 = ksteps(s4)
+            expect(mut log, has_received(at_b, 101) && snapshot_reports(at_a, 2) == [true], "the workload did not complete")
+            // Measured on 0.0.24, in thousands of steps, all fibers of both
+            // nodes together: 344, 2,308, 2,159, 1,948 and 8,538. The bounds
+            // leave room for a factor of three; a test case may use 200,000.
+            expect(mut log, dial < 1_000, "first message: $dial thousand steps")
+            expect(mut log, hundred < 7_000, "a hundred messages: $hundred thousand steps")
+            expect(mut log, quiet < 6_500, "a second with a stream renewal: $quiet thousand steps")
+            expect(mut log, idle < 6_000, "an idle second: $idle thousand steps")
+            expect(mut log, snap < 26_000, "a snapshot of 100,000 bytes: $snap thousand steps")
+            log
+        }?
+        assert told(wrong) == ""
     }
 }

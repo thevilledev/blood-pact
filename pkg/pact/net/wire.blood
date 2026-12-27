@@ -39,6 +39,14 @@ pub fn check_route(cluster_id: u64, to: u64, local_cluster: u64, local_id: u64) 
     if to != local_id { fail Reject.WrongDestination }
 }
 
+/// Checks the answer to a probe: it must come from node `peer` of the
+/// sender's own cluster. A node of this package refuses a misdirected probe
+/// itself; this is the sender's own check, for a peer that does not.
+pub fn check_probe_answer(cluster_id: u64, id: u64, local_cluster: u64, peer: u64) fails { Reject } {
+    if cluster_id != local_cluster { fail Reject.WrongCluster }
+    if id != peer { fail Reject.WrongDestination }
+}
+
 /// Decodes a payload of at most `max` bytes and checks it against the `from`
 /// and `to` it travelled under.
 pub fn decode_payload(wire: [u8], from: u64, to: u64, max: u64) -> pact.pb.Message fails { Reject } {

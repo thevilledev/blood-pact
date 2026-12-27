@@ -47,6 +47,8 @@ State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 | A node restarted from the store carries on | `-k restart`: a `RawNode` stopped at 11 points of an election, proposal, conf-change, snapshot, follower and snapshot-install scenario | shown in simulation |
 | Writes torn inside a 512-byte sector | `slow` sweep with the simulator's sub-sector tears | not claimed: the store never opens wrong, but 2 of 10,304 cuts needed the WAL tail removed by hand |
 | Behaviour on a real disk under a real power cut | none | unproven |
+| The transport carries each `raftpb.Message` as the bytes etcd's `raftpb` writes; Go protobuf with the etcd types reads what Blood sends and Blood reads what Go sends | `-k wire` in `pkg/pact/net` over the 200+ `Message` vectors, and two corpora checked from both sides (`interop/go/transport`) | shown |
+| The transport delivers at most once and in order on a stream, reports an unreachable peer once per outage and the outcome of every snapshot, refuses what is misaddressed, malformed or too large, and holds bounded memory per peer | `-k sim` in `pkg/pact/net`: 16 scenarios on the network simulator, 8 seeds each (64 in a manual sweep); `-k live`: three nodes on localhost sockets | shown in simulation and on loopback. Not shown: real networks, TLS (there is none). See `docs/net.md` |
 | A cluster of Blood nodes stays safe and live under crashes and partitions | simulated-cluster seed sweep (M5) | unproven |
 | The KV server is linearizable | history checker over the sweep, and a real-process kill test (M6) | unproven |
 

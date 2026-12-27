@@ -41,8 +41,11 @@ pkg/pact/testkit/  port of etcd's interaction test environment
 pkg/pact/model/    message-level Raft model; the core is proved to refine it
 pkg/pact/confmodel/ model of membership change
 pkg/pact/store/    durable Storage on Blood's kv
+pkg/pact/net/      transport: Raft messages over gRPC, and an in-process twin
+proto/             the transport's protocol (scripts/gen_proto.sh generates from it)
 scripts/mutants.sh plants bugs in the core; the proofs must fail
 tools/replay/      replays interaction scripts through the core
+tools/protogen/    runs Blood's proto.gen for scripts/gen_proto.sh
 testdata/etcd/     etcd's data-driven test files, unmodified (see PROVENANCE.md)
 testdata/oracle/   200 random scripts with etcd's recorded output
 interop/go/        Go harness built on the real etcd raft: wire vectors, script oracle

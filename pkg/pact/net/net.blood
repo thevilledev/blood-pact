@@ -57,7 +57,8 @@ pub struct Stats {
     /// Messages dropped by `send` because their destination is not a peer.
     pub dropped_no_peer: u64 = 0
     /// Messages dropped by `send` because they are larger than
-    /// `Config.max_message_bytes`.
+    /// `Config.max_message_bytes`, or carry a snapshot larger than
+    /// `Config.max_snapshot_bytes`.
     pub dropped_oversize: u64 = 0
     /// Messages dropped because their peer was removed while they were queued.
     pub dropped_removed: u64 = 0
@@ -123,8 +124,8 @@ pub struct Config {
     pub max_peers: u64 = 16
     /// Messages queued for one peer before `send` starts to drop.
     pub queue_capacity: u64 = 4096
-    /// Bytes queued for one peer, snapshot data included, before `send` starts
-    /// to drop.
+    /// Bytes of encoded messages queued for one peer before `send` starts to
+    /// drop. Snapshot data is not counted.
     pub queue_max_bytes: u64 = 67_108_864
     /// Received messages held for the owner before the receiver starts to drop.
     pub inbox_capacity: u64 = 4096
@@ -191,7 +192,9 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
     if c.stream_max_bytes == 0 || c.stream_max_bytes > MAX_MESSAGE_BYTES_LIMIT {
         fail ConfigError { message: "stream_max_bytes must be between 1 and $MAX_MESSAGE_BYTES_LIMIT" }
     }
-    if c.connect_timeout_ms == 0 || c.call_timeout_ms == 0 || c.stream_max_age_ms == 0 || c.snapshot_timeout_ms == 0 {
+    if c.max_inbound == 0 { fail ConfigError { message: "max_inbound must not be zero" } }
+    if c.connect_timeout_ms == 0 || c.call_timeout_ms == 0 || c.stream_max_age_ms == 0 || c.snapshot_timeout_ms == 0
+        || c.idle_close_ms == 0 || c.inbound_idle_ms == 0 {
         fail ConfigError { message: "timeouts must not be zero" }
     }
     if c.backoff_base_ms == 0 || c.backoff_cap_ms < c.backoff_base_ms {
@@ -244,12 +247,22 @@ pub fn HostPort.parse(address: str) -> HostPort fails { ConfigError } {
 
 /// SplitMix64: the seeded generator behind the reconnection delays. Not for
 /// anything that needs secrecy.
+@derive(Copy)
 pub struct Jitter {
     priv state: u64
 }
 
 pub fn Jitter.new(seed: u64) -> Jitter {
     Jitter { state: seed }
+}
+
+/// A generator for one link: `seed` stirred with two numbers that tell the
+/// link apart (a node id and a peer slot), so that links do not share delays.
+pub fn Jitter.for_link(seed: u64, a: u64, b: u64) -> Jitter {
+    let j = Jitter.new(seed)
+    j.state = j.next() ^ a
+    j.state = j.next() ^ b
+    j
 }
 
 @overflow(wrap)
