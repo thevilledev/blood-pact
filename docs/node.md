@@ -38,10 +38,15 @@ Node<M: StateMachine>      linear; every method that writes needs std.sys.Fs
 | `skip(index, term)` | an entry with nothing for the state machine (a leader's empty entry, a configuration change): only the applied index moves |
 | `snapshot() -> Vec<u8>` | the whole state as of the last applied entry |
 | `restore(index, term, data) -> bool` | replace the state; `false` stops the node |
+| `conf_change(index, term, change, conf)` | a configuration change was applied: the change as it is in the log, context bytes included, and the configuration it left. Optional; the default is `skip` |
 
 Configuration changes are applied by the driver (`RawNode.apply_conf_change`),
 not by the state machine. The state machine is told the index through `skip`,
-so that its snapshot is the state at that index.
+so that its snapshot is the state at that index. A state machine that keeps
+something per member implements `conf_change` instead: it then sees every
+change in log order with everything else, so its snapshot holds what it
+keeps. `pact.runtime` keeps the members' addresses that way
+(`docs/runtime.md`).
 
 Inputs: `tick`, `step(msg)`, `propose(data)`, `propose_conf_change(cc)`,
 `read_index(ctx)`, `campaign`, `transfer_leader(to)`,
@@ -163,7 +168,8 @@ When the store is empty and `Options.peers` is not, the node is bootstrapped
 as etcd's `StartNode` does (`RawNode.bootstrap`): one committed
 `ConfChangeAddNode` entry per peer, at term 1. Every first member is given
 the same peers. A node that joins later is opened with no peers and waits to
-be added.
+be added. `Options.contexts` gives each of those entries its context bytes
+(etcd's `Peer.Context`), one per peer, the same on every first member.
 
 The other way, an initial snapshot that holds the membership, was not taken:
 with `bootstrap` the first members appear as applied configuration changes
@@ -187,8 +193,9 @@ configuration in force, the snapshot index and the first and last index of
 the stored log, the number of unresolved proposals, the failure if any, and
 on the leader one `Peer` per node: matched and next index, replication state,
 learner, recently active. `Node.durable()` is what the store holds;
-`Node.stats()` counts readies, applied entries, snapshots, installs,
-compactions, refused messages and repaired bytes.
+`Node.stats()` counts readies, of those the ones that had to be synced
+(`writes`: one batch of the store each), applied entries, snapshots,
+installs, compactions, refused messages and repaired bytes.
 
 ### Removing a node
 

@@ -689,3 +689,113 @@ test "node: a restarted node whose configuration lags its log does not elect its
         assert nodes[0].term() > term && !nodes[0].is_leader()
     }
 }
+
+/// A state machine that keeps what it was told about configuration
+/// changes: `(index, context, voters after)`.
+priv struct Book {
+    applied: u64 = 0
+    changes: Vec<(u64, Vec<u8>, Vec<u64>)> = []
+    skipped: u64 = 0
+}
+
+impl StateMachine for Book {
+    fn apply(mut sm: Self, index: u64, term: u64, data: [u8]) -> Vec<u8> {
+        let _ = term
+        let _ = data
+        sm.applied = index
+        []
+    }
+    fn skip(mut sm: Self, index: u64, term: u64) {
+        let _ = term
+        sm.applied = index
+        sm.skipped += 1
+    }
+    fn snapshot(sm: Self) -> Vec<u8> { command(sm.applied) }
+    fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool {
+        let _ = term
+        let _ = data
+        sm.applied = index
+        true
+    }
+    fn conf_change(mut sm: Self, index: u64, term: u64, change: pact.pb.ConfChangeI, conf: pact.pb.ConfState) {
+        let _ = term
+        sm.applied = index
+        let context: Vec<u8> = match change {
+            .V1(c) => c.context().to_vec(),
+            .V2(c) => c.context().to_vec(),
+        }
+        sm.changes.push((index, context, conf.voters.clone()))
+    }
+}
+
+test "node: the state machine is told every configuration change, with its context and the configuration it left" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let o = options(1, [1, 2])
+        o.contexts = [b"one", b"two"]
+        let n = Node.open("/book", o, Book {})?
+        defer Node.close_quiet(move n)
+        let out = Output {}
+        n.advance_ready(mut out)?
+        // The first members are told through the bootstrap entries, each
+        // with the context it was given. The configuration is whole from
+        // the first entry on: `bootstrap` installs it before any is applied.
+        let want: Vec<(u64, Vec<u8>, Vec<u64>)> = [(1, b"one", [1, 2]), (2, b"two", [1, 2])]
+        assert n.state_machine().changes == want
+        assert n.state_machine().skipped == 0 && n.state_machine().applied == 2
+        // A list of contexts that does not match the peers is refused.
+        let bad = options(1, [1, 2])
+        bad.contexts = [b"one"]
+        let opened: Result<(), Error> = try {
+            let m = Node.open("/book2", bad, Book {})?
+            Node.close_quiet(move m)
+        }
+        assert opened == .Err(Error.Config)
+    }
+}
+
+test "node: a later change reaches the state machine with its context; a state machine without the method is skipped" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let n = Node.open("/book", options(1, [1]), Book {})?
+        defer Node.close_quiet(move n)
+        let out = Output {}
+        n.advance_ready(mut out)?
+        n.campaign()?
+        n.advance_ready(mut out)?
+        let cc = pact.pb.ConfChangeI.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddLearnerNode), node_id: .Some(7), context: .Some(b"seven") })
+        let at = index_of(n.propose_conf_change(cc)?)
+        n.advance_ready(mut out)?
+        let changes = n.state_machine().changes
+        assert changes.len() == 2
+        assert changes[1].0 == at && changes[1].1 == b"seven" && changes[1].2 == [1]
+        assert n.status().conf.learners == [7]
+        // The leader's empty entry was a `skip`, the two changes were not.
+        assert n.state_machine().skipped == 1
+        // `Tape` does not implement `conf_change`: it sees a `skip`.
+        let t = Node.open("/tape", options(1, [1]), Tape {})?
+        defer Node.close_quiet(move t)
+        t.advance_ready(mut out)?
+        assert t.state_machine().applied == 1 && t.state_machine().commands.len() == 0
+    }
+}
+
+test "node: writes counts the readies that had to be synced, not the ones that only moved the commit index" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let nodes: Vec<Node<Tape>> = Vec.new_linear()
+        defer close_all(move nodes)
+        let outs = outputs(3)
+        cluster(3, mut nodes, mut outs, 0, 0)?
+        let w0 = nodes[0].stats().writes
+        let r0 = nodes[0].stats().readies
+        // Twenty proposals before the leader handles anything: one batch.
+        for c in 0u64..20 { let _ = nodes[0].propose(command(c))? }
+        nodes[0].advance_ready(mut outs[0])?
+        assert nodes[0].stats().writes == w0 + 1
+        assert pump(mut nodes, mut outs, [])?
+        assert nodes[0].applied() == 24
+        // Committing and applying them cost readies, but no further write.
+        assert nodes[0].stats().writes == w0 + 1
+        assert nodes[0].stats().readies > r0 + 1
+        // A follower wrote them in one batch too.
+        assert nodes[1].state_machine().commands.len() == 20
+    }
+}

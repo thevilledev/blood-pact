@@ -40,6 +40,18 @@ pub trait StateMachine {
     /// Replaces the state with a snapshot taken at `index`. False if `data`
     /// is not a snapshot of this state machine: the node stops.
     fn restore(mut sm: Self, index: u64, term: u64, data: [u8]) -> bool;
+    /// A configuration change was applied at `index`: `change` as it is in
+    /// the log, context bytes included, and `conf`, the configuration it
+    /// left. The node has applied it already; a state machine that keeps
+    /// something per member (an address book, say) learns of the change
+    /// here, in log order with everything else, so that its snapshot holds
+    /// it. Called in place of `skip` for such an entry; the default is
+    /// `skip`.
+    fn conf_change(mut sm: Self, index: u64, term: u64, change: pact.pb.ConfChangeI, conf: pact.pb.ConfState) {
+        let _ = change
+        let _ = conf
+        sm.skip(index, term)
+    }
 }
 
 /// What the node was doing when it stopped.
@@ -101,6 +113,10 @@ pub struct Options {
     /// when the store is empty. Empty for a node that joins an existing
     /// cluster; it then waits for the leader.
     pub peers: Vec<u64> = []
+    /// The context bytes of each first member's `ConfChangeAddNode` entry,
+    /// in the order of `peers` (etcd's `Peer.Context`): empty, or one per
+    /// peer. Every first member must be given the same.
+    pub contexts: Vec<Vec<u8>> = []
     /// Take a snapshot of the state machine once this many entries have
     /// been applied since the last one. Zero: never.
     pub snapshot_every: u64 = 10000
@@ -240,6 +256,11 @@ pub struct Durable {
 pub struct Stats {
     /// `Ready`s handled.
     pub readies: u64 = 0
+    /// Of those, how many had something that must be on disk before the
+    /// node goes on (entries, a new term or vote, a snapshot): each is one
+    /// synced batch of the store. The others moved only the commit index,
+    /// which the store holds back.
+    pub writes: u64 = 0
     /// Entries applied; of those, how many were already applied before the
     /// snapshot index was known, i.e. came back after a restart.
     pub applied: u64 = 0
@@ -305,8 +326,12 @@ pub fn Node.open<M: StateMachine>(dir: str, options: Options, move sm: M) -> Nod
     config.applied = applied
     let raw = try { pact.RawNode.new(config, move log)? } catch { pact.ConfigError { .. } => fail Error.Config }
     if empty && options.peers.len() > 0 {
+        if options.contexts.len() != 0 && options.contexts.len() != options.peers.len() { fail Error.Config }
         let peers: Vec<pact.Peer> = []
-        for id in options.peers { peers.push(pact.Peer { id }) }
+        for i in 0..options.peers.len() {
+            let context: Option<Vec<u8>> = if options.contexts.len() > 0 { .Some(options.contexts[i].clone()) } else { .None }
+            peers.push(pact.Peer { id: options.peers[i], context })
+        }
         try { raw.bootstrap(peers)? } catch { pact.BootstrapError { .. } => fail Error.Config }
     }
     let stats = Stats { repaired_bytes: store.repaired_bytes() }
@@ -506,7 +531,7 @@ priv fn apply_entry<M: StateMachine>(mut n: Node<M>, e: pact.pb.Entry, mut out: 
                 _ => fail halt(mut n, .Apply, .BadEntry),
             }
             n.conf = n.raw.apply_conf_change(cc)
-            n.sm.skip(index, term)
+            n.sm.conf_change(index, term, cc, n.conf)
             a.kind = .ConfChange
             a.conf = .Some(n.conf.clone())
         },
@@ -589,6 +614,7 @@ pub fn Node.advance_ready<M: StateMachine>(mut n: Node<M>, mut out: Output) need
         let saved = try n.store.save_ready(mut n.raw.raft.raft_log.storage, rd)
         if saved is .Err(e) { fail halt(mut n, if installing { Phase.SaveSnapshot } else { Phase.Save }, .Store(e)) }
         n.stats.readies += 1
+        if rd.must_sync || installing { n.stats.writes += 1 }
         if rd.entries.len() > 0 && n.pending.len() > 0 { displaced(mut n, rd.entries[rd.entries.len() - 1].index(), mut out) }
         // 2. Send.
         for m in rd.messages {
