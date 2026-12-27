@@ -1,0 +1,39 @@
+namespace pact.runtime
+
+/// Written by etcd's Go code: `interop/go/gopact/bootstrap_test.go`.
+priv const BOOTSTRAP_GO: str = "testdata/vectors/bootstrap_go.txt"
+
+/// A node of a new cluster starts from the log a Go node on etcd-io/raft
+/// starts from: the same entries, byte for byte, one per first member with
+/// the member's address as its context. In a mixed cluster the first
+/// members never send each other these entries; each writes its own.
+test "vectors: the first entries of a new cluster are the bytes etcd's Bootstrap writes" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(BOOTSTRAP_GO)?
+        let peers: Vec<pact.Peer> = []
+        let want: Vec<str> = []
+        let commit: u64 = 0
+        for line in text.split("\n") {
+            let words: Vec<str> = line.split(" ")
+            if words.len() == 3 && words[0] == "peer" {
+                let id: u64 = std.num.parse_u64(words[1])?
+                peers.push(pact.Peer { id, context: .Some(encode_context([Member { id, address: words[2].clone() }])) })
+            }
+            if words.len() == 3 && words[0] == "entry" { want.push(words[2].clone()) }
+            if words.len() == 2 && words[0] == "commit" { commit = std.num.parse_u64(words[1])? }
+        }
+        assert peers.len() == 3 && want.len() == 3 && commit == 3
+        let config = pact.Config { id: 1, election_tick: 10, heartbeat_tick: 1, max_size_per_msg: 1_048_576, max_inflight_msgs: 256 }
+        let rn = pact.RawNode.new(config, pact.MemoryStorage.new())?
+        rn.bootstrap(peers)?
+        let rd = rn.ready()
+        let got: Vec<str> = [std.enc.hex_str(e.encode()) for e in rd.entries]
+        assert got == want
+        assert rd.hard_state is .Some(hs) && hs.commit() == commit
+        // One byte of an address changed, and the entry is another.
+        let other: Vec<pact.Peer> = [pact.Peer { id: 1, context: .Some(encode_context([Member { id: 1, address: "127.0.0.1:2391" }])) }]
+        let rn2 = pact.RawNode.new(config, pact.MemoryStorage.new())?
+        rn2.bootstrap(other)?
+        assert std.enc.hex_str(rn2.ready().entries[0].encode()) != want[0]
+    }
+}

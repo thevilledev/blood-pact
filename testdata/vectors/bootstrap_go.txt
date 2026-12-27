@@ -1,0 +1,10 @@
+# The first log entries of a new cluster, as go.etcd.io/raft/v3 v3.7.0 writes them
+# (RawNode.Bootstrap), with the member's address as each entry's context.
+# Written by: go test ./gopact -run TestBootstrapLog -update
+peer 1 127.0.0.1:2381
+peer 2 127.0.0.1:2382
+peer 3 [::1]:2383
+entry 1 080110011801222110001801221b504d413100000000000000010e3132372e302e302e313a32333831
+entry 2 080110011802222110001802221b504d413100000000000000020e3132372e302e302e313a32333832
+entry 3 080110011803221d100018032217504d413100000000000000030a5b3a3a315d3a32333833
+commit 3
