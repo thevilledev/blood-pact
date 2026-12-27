@@ -2,7 +2,7 @@
 
 Blood Pact is a port of [etcd-io/raft](https://github.com/etcd-io/raft) v3.7.0
 (commit `b867cf13f6bc0dae21204302df97bc2355c3af55`) to Blood 0.0.24. This file
-records the decisions the code depends on, the results of the M0 spikes, and
+records the decisions the code depends on, the results of the first spikes, and
 every place the port departs from the original plan or from the Go source.
 
 ## Decisions
@@ -21,7 +21,7 @@ every place the port departs from the original plan or from the Go source.
 
 Out of scope: `rafthttp`, the etcd v3 client API, Multi-Raft, Windows.
 
-## Spike results (M0)
+## Spike results
 
 The spike code and the full reports are kept in `docs/spikes/`. They are not
 workspace members and are not built by `blood check` or `blood test`.
@@ -74,7 +74,7 @@ for a multi-node cluster under a nemesis. So:
 
 - `pact.net` defines a `Transport` interface with two implementations: gRPC,
   and an in-memory transport that delivers `pb.Message` values directly.
-- The M5 seed sweeps (cluster, crashes, partitions) run on the in-memory
+- The seed sweeps of the simulated cluster (crashes, partitions) run on the in-memory
   transport, natively, at high volume.
 - A smaller set of simulator tests runs the real gRPC transport over `SimNet`
   to cover dialling, streams, redial after faults and the snapshot stream.
@@ -105,7 +105,7 @@ Report: `docs/spikes/verify/REPORT.md`.
 - A `ReachTracker` lives inside one test. "Reached at least once across a seed
   sweep" must be one `verify.simulate_with` call whose `trials` is the sweep.
 
-Consequences for M3:
+Consequences for the model checking:
 
 - Model size per test: 3 nodes, 2 terms, log length at most 2, at most 3 or 4
   distinct in-flight messages with set semantics, 1 or 2 client values. Target
@@ -139,7 +139,7 @@ in the same batch. Large values go to blob files; snapshots will be separate
 files written with `write_atomic`, with a pointer in kv.
 
 **Entries and HardState go in one batch.** This is a safety requirement, not
-an optimisation. The membership-change model (M3) found that the write order
+an optimisation. The membership-change model found that the write order
 etcd's README allows, entries first and HardState second, is unsafe when a
 node crashes between the two while conf changes are in flight: the node
 restarts holding a later conf change but not the commit index that arrived
@@ -147,14 +147,14 @@ with it, `hup` sees no unapplied change, and the node can win an election
 under a configuration the rest of the cluster has left. The schedule ends
 with two entries committed at one index, on the Blood core and on etcd's Go
 code alike (`docs/verification-confchange.md`, "Torn appends";
-`interop/go/tornappend`). The M4 store writes both in the same kv batch, and
+`interop/go/tornappend`). The durable store writes both in the same kv batch, and
 its crash sweep must show that no cut leaves entries without their HardState.
 
 **Crash behaviour.** In a power-cut sweep (1,328 crash checks with the default
 configuration, 7,632 with a tiny memtable) plus EIO and ENOSPC injection,
 nothing acknowledged was lost and nothing torn was accepted.
 
-**Open risk, settled in M4.** In 20 of 1,312 checks (1 of 16 crash seeds for a
+**Open risk, settled in the durable store.** In 20 of 1,312 checks (1 of 16 crash seeds for a
 cut between a WAL write and its fsync), `kv` refused to reopen with
 `Error.Corrupt`. The unsynced tail frame crossed a 512-byte sector boundary and
 the later sector reached the disk while the earlier one did not. `kv` treats
@@ -164,7 +164,7 @@ bytes are kept beside the log) and `kv` then validates the whole log again.
 Damage to a synced frame is still refused. `docs/store.md` has the rule, its
 limit and the evidence.
 
-## The durable store (M4)
+## The durable store
 
 `pact.store` is described in [store.md](store.md): a linear `Store` that owns
 the `kv` database and makes every write, and a `Mirror` that implements the
@@ -254,7 +254,7 @@ interoperation or the recorded test output.
 | `Status.to_str` progress order | Go map order (unspecified) | ascending by ID |
 | `quote` of bytes above Latin-1 | `unicode.IsPrint` | approximated; etcd's data only has ASCII |
 
-## Testing the core (M2)
+## Testing the core
 
 - **etcd's interaction files.** `pact.testkit` holds a port of
   `rafttest.InteractionEnv`. `pkg/pact/testkit/interaction_tests.blood` replays

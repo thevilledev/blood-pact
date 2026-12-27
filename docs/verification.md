@@ -1,7 +1,7 @@
 # Verification: the Raft model and the refinement proof
 
 This document covers the model checking of elections, log replication and
-commit (milestone M3). It says what is proved, at which bounds, at what cost,
+commit. It says what is proved, at which bounds, at what cost,
 and what is not covered. The code is in `pkg/pact/model/`; the checker is
 Blood's `verify` package.
 

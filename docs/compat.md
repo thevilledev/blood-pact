@@ -5,8 +5,8 @@ row is **proven** only when the check runs in CI and passes. The project is
 done when no row is unproven.
 
 One row is still unproven: behaviour on a real disk under a real power cut.
-Power cuts are simulated at every write edge of the store (M4) and real
-processes are killed under load (M6, M7), but no test takes the power from a
+Power cuts are simulated at every write edge of the store and real
+processes are killed under load, but no test takes the power from a
 real disk, and nothing in CI can.
 
 State: `proven`, `partly` (some evidence, more planned) or `unproven`.
@@ -81,7 +81,7 @@ State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 
 These are deliberate and listed in `docs/design.md`:
 
-- No `Node` type with channels; the runtime is `pkg/pact/node` with `pkg/pact/runtime` (M5).
+- No `Node` type with channels; the runtime is `pkg/pact/node` with `pkg/pact/runtime`.
 - Where malformed input from a peer makes etcd panic, the port refuses the
   input instead (the hardening table in `docs/design.md`).
 - An invariant violation traps instead of panicking, and cannot be recovered.

@@ -1,4 +1,4 @@
-# The key-value server (M6)
+# The key-value server
 
 `pactd` is a replicated key-value store: one process per node, each with the
 node runtime (`docs/runtime.md`), the durable store (`docs/store.md`), the
@@ -398,7 +398,7 @@ through it, and that the real sockets, signals and files work; it does not
 show that the store syncs before it acknowledges. The store cannot be told
 not to sync (`docs/store.md`), so there is no "syncing off" switch to plant.
 Durability under power loss is covered where it can be controlled: the
-store's own power-cut sweeps (M4), and this sweep's power cuts
+store's own power-cut sweeps (`docs/store.md`), and this sweep's power cuts
 (49,082 inside a disk write in the large run).
 
 ### The API on sockets
@@ -455,7 +455,7 @@ random bytes against the decoders.
   search cannot finish is reported as undecided and fails; it is not passed.
 - **Large values and a full store** are tested at the state machine and once
   over sockets, not under the nemesis.
-- **The API between implementations** is exercised as far as M7 went: its
+- **The API between implementations** is exercised as far as the mixed-cluster tests go (`docs/interop.md`): its
   messages are checked against Go protobuf byte for byte (`interop/go/kv`),
   `pactctl` and `pactload` run unchanged against a Go server of the same
   `.proto` (`gopactd`) in every scenario of `interop/mixed.sh`, and a grpc-go

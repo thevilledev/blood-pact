@@ -133,7 +133,7 @@ and writes them to the peer's stream.
   `add_peer`. Without this, a node can receive from a peer it has no address
   for and never answer it (`docs/runtime.md`, "The peer table"). An empty
   field says nothing, and an address that does not parse as `host:port` is
-  not passed on. (Until M7 the address travelled as gRPC metadata,
+  not passed on. (At first the address travelled as gRPC metadata,
   `pact-from-address`; it is part of `transport.proto` now, so that a peer
   written against the `.proto` alone sends and reads it.)
 - **One stream at a time.** Messages go out on one `Stream` call. The call is
@@ -366,7 +366,7 @@ has no socket open except the listeners the test still holds.
 The three live tests were run 30 times in a row after the last change to the
 sending order, and 15 times more on the final code: 135 passes, no failure.
 
-**grpc-go** (`interop/transport.sh`, M7): this transport as one process and
+**grpc-go** (`interop/transport.sh`, `docs/interop.md`): this transport as one process and
 the transport of `gopactd` on grpc-go as another exchange, in each direction,
 a probe, 250 heartbeats in order, an append of exactly 4 MiB and a 3 MiB
 snapshot, with no link failure and one connection; each server refuses the
@@ -465,7 +465,7 @@ Things in Blood 0.0.24's `pkg/grpc` and `pkg/http` that shaped the design:
   (`GrpcTransport.settle`). With that, 45 consecutive runs of each live test
   passed, one of which sends ten messages of exactly 4 MiB in a row.
 
-  What grpc-go says about it (M7). An experiment, not kept in the tree: a
+  What grpc-go says about it (from the mixed-cluster work, `docs/interop.md`). An experiment, not kept in the tree: a
   build that allows `stream_max_bytes` of 64 MiB, so that the sender never
   waits, sent bursts of four rounds (two heartbeats and a 4 MiB message
   each) and a 3 MiB snapshot to a grpc-go server with its logging turned

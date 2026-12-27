@@ -1,7 +1,7 @@
-# Interoperation with etcd-io/raft (M7)
+# Interoperation with etcd-io/raft
 
 Blood Pact claims to be the same protocol as etcd-io/raft v3.7.0, not a
-protocol like it. Until this milestone the evidence was indirect: the same
+protocol like it. Before the tests described here the evidence was indirect: the same
 bytes for every message, the same output for etcd's test files and for
 random scripts, a ported core proved against a model. Here the two
 implementations run in one cluster: `pactd`, and a Go program built on the
@@ -74,12 +74,12 @@ Everything that crosses a process boundary or is replicated, and nothing else.
 
 | Shared | Pinned by |
 |---|---|
-| `raftpb` messages, byte for byte | `testdata/vectors/raftpb.txt` (M1): written by etcd's Go code, read and rewritten by Blood |
+| `raftpb` messages, byte for byte | `testdata/vectors/raftpb.txt`: written by etcd's Go code, read and rewritten by Blood |
 | Transport envelopes, snapshot chunks, probes | `testdata/vectors/transport_{go,blood}.txt`, each read by the other side; `interop/transport.sh` for the calls themselves |
 | The first log entries of a new cluster (each first member writes its own) | `testdata/vectors/bootstrap_go.txt`: written by etcd's `RawNode.Bootstrap` (`interop/go/gopact`), required byte for byte of Blood's `bootstrap` (`pkg/pact/runtime`, `-k "vectors:"`) |
 | Conf-change contexts, the member book, the snapshot wrapper | `testdata/vectors/kvsm_{go,blood}.txt` (below) |
 | KV commands, results, the store's dump and digest | the same files |
-| The client API's messages | the KV API vectors of M6 (`interop/go/kv`, `pkg/pact/kv` `-k "vectors:"`); the calls by `interop/go/cmd/apicompare` |
+| The client API's messages | the KV API vectors (`interop/go/kv`, `pkg/pact/kv` `-k "vectors:"`); the calls by `interop/go/cmd/apicompare` |
 
 Not shared: the format on disk, the election timeouts' random numbers, the
 log lines (the same shape, not the same text), the HTTP/2 implementation.
@@ -233,8 +233,8 @@ states, the history everything the clients saw; the script needs both.
 start, and each of the six scenarios passed the first time it ran; the
 runs above found no disagreement on the wire, in the replicated conventions,
 in the state machine or in the client API. Nothing in the core, the store,
-`pkg/pact/net`, the runtime or the KV server was changed for a bug in this
-milestone. What was changed on the Blood side was planned: the probe's
+`pkg/pact/net`, the runtime or the KV server was changed for a bug found by
+these tests. What was changed on the Blood side was planned: the probe's
 `from_address` moved from gRPC metadata to a field of `ProbeRequest`, so
 that an implementation written against the `.proto` alone sends and reads
 it.

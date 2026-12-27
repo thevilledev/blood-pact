@@ -1,4 +1,4 @@
-/// The `Storage` contract, on both stores: gate 2 of M4.
+/// The `Storage` contract, on both stores: the store's second gate.
 ///
 /// The tables are etcd-io/raft v3.7.0 storage_test.go, as ported for
 /// `MemoryStorage` in `pkg/pact/storage_tests.blood`. There the store under

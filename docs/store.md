@@ -1,10 +1,10 @@
-# The durable store (M4)
+# The durable store
 
 `pkg/pact/store` (package `pact.store`) is the durable `Storage` for the core,
 on Blood's `kv`. This document describes the store as built and how it was
 tested. The claims it supports are listed in `docs/compat.md`.
 
-Both gates of the milestone pass:
+Both gates of the store pass:
 
 - **The cut sweep passes every edge.** 80 edges with `kv`'s defaults and 417
   with a memtable small enough to make `kv` roll its log, flush and compact;
@@ -166,7 +166,7 @@ was, with one exception: step 2 may have cut a holed frame (kept in
 
 ### How the open risk was settled
 
-**The risk** (M0, spike 4): `kv` can refuse to reopen with `Error.Corrupt`
+**The risk** (spike 4 in `docs/design.md`): `kv` can refuse to reopen with `Error.Corrupt`
 after a power cut between a WAL write and its fsync.
 
 **Reproduced with the store's workload.** The sweep workload with 600-byte

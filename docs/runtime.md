@@ -628,7 +628,7 @@ client working through fifty commands that each time out, a `serve` that does
 not return after its stop, or the task pool. The present test would name the
 stage and the state of the nodes. This is an open question, not a fixed bug.
 
-**A race in the test's choice of ports, found later.** Until M6 the test got
+**A race in the test's choice of ports, found later.** At first the test got
 its addresses by binding port 0 and closing the socket again. The kernel now
 and then gives such a port out twice: in the key-value server's socket tests,
 which did the same, one run had a node's peer and client address be the same
@@ -646,7 +646,7 @@ above was this race is not known.
 - **Several processes, a killed process, a machine that loses power.** The
   live test is one process and stops its nodes in order. The store's
   behaviour under power cuts is shown in simulation (`docs/compat.md`); a real
-  kill test belongs to the server (M6).
+  kill test belongs to the server (`scripts/kill_test.sh`, `docs/kv.md`).
 - **Real networks**: latency, loss, more than loopback. And TLS, which does
   not exist.
 - **Long runs.** The longest test is a few seconds of real time and a few

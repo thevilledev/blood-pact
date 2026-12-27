@@ -1,4 +1,4 @@
-/// The power-cut sweep: gate 1 of M4.
+/// The power-cut sweep: the store's first gate.
 namespace pact.store
 
 /// A workload that makes every kind of write the store makes.
@@ -393,7 +393,7 @@ test "sweep: without the repair kv refuses a holed log" {
     assert without.first_bad == .Some(Cut { edge: 31, before: false, seed: 7 })
 }
 
-// The open risk of M0, with the store's own workload, as it lies on disk.
+// The open risk of spike 4 (`docs/design.md`), with the store's own workload, as it lies on disk.
 test "sweep: the power cut kv refuses, sector by sector" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let script = sweep_script(PAYLOAD)

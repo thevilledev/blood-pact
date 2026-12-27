@@ -1,4 +1,4 @@
-# The node driver and the cluster simulation (M5, part 1)
+# The node driver and the cluster simulation
 
 Two packages:
 
@@ -175,7 +175,7 @@ The other way, an initial snapshot that holds the membership, was not taken:
 with `bootstrap` the first members appear as applied configuration changes
 like every later one, a store never holds a snapshot nobody took, and a Go
 node started with `StartNode` and the same peers has the same log (compared
-in M7: `testdata/vectors/bootstrap_go.txt` is written by etcd's
+in `docs/interop.md`: `testdata/vectors/bootstrap_go.txt` is written by etcd's
 `RawNode.Bootstrap` and `pkg/pact/runtime` requires the same bytes). A bootstrap that did not reach the disk before a crash
 is repeated at the next `open`.
 
@@ -508,7 +508,7 @@ All ten are caught, nine by the default sweep. The whole table takes 24
 minutes. Read it with these in mind:
 
 - **Figure 8 is at the edge of what this simulation finds**: one seed in
-  16,384, none in the default sweep. The M3 model checking is the test for
+  16,384, none in the default sweep. The model checking (`docs/verification.md`) is the test for
   that rule, not this.
 - **(d) is caught by 3 seeds of 256**, and only since one plan in eight is
   built for it (below). Before that the default sweep missed it.
@@ -597,7 +597,8 @@ directly.
 ## Not covered
 
 - **No transport, no real time, no real processes.** The network is queues
-  and the clock is `tick()`. M5 part 2 and M6.
+  and the clock is `tick()`. Those are in `docs/net.md`, `docs/runtime.md` and
+  `docs/kv.md`.
 - **Disk faults other than power cuts.** No EIO, no full disk, no corruption
   in the cluster simulation; `pkg/pact/store` tests those on one store.
 - **Message corruption.** Messages are lost, repeated, delayed and
@@ -613,7 +614,7 @@ directly.
   registers, a few hundred entries per run, snapshots of a few hundred bytes.
 - **Bugs that need a long chain of exact events.** A few thousand random
   steps rarely produce one: the planted figure 8 bug fails one seed in
-  16,384 and none of the default sweep. The model checking of M3 is the test
+  16,384 and none of the default sweep. The model checking (`docs/verification.md`) is the test
   for rules of that kind.
 - **Counting seeds for a bug that makes the core trap** takes one process per
   seed; the script samples 32.
