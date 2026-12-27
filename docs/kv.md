@@ -373,7 +373,7 @@ them all):
 
 | Runs | SIGKILL rounds each | Seconds each | Operations checked per run |
 |---|---|---|---|
-| 13 | 5 | 20 to 29 | 14,000 to 28,000 |
+| 16 | 5 | 20 to 30 | 14,000 to 28,000 |
 | 1 | 25 | 82 | 108,705 |
 
 Before that, 23 runs with 5 rounds and one with 25 were made on earlier
