@@ -1,0 +1,381 @@
+// The client API of pactd, the replicated key-value server of Blood Pact.
+// See docs/kv.md for the guarantees and docs/operations.md for running it.
+//
+// Every call is unary. Every response starts with a ResponseHeader and an
+// Error. A gRPC status other than OK means the call did not reach the
+// server's logic or its answer was lost (a malformed message, a deadline, a
+// broken connection): for a write, the outcome is then unknown.
+//
+// The Blood code under pkg/pact/kv/pact/v1 is generated from this file:
+//
+//     scripts/gen_proto.sh          regenerate
+//     scripts/gen_proto.sh check    fail if the generated code is stale
+syntax = "proto3";
+
+package pact.v1;
+
+// KV is served by every node on its client address.
+//
+// Writes (Put, Delete, CompareAndSwap, OpenSession, CloseSession) and the
+// membership calls are carried out by the leader only: any other node
+// answers ERROR_NOT_LEADER with the leader's client address, and the
+// caller goes there. Reads (Get, Range, MemberList) are answered by every
+// member, linearizably unless the request says `serializable`.
+service KV {
+  // Opens a client session. Writes that carry the session's id and a
+  // sequence number are applied at most once however often they are sent.
+  rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse);
+  // Ends a session and frees its entry in the replicated session table.
+  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
+
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  // Changes one key only if it is in the state the request expects.
+  rpc CompareAndSwap(CompareAndSwapRequest) returns (CompareAndSwapResponse);
+  // The keys of an interval or with a prefix, in order, as of one revision.
+  rpc Range(RangeRequest) returns (RangeResponse);
+
+  // This node: its role, its log, its counters. Answered by any node, in
+  // any state, from what it knows itself.
+  rpc Status(StatusRequest) returns (StatusResponse);
+  rpc MemberList(MemberListRequest) returns (MemberListResponse);
+  // Adds a member as a learner: it receives the log and does not vote.
+  rpc MemberAdd(MemberAddRequest) returns (MemberAddResponse);
+  // Makes a learner that has caught up a voter.
+  rpc MemberPromote(MemberPromoteRequest) returns (MemberPromoteResponse);
+  rpc MemberRemove(MemberRemoveRequest) returns (MemberRemoveResponse);
+  // Hands leadership to another voter.
+  rpc TransferLeadership(TransferLeadershipRequest) returns (TransferLeadershipResponse);
+  // Makes this node snapshot its state now and compact its log.
+  rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
+}
+
+// What every response carries.
+message ResponseHeader {
+  uint64 cluster_id = 1;
+  // The node that answered.
+  uint64 member_id = 2;
+  // The Raft term of the last entry the answering node had applied.
+  uint64 raft_term = 3;
+  // The applied index the answer reflects: for a write, the index of the
+  // log entry that carried it out; for a read, the last entry the state
+  // that was read contains.
+  uint64 revision = 4;
+}
+
+enum ErrorCode {
+  // The call succeeded.
+  ERROR_NONE = 0;
+  // This node does not lead. Nothing was done. `leader_id` and
+  // `leader_address` name the leader if this node knows one.
+  ERROR_NOT_LEADER = 1;
+  // The node cannot take the request now: it is overloaded, stopping, hands
+  // leadership over, an earlier membership change is not applied yet, or the
+  // proposal lost its place in the log. Nothing was done; ask again.
+  ERROR_UNAVAILABLE = 2;
+  // A write whose outcome this node does not know: it may have been
+  // applied, may still be applied, or never. Send it again with the same
+  // session and sequence number to find out.
+  ERROR_UNKNOWN_OUTCOME = 3;
+  // A read, or a call that changes nothing lasting, was not answered in
+  // time. Nothing was done that matters.
+  ERROR_TIMED_OUT = 4;
+  // The request makes no sense: an empty key, an address that is not
+  // host:port, a member that does not exist. Nothing was done.
+  ERROR_INVALID = 5;
+  // A key, a value or a whole request is larger than the server takes.
+  // Nothing was done.
+  ERROR_TOO_LARGE = 6;
+  // The session does not exist: it was never opened, was closed, or has
+  // expired. This request was not applied.
+  ERROR_SESSION_NOT_FOUND = 7;
+  // The session has already seen a higher sequence number. This request
+  // was not applied.
+  ERROR_STALE_SEQUENCE = 8;
+  // This node has been removed from the cluster. Nothing was done.
+  ERROR_REMOVED = 9;
+  // The store holds as much as it may. This request was not applied.
+  ERROR_STORE_FULL = 10;
+  // A learner that is to be promoted has not caught up yet. Nothing was
+  // done; ask again later.
+  ERROR_NOT_READY = 11;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;
+  // With ERROR_NOT_LEADER: the leader's id, zero if unknown.
+  uint64 leader_id = 3;
+  // With ERROR_NOT_LEADER: the leader's client address, empty if unknown.
+  string leader_address = 4;
+}
+
+message KeyValue {
+  bytes key = 1;
+  bytes value = 2;
+  // How many times the key has been written since it was created: 1 after
+  // the first Put. A key that is deleted and put again starts at 1.
+  uint64 version = 3;
+  // The revision of the write that created the key.
+  uint64 create_revision = 4;
+  // The revision of the last write to the key.
+  uint64 mod_revision = 5;
+}
+
+message OpenSessionRequest {}
+
+message OpenSessionResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  uint64 session_id = 3;
+}
+
+message CloseSessionRequest {
+  uint64 session_id = 1;
+}
+
+message CloseSessionResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+}
+
+message GetRequest {
+  bytes key = 1;
+  // Answer from this node's state as it is, without asking the leader. The
+  // answer may be stale.
+  bool serializable = 2;
+}
+
+message GetResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  bool found = 3;
+  KeyValue kv = 4;
+}
+
+message PutRequest {
+  // A session from OpenSession and a number that the client raises with
+  // every new write of that session. Zero for both: no session, and then a
+  // request that is sent twice may be applied twice.
+  uint64 session_id = 1;
+  uint64 sequence = 2;
+  bytes key = 3;
+  bytes value = 4;
+}
+
+message PutResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  // The key's version after this write.
+  uint64 version = 3;
+}
+
+message DeleteRequest {
+  uint64 session_id = 1;
+  uint64 sequence = 2;
+  bytes key = 3;
+}
+
+message DeleteResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  // Whether the key was there.
+  bool deleted = 3;
+}
+
+enum Compare {
+  // The key's version equals `expect_version`. Version zero: the key does
+  // not exist.
+  COMPARE_VERSION = 0;
+  // The key exists and its value equals `expect_value`.
+  COMPARE_VALUE = 1;
+  // The key's mod_revision equals `expect_mod_revision`. Zero: the key
+  // does not exist.
+  COMPARE_MOD_REVISION = 2;
+}
+
+message CompareAndSwapRequest {
+  uint64 session_id = 1;
+  uint64 sequence = 2;
+  bytes key = 3;
+  Compare compare = 4;
+  uint64 expect_version = 5;
+  bytes expect_value = 6;
+  uint64 expect_mod_revision = 7;
+  // What to do if the comparison holds: put `value`, or delete the key.
+  bytes value = 8;
+  bool delete = 9;
+}
+
+message CompareAndSwapResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  // Whether the comparison held and the key was changed.
+  bool succeeded = 3;
+  // The key's version after the call: the new one if it succeeded, the
+  // unchanged one if not. Zero: the key does not exist.
+  uint64 version = 4;
+  // The key's mod_revision after the call; zero if the key does not exist.
+  uint64 mod_revision = 5;
+}
+
+message RangeRequest {
+  // The first key wanted. Empty: from the first key there is.
+  bytes start = 1;
+  // The first key not wanted any more. Empty: to the end.
+  bytes end = 2;
+  // Not empty: only keys that begin with this.
+  bytes prefix = 3;
+  // The most keys to return. Zero, or more than the server's limit: the
+  // server's limit.
+  uint32 limit = 4;
+  bool serializable = 5;
+  // Return keys without their values.
+  bool keys_only = 6;
+}
+
+message RangeResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  repeated KeyValue kvs = 3;
+  // There are more keys in the range than were returned: ask again with
+  // `start` set to `next`. The next answer may reflect a later revision.
+  bool more = 4;
+  bytes next = 5;
+}
+
+message StatusRequest {
+  // Also compute state_digest. That walks the whole store on the node's
+  // event loop: for tests and audits, not for monitoring.
+  bool digest = 1;
+}
+
+// One follower as the leader sees it.
+message PeerProgress {
+  uint64 id = 1;
+  // The last log index the leader knows the peer to hold.
+  uint64 matched = 2;
+  bool learner = 3;
+  // The leader heard from the peer within the last election timeout.
+  bool active = 4;
+}
+
+message StatusResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  // The server's version.
+  string version = 3;
+  // "leader", "follower", "candidate" or "pre-candidate".
+  string role = 4;
+  uint64 leader_id = 5;
+  // The node's current Raft term.
+  uint64 term = 6;
+  uint64 commit_index = 7;
+  uint64 applied_index = 8;
+  // The index of the node's latest snapshot, and the first and last index
+  // of its log.
+  uint64 snapshot_index = 9;
+  uint64 first_index = 10;
+  uint64 last_index = 11;
+  // This node has applied its own removal from the cluster.
+  bool removed = 12;
+  // How many times the node has been started on its data directory.
+  uint64 boots = 13;
+  // Keys, bytes of keys and values, and open sessions in the store.
+  uint64 keys = 14;
+  uint64 store_bytes = 15;
+  uint64 sessions = 16;
+  // Requests taken by the node and not answered yet.
+  uint64 pending = 17;
+  // Voters and learners of the configuration in force at this node.
+  repeated uint64 voters = 18;
+  repeated uint64 learners = 19;
+  // Filled in on the leader only.
+  repeated PeerProgress progress = 20;
+  // Synced writes to the store, snapshots written and snapshots installed
+  // from a leader, since the node started.
+  uint64 store_writes = 21;
+  uint64 snapshots = 22;
+  uint64 installs = 23;
+  // Raft ticks dropped because the node's loop was held up.
+  uint64 ticks_skipped = 24;
+  // Client connections open at this node.
+  uint64 connections = 25;
+  // With StatusRequest.digest: a checksum of the whole replicated state
+  // (keys, sessions, members) as of applied_index. Two members with the
+  // same applied_index have the same digest. Zero if not asked for.
+  uint64 state_digest = 26;
+}
+
+message Member {
+  uint64 id = 1;
+  // Where the member's Raft transport listens.
+  string peer_address = 2;
+  // Where the member serves this API; empty if it is not known.
+  string client_address = 3;
+  bool learner = 4;
+}
+
+message MemberListRequest {
+  bool serializable = 1;
+}
+
+message MemberListResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  repeated Member members = 3;
+}
+
+message MemberAddRequest {
+  // The new member's Raft id: not zero, and never used in this cluster
+  // before.
+  uint64 id = 1;
+  string peer_address = 2;
+  string client_address = 3;
+}
+
+message MemberAddResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  repeated Member members = 3;
+}
+
+message MemberPromoteRequest {
+  uint64 id = 1;
+}
+
+message MemberPromoteResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  repeated Member members = 3;
+}
+
+message MemberRemoveRequest {
+  uint64 id = 1;
+}
+
+message MemberRemoveResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  repeated Member members = 3;
+}
+
+message TransferLeadershipRequest {
+  // The voter that is to lead.
+  uint64 target_id = 1;
+}
+
+message TransferLeadershipResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+}
+
+message SnapshotRequest {}
+
+message SnapshotResponse {
+  ResponseHeader header = 1;
+  Error error = 2;
+  // The index of the snapshot the node holds now.
+  uint64 snapshot_index = 3;
+}

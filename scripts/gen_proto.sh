@@ -1,7 +1,9 @@
 #!/bin/sh
-# Generates the code that is derived from proto/pact/v1/transport.proto.
+# Generates the code that is derived from proto/pact/v1/transport.proto (the
+# transport between nodes) and proto/pact/v1/kv.proto (the client API).
 #
 #   scripts/gen_proto.sh          write the Blood code under pkg/pact/net/pact/v1
+#                                 and pkg/pact/kv/pact/v1
 #   scripts/gen_proto.sh check    fail if that code is not what the generator writes
 #   scripts/gen_proto.sh go       write interop/go/transportpb/transport.pb.go
 #
@@ -15,6 +17,7 @@ proto=pact/v1/transport.proto
 case "${1:-generate}" in
 generate | check)
     blood run pact.protogen.main -- "${1:-generate}" --proto-path proto --out pkg/pact/net "$proto"
+    blood run pact.protogen.main -- "${1:-generate}" --proto-path proto --out pkg/pact/kv pact/v1/kv.proto
     ;;
 go)
     out=interop/go/transportpb
