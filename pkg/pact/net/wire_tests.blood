@@ -54,6 +54,12 @@ priv fn pattern(n: u64) -> Vec<u8> {
     [((i * 7 + 3) % 251).to_u8() for i in 0..n]
 }
 
+/// The `from_address` of a probe request line with `port=N`: empty for zero
+/// (the word is left out), else `127.0.0.1:N`.
+priv fn probe_address(port: u64) -> str {
+    if port == 0 { "" } else { "127.0.0.1:$port" }
+}
+
 /// A snapshot being read from the corpus.
 priv struct Pending {
     head: Line
@@ -153,8 +159,8 @@ priv fn check_corpus(text: str) -> u64 fails { Bad } {
                 let req: pact.v1.ProbeRequest = try { pact.v1.ProbeRequest.decode(line.wire.view_of(), options())? } catch {
                     proto.Error { .. } => fail Bad { message: "line ${n + 1}: probe does not decode" },
                 }
-                if req.encode() != line.wire || req.cluster_id != cluster || req.r#from != line.word("from") || req.to != line.word("to") {
-                    fail Bad { message: "line ${n + 1}: probe is cluster=${req.cluster_id} from=${req.r#from} to=${req.to}" }
+                if req.encode() != line.wire || req.cluster_id != cluster || req.r#from != line.word("from") || req.to != line.word("to") || req.from_address != probe_address(line.word("port")) {
+                    fail Bad { message: "line ${n + 1}: probe is cluster=${req.cluster_id} from=${req.r#from} to=${req.to} from_address=${req.from_address}" }
                 }
             },
             "probe_response" => {
@@ -222,6 +228,7 @@ priv fn blood_corpus() -> str {
     out.push("snapshot_ack received=7000 ${hex_or_dash(pact.v1.SnapshotAck { received: 7_000 }.encode())}\n")
     out.push("probe_request cluster=$BLOOD_CLUSTER from=3 to=4 ${hex_or_dash(pact.v1.ProbeRequest { cluster_id: BLOOD_CLUSTER, r#from: 3, to: 4 }.encode())}\n")
     out.push("probe_request cluster=1 from=18446744073709551615 to=0 ${hex_or_dash(pact.v1.ProbeRequest { cluster_id: 1, r#from: 18_446_744_073_709_551_615 }.encode())}\n")
+    out.push("probe_request cluster=$BLOOD_CLUSTER from=5 to=3 port=12380 ${hex_or_dash(pact.v1.ProbeRequest { cluster_id: BLOOD_CLUSTER, r#from: 5, to: 3, from_address: probe_address(12_380) }.encode())}\n")
     out.push("probe_response cluster=$BLOOD_CLUSTER id=4 ${hex_or_dash(pact.v1.ProbeResponse { cluster_id: BLOOD_CLUSTER, id: 4 }.encode())}\n")
     out
 }
@@ -254,7 +261,7 @@ test "wire: Go's transport vectors decode, say what they claim and encode back b
     provide { std.sys.Host } {
         let text = std.sys.Fs.read_text(GO_VECTORS)?
         let checked = try check_corpus(text)
-        assert checked is .Ok(n) && n == 24
+        assert checked is .Ok(n) && n == 25
     }
 }
 
@@ -269,7 +276,7 @@ test "wire: the Blood vector file is current" {
         assert stored == fresh
         // What Blood writes passes Blood's own reader.
         let checked = try check_corpus(fresh)
-        assert checked is .Ok(n) && n == 24
+        assert checked is .Ok(n) && n == 25
     }
 }
 
@@ -282,7 +289,7 @@ priv fn refused(text: str) -> str {
 
 test "wire: the vector reader refuses a changed byte, a changed word and a missing chunk" {
     let good: str = blood_corpus()
-    assert refused(good) == "accepted 24 lines"
+    assert refused(good) == "accepted 25 lines"
     // The first envelope is a heartbeat with commit=77 (0x4d): "404d" ends its payload.
     assert good.contains("commit=77 entries=0 088da02c1003180422")
     assert refused(good.replace("404d\n", "404e\n")).contains("payload is type=8 term=9 commit=78")
@@ -290,6 +297,7 @@ test "wire: the vector reader refuses a changed byte, a changed word and a missi
     assert refused(good.replace("envelope cluster=$BLOOD_CLUSTER from=3 to=4 type=8", "envelope cluster=$BLOOD_CLUSTER from=5 to=4 type=8")).contains("envelope is cluster=$BLOOD_CLUSTER from=3")
     assert refused(good.replace("dropped=70000", "dropped=70001")).contains("ack is 9/300/70000")
     assert refused(good.replace("probe_response cluster=$BLOOD_CLUSTER id=4", "probe_response cluster=$BLOOD_CLUSTER id=5")).contains("probe answer is")
+    assert refused(good.replace("port=12380", "port=12381")).contains("from_address=127.0.0.1:12380")
     // A snapshot with one chunk taken out, and one with a flipped data byte.
     let lines = good.split("\n")
     let without: str = ""

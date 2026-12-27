@@ -831,13 +831,12 @@ test "sim: a snapshot with a bad checksum, a gap or a missing end is refused" (s
 /// Sends one probe to node `id` that says the sender listens at `address`.
 priv fn raw_probe_from(id: u64, req: pact.v1.ProbeRequest, address: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
-    let md = grpc.Metadata.new()
-    if (try md.append(FROM_ADDRESS, address)) is .Err(st) { return status_line(st) }
+    let asked = pact.v1.ProbeRequest { cluster_id: req.cluster_id, r#from: req.r#from, to: req.to, from_address: address.clone() }
     let ch = match (try raw_channel(id)) {
         .Ok(c) => c,
         .Err(st) => return status_line(st),
     }
-    let res = try grpc.Channel.unary(mut ch, pact.v1.RAFT_TRANSPORT_PROBE.path, req.encode().view_of(), grpc.CallOptions.default().with_metadata(move md))
+    let res = try grpc.Channel.unary(mut ch, pact.v1.RAFT_TRANSPORT_PROBE.path, asked.encode().view_of(), grpc.CallOptions.default())
     grpc.Channel.close(move ch)
     match res {
         .Ok(_) => "ok",

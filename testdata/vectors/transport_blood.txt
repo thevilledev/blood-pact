@@ -23,4 +23,5 @@ stream_ack accepted=9 rejected=300 dropped=70000 080910ac0218f0a204
 snapshot_ack received=7000 08d836
 probe_request cluster=725005 from=3 to=4 088da02c10031804
 probe_request cluster=1 from=18446744073709551615 to=0 080110ffffffffffffffffff01
+probe_request cluster=725005 from=5 to=3 port=12380 088da02c10051803220f3132372e302e302e313a3132333830
 probe_response cluster=725005 id=4 088da02c1004

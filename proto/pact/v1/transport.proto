@@ -92,6 +92,10 @@ message ProbeRequest {
   uint64 from = 2;
   // The node the caller believes it is talking to. Zero skips the check.
   uint64 to = 3;
+  // Where the calling node's own transport listens (host:port); empty if it
+  // does not say. A receiver that has no address for the caller may take
+  // this one, to be able to answer it (docs/net.md, "Connections").
+  string from_address = 4;
 }
 
 message ProbeResponse {

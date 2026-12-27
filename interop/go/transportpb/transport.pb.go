@@ -342,7 +342,11 @@ type ProbeRequest struct {
 	// The calling node.
 	From uint64 `protobuf:"varint,2,opt,name=from,proto3" json:"from,omitempty"`
 	// The node the caller believes it is talking to. Zero skips the check.
-	To            uint64 `protobuf:"varint,3,opt,name=to,proto3" json:"to,omitempty"`
+	To uint64 `protobuf:"varint,3,opt,name=to,proto3" json:"to,omitempty"`
+	// Where the calling node's own transport listens (host:port); empty if it
+	// does not say. A receiver that has no address for the caller may take
+	// this one, to be able to answer it (docs/net.md, "Connections").
+	FromAddress   string `protobuf:"bytes,4,opt,name=from_address,json=fromAddress,proto3" json:"from_address,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -396,6 +400,13 @@ func (x *ProbeRequest) GetTo() uint64 {
 		return x.To
 	}
 	return 0
+}
+
+func (x *ProbeRequest) GetFromAddress() string {
+	if x != nil {
+		return x.FromAddress
+	}
+	return ""
 }
 
 type ProbeResponse struct {
@@ -479,12 +490,13 @@ const file_pact_v1_transport_proto_rawDesc = "" +
 	"\x04last\x18\b \x01(\bR\x04last\x12\x16\n" +
 	"\x06crc32c\x18\t \x01(\aR\x06crc32c\")\n" +
 	"\vSnapshotAck\x12\x1a\n" +
-	"\breceived\x18\x01 \x01(\x04R\breceived\"Q\n" +
+	"\breceived\x18\x01 \x01(\x04R\breceived\"t\n" +
 	"\fProbeRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\x04R\tclusterId\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
-	"\x02to\x18\x03 \x01(\x04R\x02to\">\n" +
+	"\x02to\x18\x03 \x01(\x04R\x02to\x12!\n" +
+	"\ffrom_address\x18\x04 \x01(\tR\vfromAddress\">\n" +
 	"\rProbeResponse\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\x04R\tclusterId\x12\x0e\n" +
