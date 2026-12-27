@@ -128,8 +128,9 @@ priv const STRANGER_UNREACHED: u64 = 1 << 63
 
 /// Looks after the node from beside the loop: writes missing client
 /// addresses when this node leads, and logs what an operator wants to see.
-priv fn keep(cfg: NodeConfig, port: pact.runtime.Port, control: Control, log: Log) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn keep(cfg: NodeConfig, port: pact.runtime.Port, control: Control, log: Log, peer_port: u16) needs { std.sys.Clock, std.sys.Stdio } {
     let id: u64 = cfg.runtime.id
+    let misplaced: bool = false
     let voters: str = ""
     let learners: str = ""
     let removed: bool = false
@@ -148,6 +149,19 @@ priv fn keep(cfg: NodeConfig, port: pact.runtime.Port, control: Control, log: Lo
             voters = v
             learners = l
             log.info("members", " voters=$voters learners=$learners applied=${st.node.applied}")
+        }
+        // A node that listens somewhere else than where the cluster looks
+        // for it hears nobody: the usual cause is a restart without the
+        // addresses it was first started with.
+        if !misplaced {
+            for m in st.members {
+                if m.id != id { continue }
+                let .Some(hp) = (try pact.net.HostPort.parse(m.address)).ok() else { continue }
+                if hp.port != peer_port {
+                    misplaced = true
+                    log.warn("this node listens for its peers on another port than the cluster has for it; the other members cannot reach it", " listening=$peer_port known=${quoted(m.address)}")
+                }
+            }
         }
         if st.removed && !removed {
             removed = true
@@ -256,12 +270,13 @@ pub fn run_node(dir: str, cfg: NodeConfig, start: pact.runtime.Start, peers: pac
     })
     let api_done = std.sync.Atomic.new(0u32)
     let first: pact.runtime.Status = rt.status()
+    let peer_port: u16 = peers.port()
     log.info("serving", " version=$VERSION cluster=${rc.cluster_id} peer_port=${peers.port()} client_port=${clients.port()} boots=${first.boots} applied=${first.node.applied} last=${first.node.last} voters=${ids_text(first.node.conf.voters)}")
     scope {
         let io = fork { transport.run(peers) }
         let feed = fork { pact.runtime.pump(transport, port, rc.pump_slice_ms) }
         let face = fork { front(api, clients, port, api_done) }
-        let care = fork { keep(cfg, port, control, log) }
+        let care = fork { keep(cfg, port, control, log, peer_port) }
         control.reach(1)
         let role: pact.StateType = .Follower
         let lead: u64 = 0

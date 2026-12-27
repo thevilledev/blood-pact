@@ -8,7 +8,10 @@ A node of a new cluster (the same LIST on every first member):
                            its peers reach it at and the address its clients use
 A node that is being added to a running cluster (after `pactctl member add`):
   --join LIST              ID=PEER,...  members of the cluster to answer to
-A node that restarts on its data directory needs neither; both are ignored then.
+A node that restarts on its data directory is what the directory says: the
+lists are not read for the membership again. Start it with the same command
+line all the same, or with --listen-peer and --listen-client: the addresses
+it listens on come from the command line, not from the directory.
 
   --id N                   this node's id: not 0, never used for another node
   --data-dir DIR           where the node keeps its log and state
