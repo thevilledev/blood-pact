@@ -1,10 +1,10 @@
 # The durable store (M4)
 
 `pkg/pact/store` (package `pact.store`) is the durable `Storage` for the core,
-on Blood's `kv`. This file holds the section for `docs/design.md` on the store
-as built, and the rows for the tables in `docs/compat.md`.
+on Blood's `kv`. This document describes the store as built and how it was
+tested. The claims it supports are listed in `docs/compat.md`.
 
-Both gates pass:
+Both gates of the milestone pass:
 
 - **The cut sweep passes every edge.** 80 edges with `kv`'s defaults and 417
   with a memtable small enough to make `kv` roll its log, flush and compact;
@@ -17,7 +17,7 @@ Both gates pass:
 
 No file of the core was changed.
 
-## Section for `docs/design.md`: the durable store
+## Design
 
 ### Shape: a store and a mirror
 
@@ -344,23 +344,3 @@ to have been seen both whole and absent after a cut.
   neither is ever removed. One small file per crash.
 - **Performance** was not measured. Open reads every entry since the last
   compaction into memory.
-
-## Rows for `docs/compat.md`
-
-"Durability, transport, runtime", replacing the first row:
-
-| Claim | Check | State |
-|---|---|---|
-| The durable store keeps the `Storage` contract across power cuts: every acknowledged write is there, the write in flight is whole or absent, the store reopens without repair | cut sweep in `pkg/pact/store`: every mutating file-system edge, before and after, 16 seeds (80 edges with `kv` defaults; 417 with a tiny memtable at 2 seeds, and at 64 seeds in the `slow` run) | shown in simulation |
-| A power cut that leaves a hole in the last WAL frame is recovered; a damaged synced frame is refused | `-k repair`: all 32 loss patterns of an in-flight frame; zeroed sectors and changed bytes in synced frames | shown in simulation. Limit: a synced sector that later reads as zeros at the tail of the log is taken for a torn write, as in etcd's WAL |
-| `MemoryStorage` and the durable store answer every `Storage` call alike | `-k contract`: etcd's `storage_test.go` on both, and 720 random writes compared answer by answer | shown |
-| I/O errors fail closed | `-k fault`: EIO, short writes and a full disk at every operation of the workload, 646 rounds | shown in simulation |
-| A node restarted from the store carries on | `-k restart`: a `RawNode` stopped at 11 points of an election, proposal, conf-change, snapshot, follower and snapshot-install scenario | shown in simulation |
-| Writes torn inside a 512-byte sector | `slow` sweep with the simulator's sub-sector tears | not claimed: the store never opens wrong, but 2 of 10,304 cuts needed the WAL tail removed by hand |
-| Behaviour on a real disk under a real power cut | none | unproven |
-
-"Consensus core", replacing the row on torn appends:
-
-| Claim | Check | State |
-|---|---|---|
-| No split after a crash between writing entries and writing HardState | not true of etcd's rules: the application must write both in one batch (`docs/verification-confchange.md`, "Torn appends"). `pact.store` has no call that writes one without the other, and the cut sweep checks after every cut that a `Ready`'s entries, hard state and snapshot are all there or all absent | shown for `pact.store` in simulation |

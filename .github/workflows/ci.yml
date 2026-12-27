@@ -124,8 +124,9 @@ jobs:
       - name: 10,000 random scripts match etcd-io/raft
         run: ./interop/diff.sh 10000
 
-  # Model checking at the larger bounds: every test tagged "slow", in a
-  # release build. The smaller bounds run in the blood job with everything else.
+  # Every test tagged "slow", in a release build: model checking at the
+  # larger bounds and the store's full power-cut sweeps. The smaller ones run
+  # in the blood job with everything else.
   models:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -168,6 +169,9 @@ jobs:
 
       - name: Raft model, planted bugs are caught
         run: blood test --release --tag slow pkg/pact/model/ -k mutant
+
+      - name: Durable store, the full power-cut sweeps
+        run: blood test --release --tag slow pkg/pact/store/
 
       # Plants bugs in the core, one at a time: the refinement must fail.
       - name: Core mutants are caught

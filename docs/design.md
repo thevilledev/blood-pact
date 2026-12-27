@@ -151,20 +151,24 @@ its crash sweep must show that no cut leaves entries without their HardState.
 configuration, 7,632 with a tiny memtable) plus EIO and ENOSPC injection,
 nothing acknowledged was lost and nothing torn was accepted.
 
-**Open risk.** In 20 of 1,312 checks (1 of 16 crash seeds for a cut between a
-WAL write and its fsync), `kv` refused to reopen with `Error.Corrupt`. The
-unsynced tail frame crossed a 512-byte sector boundary and the later sector
-reached the disk while the earlier one did not. `kv` treats that as damage by
-design. It is not data loss, but a node would need manual repair after an
-ordinary power cut. To be settled at the start of M4, in this order of
-preference:
+**Open risk, settled in M4.** In 20 of 1,312 checks (1 of 16 crash seeds for a
+cut between a WAL write and its fsync), `kv` refused to reopen with
+`Error.Corrupt`. The unsynced tail frame crossed a 512-byte sector boundary and
+the later sector reached the disk while the earlier one did not. `kv` treats
+that as damage by design. `pact.store` now recognises that case when it opens:
+a single final frame with a lost sector before a written one is cut off (the
+bytes are kept beside the log) and `kv` then validates the whole log again.
+Damage to a synced frame is still refused. `docs/store.md` has the rule, its
+limit and the evidence.
 
-1. A wrapper in `pact.store` that detects and truncates a holed final frame
-   before `kv` opens the directory.
-2. If that cannot be done through `kv`'s public API: a WAL of our own behind
-   the `Storage` interface, with `kv` kept for metadata only or dropped.
+## The durable store (M4)
 
-M4's gate ("the cut sweep passes every edge") covers this case either way.
+`pact.store` is described in [store.md](store.md): a linear `Store` that owns
+the `kv` database and makes every write, and a `Mirror` that implements the
+core's `Storage` trait from memory, because a trait method in Blood 0.0.24
+cannot need the file system. One call writes a `Ready`'s entries, hard state
+and snapshot in one synced `kv` batch; there is no call that writes entries
+without the hard state.
 
 ## Departures from the plan
 

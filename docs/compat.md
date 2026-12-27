@@ -34,13 +34,19 @@ State: `proven`, `partly` (some evidence, more planned) or `unproven`.
 | etcd's unit tests of the state machine pass | ports of `raft_test.go` (118 tests, `raft_p1`–`raft_p4_tests.blood`), `raft_paper_test.go` (26), `raft_flow_control_test.go` (3), `raft_snap_test.go` (5) and `rawnode_test.go` (12), one Blood test per Go test under the Go name. Not ported: benchmarks; 2 steps and 3 table rows where Go expects a panic; `node_test.go`, which tests the channel-based `Node` this port does not have | proven |
 | Safety of elections, replication and commit (election safety, log matching, leader completeness, state machine safety), within bounds: three nodes, up to three elections, logs of two entries, one client value, with and without one lost or duplicated message | exhaustive exploration of a message-level model in `pkg/pact/model` (up to 6.5 million states), and refinement: three real `RawNode`s give exactly the model's state for every input in every reachable state of the two-election bound. 8 planted model bugs and 18 planted core bugs are each caught. See `docs/verification.md` | proven within the bounds |
 | Safety of membership change (simple changes, joint consensus, auto-leave, changes taking effect on apply), within bounds: three to five node ids, up to three terms, up to two changes | exhaustive exploration of a model in `pkg/pact/confmodel` whose configuration algebra is the real `Changer` and `JointConfig` (up to 7.3 million states); 8 planted bugs caught. The election and replication rules are restated in the model, not executed from the core. See `docs/verification-confchange.md` | proven within the bounds |
-| No split after a crash between writing entries and writing HardState | not true of etcd's rules, and so not of this port: the application must write both in one batch (`docs/verification-confchange.md`, "Torn appends"). The M4 store has to show it does | unproven |
+| No split after a crash between writing entries and writing HardState | not true of etcd's rules: the application must write both in one batch (`docs/verification-confchange.md`, "Torn appends"). `pact.store` has no call that writes one without the other, and the cut sweep checks after every cut that a `Ready`'s entries, hard state and snapshot are all there or all absent | shown for `pact.store` in simulation |
 
 ## Durability, transport, runtime
 
 | Claim | Check | State |
 |---|---|---|
-| The durable store keeps the `Storage` contract across power cuts | cut sweep (M4) | unproven |
+| The durable store keeps the `Storage` contract across power cuts: every acknowledged write is there, the write in flight is whole or absent, the store reopens without repair | cut sweep in `pkg/pact/store`: every mutating file-system edge, before and after, 16 seeds (80 edges with `kv` defaults; 417 with a tiny memtable at 2 seeds, and at 64 seeds in the `slow` run) | shown in simulation |
+| A power cut that leaves a hole in the last WAL frame is recovered; a damaged synced frame is refused | `-k repair`: all 32 loss patterns of an in-flight frame; zeroed sectors and changed bytes in synced frames | shown in simulation. Limit: a synced sector that later reads as zeros at the tail of the log is taken for a torn write, as in etcd's WAL |
+| `MemoryStorage` and the durable store answer every `Storage` call alike | `-k contract`: etcd's `storage_test.go` on both, and 720 random writes compared answer by answer | shown |
+| I/O errors fail closed | `-k fault`: EIO, short writes and a full disk at every operation of the workload, 646 rounds | shown in simulation |
+| A node restarted from the store carries on | `-k restart`: a `RawNode` stopped at 11 points of an election, proposal, conf-change, snapshot, follower and snapshot-install scenario | shown in simulation |
+| Writes torn inside a 512-byte sector | `slow` sweep with the simulator's sub-sector tears | not claimed: the store never opens wrong, but 2 of 10,304 cuts needed the WAL tail removed by hand |
+| Behaviour on a real disk under a real power cut | none | unproven |
 | A cluster of Blood nodes stays safe and live under crashes and partitions | simulated-cluster seed sweep (M5) | unproven |
 | The KV server is linearizable | history checker over the sweep, and a real-process kill test (M6) | unproven |
 

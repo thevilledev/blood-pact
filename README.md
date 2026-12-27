@@ -26,7 +26,7 @@ behaviour, so Blood and Go nodes can sit in one cluster.
 | M1 | Wire format and primitives | etcd's 13 quorum and confchange data files pass byte for byte; Go vectors round-trip | done |
 | M2 | Consensus core | etcd's 28 interaction files pass byte for byte; 10,000 random scripts match the Go oracle | done |
 | M3 | Model checking | models and refinement proved; every planted mutant caught | done |
-| M4 | Durable store | power-cut sweep passes on every write edge | not started |
+| M4 | Durable store | power-cut sweep passes on every write edge | done |
 | M5 | Transport and node runtime | simulated-cluster seed sweep passes with every reach site hit | not started |
 | M6 | `pactd` and `pactctl` | linearizability across the sweep; real-process kill test | not started |
 | M7 | Interoperability | mixed Blood/Go cluster scenarios pass in CI | not started |
@@ -40,6 +40,7 @@ pkg/pact/pb/       raftpb wire codecs
 pkg/pact/testkit/  port of etcd's interaction test environment
 pkg/pact/model/    message-level Raft model; the core is proved to refine it
 pkg/pact/confmodel/ model of membership change
+pkg/pact/store/    durable Storage on Blood's kv
 scripts/mutants.sh plants bugs in the core; the proofs must fail
 tools/replay/      replays interaction scripts through the core
 testdata/etcd/     etcd's data-driven test files, unmodified (see PROVENANCE.md)
