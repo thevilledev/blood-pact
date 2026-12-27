@@ -1,0 +1,298 @@
+/// One node of the key-value server: the runtime's loop, the store, the
+/// network transport for the peers and the API for the clients, with a log
+/// on stderr. `pactd` is this function and a command line.
+namespace pact.kv
+
+/// The settings of a node.
+pub struct NodeConfig {
+    /// The runtime's settings: cluster id, node id, ticks, snapshot policy,
+    /// transport. `pumped` is set here.
+    pub runtime: pact.runtime.Config
+    pub limits: Limits = Limits {}
+    /// Client addresses known from the command line: this node's own, and
+    /// those of the first members. Whoever leads writes the ones the
+    /// cluster does not have yet into the replicated member table.
+    pub clients: Vec<pact.runtime.Member> = []
+    pub promote_lag: u64 = 64
+    pub max_connections: u64 = 128
+    pub request_timeout_ms: u64 = 5_000
+    /// Capacity of the queue between the API and the loop. A request that
+    /// finds it full is answered `Unavailable`.
+    pub queue: u64 = 4096
+    /// How often the node looks after itself: client addresses, and the
+    /// log lines about membership.
+    pub upkeep_ms: u64 = 500
+    /// How long a stopping node waits for the requests it is handling.
+    pub drain_ms: u64 = 5_000
+    /// Whether log lines are written to stderr.
+    pub log: bool = true
+    /// The lowest level of log lines written.
+    pub log_level: pact.LogLevel = .Info
+}
+
+/// The way to stop a node from outside, and to see that it has stopped.
+pub struct Control {
+    priv stop: std.sync.Atomic<u32>
+    priv phase: std.sync.Atomic<u32>
+}
+
+pub fn Control.new() -> Control { Control { stop: std.sync.Atomic.new(0u32), phase: std.sync.Atomic.new(0u32) } }
+
+/// Asks the node to stop: it accepts no new connections, answers the
+/// requests it is handling, and closes its store.
+pub fn Control.stop(c: Control) { c.stop.store(1, .SeqCst) }
+
+pub fn Control.stopping(c: Control) -> bool { c.stop.load(.SeqCst) != 0 }
+
+/// The node serves: its store is open and both listeners accept.
+pub fn Control.serving(c: Control) -> bool { c.phase.load(.SeqCst) == 1 }
+
+/// The node's life is over: [[run_node]] is about to return.
+pub fn Control.ended(c: Control) -> bool { c.phase.load(.SeqCst) >= 2 }
+
+priv fn Control.reach(c: Control, phase: u32) { c.phase.store(phase, .SeqCst) }
+
+/// Log lines in `logfmt`: `ts=... level=info node=1 msg="..." key=value`.
+pub struct Log {
+    pub node: u64
+    pub on: bool = true
+    pub level: pact.LogLevel = .Info
+}
+
+priv fn level_name(l: pact.LogLevel) -> str {
+    match l {
+        .Debug => "debug",
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+        .Fatal => "fatal",
+        .Silent => "none",
+    }
+}
+
+/// `text` between double quotes, with what would break the line escaped.
+pub fn quoted(text: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("\"")
+    for b in std.bytes.of_str(text) {
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_str("\"")
+    out.to_str()
+}
+
+/// Writes one line. `rest` is ` key=value ...`, or empty.
+pub fn Log.write(l: Log, level: pact.LogLevel, msg: str, rest: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if !l.on || level.rank() < l.level.rank() { return }
+    let ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.eprintln("ts=$ts level=${level_name(level)} node=${l.node} msg=${quoted(msg)}$rest")
+}
+
+pub fn Log.info(l: Log, msg: str, rest: str) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Info, msg, rest) }
+pub fn Log.warn(l: Log, msg: str, rest: str) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Warn, msg, rest) }
+pub fn Log.error(l: Log, msg: str, rest: str) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Error, msg, rest) }
+
+priv fn ids_text(ids: [u64]) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..ids.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("${ids[i]}")
+    }
+    out.to_str()
+}
+
+/// The client addresses the leader should write into the member table:
+/// for every member the table has no client address for, the one in
+/// `known`; and this node's own if the table has another.
+pub fn missing_addresses(members: [MemberInfo], known: [pact.runtime.Member], self_id: u64) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for m in members {
+        for k in known {
+            if k.id != m.id || k.address.len() == 0 { continue }
+            if m.client.len() == 0 || (m.id == self_id && m.client != k.address) {
+                out.push(.SetClientAddress { id: m.id, address: k.address.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Looks after the node from beside the loop: writes missing client
+/// addresses when this node leads, and logs what an operator wants to see.
+priv fn keep(cfg: NodeConfig, port: pact.runtime.Port, control: Control, log: Log) needs { std.sys.Clock, std.sys.Stdio } {
+    let id: u64 = cfg.runtime.id
+    let voters: str = ""
+    let learners: str = ""
+    let removed: bool = false
+    let stranger: u64 = 0
+    let slept: u64 = 0
+    loop {
+        if control.stopping() || port.is_shut() { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+        slept += 25
+        if slept < cfg.upkeep_ms { continue }
+        slept = 0
+        let .Some(st) = port.status(1_000) else { continue }
+        let v: str = ids_text(st.node.conf.voters)
+        let l: str = ids_text(st.node.conf.learners)
+        if v != voters || l != learners {
+            voters = v
+            learners = l
+            log.info("members", " voters=$voters learners=$learners applied=${st.node.applied}")
+        }
+        if st.removed && !removed {
+            removed = true
+            log.warn("this node has been removed from the cluster; it serves nothing more and can be stopped", " applied=${st.node.applied}")
+        }
+        // A leader this node has no address for: it hears the leader and
+        // cannot answer. See docs/operations.md, "A member that does not
+        // know its leader".
+        let lead: u64 = st.node.leader
+        if lead != 0 && lead != id && st.leader_address.len() == 0 && !st.removed {
+            if stranger != lead {
+                stranger = lead
+                log.warn("the leader is a member this node has no address for; it cannot answer it and will stay behind until another member leads", " leader=$lead applied=${st.node.applied}")
+            }
+        } else {
+            stranger = 0
+        }
+        if !(st.node.role is .Leader) { continue }
+        let .Read { result, .. } = port.call(.Peek { query: Question.Members.encode() }, 1_000) else { continue }
+        let .Some(reading) = (try Reading.decode(result)).ok() else { continue }
+        let .Members(ms) = reading.found else { continue }
+        for c in missing_addresses(ms, cfg.clients, id) {
+            let .SetClientAddress { id: who, address } = c else { continue }
+            let a = port.call(.Propose { data: c.encode() }, 2_000)
+            if a is .Applied { .. } { log.info("client address recorded", " member=$who address=$address") }
+        }
+    }
+}
+
+priv fn front(api: Api, listener: ApiListener, port: pact.runtime.Port, done: std.sync.Atomic<u32>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    api.serve(listener, port)
+    done.store(1, .SeqCst)
+}
+
+priv fn failure_text(f: pact.node.Failure) -> str {
+    let phase: str = match f.phase {
+        .Open => "open",
+        .Save => "save",
+        .SaveSnapshot => "save-snapshot",
+        .Restore => "restore",
+        .Apply => "apply",
+        .CreateSnapshot => "create-snapshot",
+        .Compact => "compact",
+        .Sync => "sync",
+        .Close => "close",
+    }
+    let cause: str = match f.cause {
+        .Store(_) => "store",
+        .BadSnapshot => "bad-snapshot",
+        .BadEntry => "bad-entry",
+    }
+    " phase=$phase cause=$cause"
+}
+
+/// The size of the largest command the limits allow: a compare-and-swap
+/// with a key and two values, and its framing.
+pub fn command_budget(l: Limits) -> u64 { 2 * l.max_value_bytes + l.max_key_bytes + 128 }
+
+/// The whole life of a node: opens the store in `dir`, serves peers on
+/// `peers` and clients on `clients` until `control` says stop or the
+/// driver fails, then stops accepting, answers what it is handling, stops
+/// the transport and closes the store. Both listeners stay the caller's.
+pub fn run_node(dir: str, cfg: NodeConfig, start: pact.runtime.Start, peers: pact.net.Listener, clients: ApiListener, control: Control) -> pact.runtime.Exit
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio }
+    fails { pact.runtime.Error } {
+    let rc: pact.runtime.Config = cfg.runtime.clone()
+    rc.pumped = true
+    // The largest command is a compare-and-swap that carries two values.
+    let need: u64 = command_budget(cfg.limits)
+    if need > 4_000_000 {
+        control.reach(2)
+        fail pact.runtime.Error.Config { what: "the limits on keys and values allow a command of $need bytes; the transport carries 4000000" }
+    }
+    if rc.max_command_bytes < need { rc.max_command_bytes = need }
+    if cfg.log && rc.log_level is .Silent { rc.log_level = cfg.log_level }
+    let log = Log { node: rc.id, on: cfg.log, level: cfg.log_level }
+    let transport = try { pact.net.GrpcTransport.new(rc.transport())? } catch {
+        pact.net.ConfigError { message } => {
+            control.reach(2)
+            fail pact.runtime.Error.Config { what: message.clone() }
+        },
+    }
+    defer transport.close()
+    let rt = match (try pact.runtime.Runtime.open(dir, rc, start, Store.new(cfg.limits))) {
+        .Ok(r) => r,
+        .Err(e) => {
+            control.reach(2)
+            fail e
+        },
+    }
+    let port = pact.runtime.Port.new(cfg.queue)
+    let api = Api.new(ApiConfig {
+        settings: Settings { cluster: rc.cluster_id, id: rc.id, limits: cfg.limits, promote_lag: cfg.promote_lag },
+        max_connections: cfg.max_connections, request_timeout_ms: cfg.request_timeout_ms,
+    })
+    let api_done = std.sync.Atomic.new(0u32)
+    let first: pact.runtime.Status = rt.status()
+    log.info("serving", " version=$VERSION cluster=${rc.cluster_id} peer_port=${peers.port()} client_port=${clients.port()} boots=${first.boots} applied=${first.node.applied} last=${first.node.last} voters=${ids_text(first.node.conf.voters)}")
+    scope {
+        let io = fork { transport.run(peers) }
+        let feed = fork { pact.runtime.pump(transport, port, rc.pump_slice_ms) }
+        let face = fork { front(api, clients, port, api_done) }
+        let care = fork { keep(cfg, port, control, log) }
+        control.reach(1)
+        let role: pact.StateType = .Follower
+        let lead: u64 = 0
+        let term: u64 = 0
+        let draining: u64 = 0
+        let pause: u64 = if rc.tick_ms >= 4 { rc.tick_ms * NS_PER_MS / 4 } else { NS_PER_MS }
+        loop {
+            if !rt.turn(transport, port) { break }
+            for line in rt.drain_log() { log.write(line.level, line.text, " src=raft") }
+            let r: pact.StateType = rt.node().role()
+            let ld: u64 = rt.node().leader()
+            let t: u64 = rt.node().term()
+            if !(r == role) || ld != lead || t != term {
+                role = r
+                lead = ld
+                term = t
+                log.info("raft state", " role=${r.name()} leader=$ld term=$t applied=${rt.node().applied()}")
+            }
+            if control.stopping() {
+                let now: u64 = std.sys.Clock.now()
+                if draining == 0 {
+                    draining = now
+                    api.stop()
+                    log.info("stopping: no new connections, answering what is in hand", " open=${api.stats().open}")
+                }
+                if api_done.load(.SeqCst) != 0 || now - draining > cfg.drain_ms * NS_PER_MS { break }
+            }
+            port.wait(pause)
+        }
+        api.stop()
+        control.stop()
+        rt.release(port)
+        transport.stop()
+        std.tasks.Task.join_ok(move care)
+        std.tasks.Task.join_ok(move face)
+        std.tasks.Task.join_ok(move feed)
+        std.tasks.Task.join_ok(move io)
+    }
+    let s: ApiStats = api.stats()
+    let exit: pact.runtime.Exit = rt.close(port)
+    port.close()
+    match exit {
+        .Stopped => log.info("stopped: the store is closed", " requests=${s.requests} faults=${s.faults} connections=${s.accepted}"),
+        .Failed(f) => log.error("failed: the node stopped by itself", failure_text(f)),
+    }
+    control.reach(2)
+    exit
+}

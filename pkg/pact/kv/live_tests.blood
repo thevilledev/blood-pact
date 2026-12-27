@@ -1,0 +1,901 @@
+/// The API over real sockets: `run_node` per node on native threads,
+/// 127.0.0.1, real directories, the real clock, and the real client.
+///
+/// Every wait is for a condition, with a deadline.
+namespace pact.kv
+
+priv const API_CLUSTER: u64 = 0x6B76_0001
+
+priv fn live_cfg(id: u64, clients: [pact.runtime.Member]) -> NodeConfig {
+    let net = pact.net.Config.new(API_CLUSTER, id)
+    net.backoff_base_ms = 20
+    net.backoff_cap_ms = 200
+    NodeConfig {
+        runtime: pact.runtime.Config {
+            cluster_id: API_CLUSTER, id, tick_ms: 50, election_ticks: 10, heartbeat_ticks: 1, seed: id,
+            snapshot_every: 100, keep_entries: 20, net: .Some(net), pump_slice_ms: 20,
+        },
+        clients: clients.to_vec(), upkeep_ms: 100, request_timeout_ms: 3_000, log: false,
+    }
+}
+
+/// An address on the loopback that nobody listens on right now.
+priv fn free_addr() -> str needs { std.sys.Net } fails { pact.net.ConfigError } {
+    let l = pact.net.listen("127.0.0.1:0")?
+    let port: u16 = l.port()
+    l.close()
+    "127.0.0.1:${port}"
+}
+
+/// One life of a node. Says how it ended.
+priv fn live_kv(dir: str, cfg: NodeConfig, start: pact.runtime.Start, peer: str, client: str, control: Control) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio } {
+    let tries: u64 = 0
+    loop {
+        // The addresses may still be held by the node's earlier life.
+        let pl = try pact.net.listen(peer)
+        let cl = try api_listen(client)
+        match move pl {
+            .Ok(p) => match move cl {
+                .Ok(c) => {
+                    let how: str = match (try run_node(dir, cfg, start, p, c, control)) {
+                        .Ok(.Stopped) => "stopped",
+                        .Ok(.Failed(_)) => "failed",
+                        .Err(_) => "did not start",
+                    }
+                    p.close()
+                    c.close()
+                    return how
+                },
+                .Err(_) => p.close(),
+            },
+            .Err(_) => match move cl {
+                .Ok(c) => c.close(),
+                .Err(_) => (),
+            },
+        }
+        tries += 1
+        if tries > 100 { return "cannot listen on $peer and $client" }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn remote(endpoints: [str], timeout_ms: u64) -> Remote {
+    Remote.new(ClientOptions { endpoints: endpoints.to_vec(), timeout_ms, attempt_ms: 2_000 })
+}
+
+/// The status of the member at `address`, if it answers.
+priv fn info_of(address: str, digest: bool) -> Option<Info> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let r = remote([address.clone()], 1_500)
+    defer r.close()
+    match r.call(.Status { digest }) {
+        .Done(reply) => match reply.body {
+            .Status(i) => .Some(i),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Waits until every member at `addresses` names the same leader. Zero
+/// after `budget_ms`.
+priv fn live_lead(addresses: [str], budget_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        let lead: u64 = 0
+        let agreed: bool = true
+        for a in addresses {
+            match info_of(a, false) {
+                .Some(i) => {
+                    if i.leader == 0 || (lead != 0 && i.leader != lead) { agreed = false }
+                    lead = i.leader
+                },
+                .None => agreed = false,
+            }
+        }
+        if agreed && lead != 0 { return lead }
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { return 0 }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Waits until the members at `addresses` have applied the same index and
+/// hold the same state. The digest, or zero after `budget_ms`.
+priv fn live_same(addresses: [str], budget_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        let digest: u64 = 0
+        let applied: u64 = 0
+        let same: bool = true
+        for a in addresses {
+            match info_of(a, true) {
+                .Some(i) => {
+                    if digest != 0 && (i.digest != digest || i.applied != applied) { same = false }
+                    digest = i.digest
+                    applied = i.applied
+                },
+                .None => same = false,
+            }
+        }
+        if same && digest != 0 { return digest }
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { return 0 }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn members_of(mut r: Remote) -> Vec<MemberInfo> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    match r.call(.MemberList { serializable: false }) {
+        .Done(reply) => match reply.body {
+            .Members(ms) => ms.clone(),
+            _ => [],
+        },
+        _ => [],
+    }
+}
+
+/// Waits until the member table lists `n` members, each with a client
+/// address.
+priv fn live_members(mut r: Remote, n: u64, budget_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        let ms = members_of(mut r)
+        let full: bool = ms.len() == n
+        for m in ms {
+            if m.client.len() == 0 { full = false }
+        }
+        if full { return true }
+        if std.sys.Clock.now() - start > budget_ms * 1_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn expect(mut log: Vec<str>, ok: bool, what: str) {
+    if !ok { log.push(what.clone()) }
+}
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// The code an operation ended with: "ok", or the code's name, with
+/// "unknown:" before it for an outcome that is not known.
+priv fn ending_name(e: Ending) -> str {
+    match e {
+        .Done(_) => "ok",
+        .Failed(f) => "${f.code}",
+        .Unknown(f) => "unknown:${f.code}",
+    }
+}
+
+priv fn heard_name(h: Heard) -> str {
+    match h {
+        .Nothing => "nothing",
+        .Reply(r) => match r.fault {
+            .Some(f) => "${f.code}",
+            .None => "ok",
+        },
+        .Unreached(why) => "unreached: $why",
+        .Broken(why) => "broken: $why",
+    }
+}
+
+priv fn put(mut r: Remote, key: str, value: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    match r.call(.Put { session: 0, seq: 0, key: bytes(key), value: bytes(value) }) {
+        .Done(reply) => match reply.body {
+            .Put { version } => version,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+priv fn get(mut r: Remote, key: str, serializable: bool) -> Option<Pair> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    match r.call(.Get { key: bytes(key), serializable }) {
+        .Done(reply) => match reply.body {
+            .Get(found) => found.clone(),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Every operation, the limits and the refusals, against three nodes.
+/// Answers what went wrong.
+priv fn api_story(base: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    fails { pact.net.ConfigError } {
+    let p1 = free_addr()?
+    let p2 = free_addr()?
+    let p3 = free_addr()?
+    let p4 = free_addr()?
+    let c1 = free_addr()?
+    let c2 = free_addr()?
+    let c3 = free_addr()?
+    let c4 = free_addr()?
+    let first: Vec<pact.runtime.Member> = [
+        pact.runtime.Member { id: 1, address: p1.clone() }, pact.runtime.Member { id: 2, address: p2.clone() }, pact.runtime.Member { id: 3, address: p3.clone() },
+    ]
+    let known: Vec<pact.runtime.Member> = [
+        pact.runtime.Member { id: 1, address: c1.clone() }, pact.runtime.Member { id: 2, address: c2.clone() }, pact.runtime.Member { id: 3, address: c3.clone() },
+    ]
+    let three: Vec<str> = [c1.clone(), c2.clone(), c3.clone()]
+    let k1 = Control.new()
+    let k2 = Control.new()
+    let k3 = Control.new()
+    let k4 = Control.new()
+    scope {
+        let log: Vec<str> = []
+        let n1 = fork { live_kv("${base}/n1", live_cfg(1, known), .New { members: first.clone() }, p1, c1, k1) }
+        let n2 = fork { live_kv("${base}/n2", live_cfg(2, known), .New { members: first.clone() }, p2, c2, k2) }
+        let n3 = fork { live_kv("${base}/n3", live_cfg(3, known), .New { members: first.clone() }, p3, c3, k3) }
+        let r = remote(three, 10_000)
+
+        // A leader, and the member table with every client address: the
+        // leader wrote them from what its command line knew.
+        let lead: u64 = live_lead(three, 30_000)
+        expect(mut log, lead != 0, "no leader within 30 s")
+        expect(mut log, live_members(mut r, 3, 30_000), "the member table did not get its three client addresses")
+        let ms = members_of(mut r)
+        for m in ms {
+            let peer: str = if m.id == 1 { p1.clone() } else if m.id == 2 { p2.clone() } else { p3.clone() }
+            let client: str = if m.id == 1 { c1.clone() } else if m.id == 2 { c2.clone() } else { c3.clone() }
+            expect(mut log, m.peer == peer && m.client == client && !m.learner, "member ${m.id}: peer ${m.peer}, client ${m.client}")
+        }
+
+        if log.len() == 0 {
+            // Put, get, delete: versions count the writes to a key, a
+            // deleted key starts again at 1.
+            expect(mut log, put(mut r, "a", "1") == 1, "the first put of a key has version 1")
+            expect(mut log, put(mut r, "a", "2") == 2, "the second put has version 2")
+            match get(mut r, "a", false) {
+                .Some(p) => expect(mut log, p.value == bytes("2") && p.version == 2 && p.mod_revision > p.create_revision, "get a: version ${p.version}, revisions ${p.create_revision} and ${p.mod_revision}"),
+                .None => log.push("get a: not found"),
+            }
+            expect(mut log, get(mut r, "nothing", false) is .None, "a key that was never written is not found")
+            match r.call(.Delete { session: 0, seq: 0, key: bytes("a") }) {
+                .Done(reply) => expect(mut log, reply.body is .Delete { deleted: true }, "delete of an existing key says so"),
+                other => log.push("delete a: ${ending_name(other)}"),
+            }
+            match r.call(.Delete { session: 0, seq: 0, key: bytes("a") }) {
+                .Done(reply) => expect(mut log, reply.body is .Delete { deleted: false }, "delete of a missing key says so"),
+                other => log.push("delete a again: ${ending_name(other)}"),
+            }
+            expect(mut log, put(mut r, "a", "3") == 1, "a key written after its deletion has version 1")
+
+            // The header: this cluster, a member of it, a term, and a
+            // revision that never goes back.
+            match r.call(.Put { session: 0, seq: 0, key: bytes("h"), value: bytes("x") }) {
+                .Done(w) => {
+                    expect(mut log, w.header.cluster == API_CLUSTER && w.header.member == lead && w.header.term > 0, "header of a write: cluster ${w.header.cluster}, member ${w.header.member}, term ${w.header.term}")
+                    match r.call(.Get { key: bytes("h"), serializable: false }) {
+                        .Done(g) => {
+                            expect(mut log, g.header.revision >= w.header.revision, "a read after a write is at revision ${g.header.revision}, the write was ${w.header.revision}")
+                            match g.body {
+                                .Get(.Some(p)) => expect(mut log, p.mod_revision == w.header.revision, "the key's mod revision ${p.mod_revision} is the write's revision ${w.header.revision}"),
+                                _ => log.push("get h: not found"),
+                            }
+                        },
+                        other => log.push("get h: ${ending_name(other)}"),
+                    }
+                },
+                other => log.push("put h: ${ending_name(other)}"),
+            }
+
+            // Compare-and-swap, by version, by value and by mod revision.
+            let v: u64 = put(mut r, "c", "one")
+            match r.call(.Cas { session: 0, seq: 0, key: bytes("c"), compare: .Version, version: v, expect: [], revision: 0, value: bytes("two"), delete: false }) {
+                .Done(reply) => expect(mut log, reply.body is .Cas { succeeded: true, version: 2, .. }, "cas on the right version succeeds"),
+                other => log.push("cas by version: ${ending_name(other)}"),
+            }
+            match r.call(.Cas { session: 0, seq: 0, key: bytes("c"), compare: .Version, version: v, expect: [], revision: 0, value: bytes("never"), delete: false }) {
+                .Done(reply) => expect(mut log, reply.body is .Cas { succeeded: false, version: 2, .. }, "cas on an old version fails and says the version"),
+                other => log.push("cas by old version: ${ending_name(other)}"),
+            }
+            match r.call(.Cas { session: 0, seq: 0, key: bytes("c"), compare: .Value, version: 0, expect: bytes("two"), revision: 0, value: bytes("three"), delete: false }) {
+                .Done(reply) => expect(mut log, reply.body is .Cas { succeeded: true, version: 3, .. }, "cas on the right value succeeds"),
+                other => log.push("cas by value: ${ending_name(other)}"),
+            }
+            let rev: u64 = match get(mut r, "c", false) {
+                .Some(p) => p.mod_revision,
+                .None => 0,
+            }
+            match r.call(.Cas { session: 0, seq: 0, key: bytes("c"), compare: .ModRevision, version: 0, expect: [], revision: rev, value: [], delete: true }) {
+                .Done(reply) => expect(mut log, reply.body is .Cas { succeeded: true, version: 0, .. }, "cas by mod revision that deletes succeeds"),
+                other => log.push("cas by mod revision: ${ending_name(other)}"),
+            }
+            expect(mut log, get(mut r, "c", false) is .None, "the key the cas deleted is gone")
+            // Version 0 means "the key does not exist": create if absent.
+            match r.call(.Cas { session: 0, seq: 0, key: bytes("c"), compare: .Version, version: 0, expect: [], revision: 0, value: bytes("new"), delete: false }) {
+                .Done(reply) => expect(mut log, reply.body is .Cas { succeeded: true, version: 1, .. }, "cas on version 0 creates a missing key"),
+                other => log.push("cas create: ${ending_name(other)}"),
+            }
+
+            // Ranges: by prefix and by interval, with a limit, in order,
+            // and all at one revision.
+            for i in 0u64..25 {
+                let n: str = if i < 10 { "0$i" } else { "$i" }
+                let _ = put(mut r, "r/$n", "v$i")
+            }
+            match r.call(.Range { start: [], end: [], prefix: bytes("r/"), limit: 10, serializable: false, keys_only: false }) {
+                .Done(reply) => match reply.body {
+                    .Range { pairs, more, next } => {
+                        expect(mut log, pairs.len() == 10 && more && next == bytes("r/10"), "the first ten of a prefix: ${pairs.len()} pairs, more ${more}")
+                        expect(mut log, pairs[0].key == bytes("r/00") && pairs[9].key == bytes("r/09") && pairs[3].value == bytes("v3"), "the range is in key order, with values")
+                    },
+                    _ => log.push("range: another body"),
+                },
+                other => log.push("range by prefix: ${ending_name(other)}"),
+            }
+            match r.call(.Range { start: bytes("r/10"), end: bytes("r/13"), prefix: [], limit: 0, serializable: false, keys_only: true }) {
+                .Done(reply) => match reply.body {
+                    .Range { pairs, more, .. } => expect(mut log, pairs.len() == 3 && !more && pairs[2].key == bytes("r/12") && pairs[2].value.len() == 0 && pairs[2].version == 1, "an interval, keys only: ${pairs.len()} pairs"),
+                    _ => log.push("range: another body"),
+                },
+                other => log.push("range by interval: ${ending_name(other)}"),
+            }
+            // The next page: the same prefix, from where the last ended.
+            match r.call(.Range { start: bytes("r/20"), end: [], prefix: bytes("r/"), limit: 10, serializable: false, keys_only: false }) {
+                .Done(reply) => match reply.body {
+                    .Range { pairs, more, .. } => expect(mut log, pairs.len() == 5 && !more && pairs[0].key == bytes("r/20") && pairs[4].key == bytes("r/24"), "the last page of a prefix: ${pairs.len()} pairs"),
+                    _ => log.push("range: another body"),
+                },
+                other => log.push("the last page: ${ending_name(other)}"),
+            }
+            match r.call(.Range { start: Vec.filled(5000, 'x'), end: [], prefix: [], limit: 0, serializable: false, keys_only: false }) {
+                .Failed(f) => expect(mut log, f.code == .TooLarge, "a range bound longer than a key may be: ${f.code}"),
+                other => log.push("a range bound longer than a key may be: ${ending_name(other)}"),
+            }
+        }
+
+        if log.len() == 0 {
+            // A follower does not take a write and does not pass it on: it
+            // says who leads and where that member's clients find it.
+            let follower: u64 = if lead == 1 { 2 } else { 1 }
+            let follower_at: str = if follower == 1 { c1.clone() } else { c2.clone() }
+            let leader_at: str = if lead == 1 { c1.clone() } else if lead == 2 { c2.clone() } else { c3.clone() }
+            let raw = remote([follower_at.clone()], 5_000)
+            match raw.attempt(follower_at, .OpenSession, 2_000) {
+                .Reply(reply) => match reply.fault {
+                    .Some(f) => expect(mut log, f.code == .NotLeader && f.leader == lead && f.address == leader_at && reply.header.member == follower, "a follower's refusal: ${f.code}, leader ${f.leader} at '${f.address}'"),
+                    .None => log.push("a follower took a write"),
+                },
+                other => log.push("a write at a follower: ${heard_name(other)}"),
+            }
+            // A linearizable read it serves itself, once it has applied
+            // what the leader had committed when the read arrived: it sees
+            // the write that was acknowledged just before.
+            let fresh: u64 = match r.call(.Put { session: 0, seq: 0, key: bytes("fresh"), value: bytes("yes") }) {
+                .Done(reply) => reply.header.revision,
+                _ => 0,
+            }
+            match raw.attempt(follower_at, .Get { key: bytes("fresh"), serializable: false }, 2_000) {
+                .Reply(reply) => expect(mut log, reply.ok() && reply.header.member == follower && fresh != 0 && reply.header.revision >= fresh && reply.body is .Get(.Some(_)), "a linearizable read at a follower: ${heard_name(.Reply(reply.clone()))} at revision ${reply.header.revision}, the write was ${fresh}"),
+                other => log.push("a linearizable read at a follower: ${heard_name(other)}"),
+            }
+            // A serializable read is answered by the follower itself.
+            match raw.attempt(follower_at, .Get { key: bytes("a"), serializable: true }, 2_000) {
+                .Reply(reply) => expect(mut log, reply.ok() && reply.header.member == follower, "a serializable read at a follower: ${heard_name(.Reply(reply.clone()))}"),
+                other => log.push("a serializable read at a follower: ${heard_name(other)}"),
+            }
+            // The client follows the redirect: it knows only the follower.
+            expect(mut log, put(mut raw, "via-follower", "x") == 1, "a write through a client that knows only a follower")
+            expect(mut log, raw.client.stats.redirects >= 1, "the client was redirected ${raw.client.stats.redirects} times")
+            raw.end_session()
+            raw.close()
+        }
+
+        if log.len() == 0 {
+            // Limits and bad input: each has its own definite answer.
+            let big_key: Vec<u8> = Vec.filled(4097, 'k')
+            let top_value: Vec<u8> = Vec.filled(1_048_576, 'v')
+            let big_value: Vec<u8> = Vec.filled(1_048_577, 'v')
+            let huge: Vec<u8> = Vec.filled(5_000_000, 'v')
+            match r.call(.Put { session: 0, seq: 0, key: [], value: bytes("x") }) {
+                .Failed(f) => expect(mut log, f.code == .Invalid, "an empty key: ${f.code}"),
+                other => log.push("an empty key: ${ending_name(other)}"),
+            }
+            match r.call(.Put { session: 0, seq: 0, key: big_key.clone(), value: bytes("x") }) {
+                .Failed(f) => expect(mut log, f.code == .TooLarge, "a key over the limit: ${f.code}"),
+                other => log.push("a key over the limit: ${ending_name(other)}"),
+            }
+            match r.call(.Put { session: 0, seq: 0, key: bytes("big"), value: top_value.clone() }) {
+                .Done(_) => (),
+                other => log.push("a value at the limit: ${ending_name(other)}"),
+            }
+            match get(mut r, "big", false) {
+                .Some(p) => expect(mut log, p.value.len() == 1_048_576, "the value at the limit comes back whole"),
+                .None => log.push("the value at the limit is not there"),
+            }
+            match r.call(.Cas { session: 0, seq: 0, key: bytes("big"), compare: .Value, version: 0, expect: top_value.clone(), revision: 0, value: top_value.clone(), delete: false }) {
+                .Done(reply) => expect(mut log, reply.body is .Cas { succeeded: true, .. }, "the largest command there is: a cas with two values at the limit"),
+                other => log.push("the largest cas: ${ending_name(other)}"),
+            }
+            match r.call(.Put { session: 0, seq: 0, key: bytes("big"), value: big_value.clone() }) {
+                .Failed(f) => expect(mut log, f.code == .TooLarge, "a value over the limit: ${f.code}"),
+                other => log.push("a value over the limit: ${ending_name(other)}"),
+            }
+            // Larger than a message may be: refused before it is sent.
+            match r.call(.Put { session: 0, seq: 0, key: bytes("big"), value: huge.clone() }) {
+                .Failed(f) => expect(mut log, f.code == .TooLarge, "a value larger than a message: ${f.code}"),
+                other => log.push("a value larger than a message: ${ending_name(other)}"),
+            }
+            let _ = r.call(.Delete { session: 0, seq: 0, key: bytes("big") })
+
+            // Sessions, spoken by hand at the leader.
+            let leader_at: str = if lead == 1 { c1.clone() } else if lead == 2 { c2.clone() } else { c3.clone() }
+            let raw = remote([leader_at.clone()], 5_000)
+            match raw.attempt(leader_at, .Put { session: 999_999_999, seq: 1, key: bytes("s"), value: bytes("x") }, 2_000) {
+                .Reply(reply) => expect(mut log, reply.code() == .Some(.SessionNotFound), "a write on a session that never was: ${heard_name(.Reply(reply.clone()))}"),
+                other => log.push("a write on an unknown session: ${heard_name(other)}"),
+            }
+            // Session 0 is "no session": the write is taken, and nothing
+            // protects it from being applied twice if it is sent twice.
+            for want in 1u64..3 {
+                match raw.attempt(leader_at, .Put { session: 0, seq: 0, key: bytes("bare"), value: bytes("x") }, 2_000) {
+                    .Reply(reply) => expect(mut log, reply.body is .Put { version: v } && v == want, "a write without a session, sent for time ${want}: ${heard_name(.Reply(reply.clone()))}"),
+                    other => log.push("a write without a session: ${heard_name(other)}"),
+                }
+            }
+            // A session's first sequence number is not zero.
+            match raw.attempt(leader_at, .Put { session: 5, seq: 0, key: bytes("s"), value: bytes("x") }, 2_000) {
+                .Reply(reply) => expect(mut log, reply.code() == .Some(.Invalid) || reply.code() == .Some(.SessionNotFound), "sequence number 0 in a session: ${heard_name(.Reply(reply.clone()))}"),
+                other => log.push("sequence number 0 in a session: ${heard_name(other)}"),
+            }
+            let session: u64 = match raw.attempt(leader_at, .OpenSession, 2_000) {
+                .Reply(reply) => match reply.body {
+                    .Session { id } => id,
+                    _ => 0,
+                },
+                _ => 0,
+            }
+            expect(mut log, session != 0, "a session was opened")
+            let once: u64 = match raw.attempt(leader_at, .Put { session, seq: 2, key: bytes("s"), value: bytes("x") }, 2_000) {
+                .Reply(reply) => match reply.body {
+                    .Put { version } => version,
+                    _ => 0,
+                },
+                _ => 0,
+            }
+            // The same write again: the same answer, and nothing written.
+            match raw.attempt(leader_at, .Put { session, seq: 2, key: bytes("s"), value: bytes("x") }, 2_000) {
+                .Reply(reply) => expect(mut log, once == 1 && reply.body is .Put { version: 1 }, "a repeated write is answered as the first time"),
+                other => log.push("a repeated write: ${heard_name(other)}"),
+            }
+            match get(mut r, "s", false) {
+                .Some(p) => expect(mut log, p.version == 1, "a write sent twice was applied once: version ${p.version}"),
+                .None => log.push("the session's write is not there"),
+            }
+            match raw.attempt(leader_at, .Put { session, seq: 1, key: bytes("s"), value: bytes("old") }, 2_000) {
+                .Reply(reply) => expect(mut log, reply.code() == .Some(.StaleSequence), "a sequence number below the last: ${heard_name(.Reply(reply.clone()))}"),
+                other => log.push("an old sequence number: ${heard_name(other)}"),
+            }
+            match raw.attempt(leader_at, .CloseSession { session }, 2_000) {
+                .Reply(reply) => expect(mut log, reply.ok(), "closing the session"),
+                other => log.push("closing the session: ${heard_name(other)}"),
+            }
+            match raw.attempt(leader_at, .Put { session, seq: 3, key: bytes("s"), value: bytes("late") }, 2_000) {
+                .Reply(reply) => expect(mut log, reply.code() == .Some(.SessionNotFound), "a write on a closed session: ${heard_name(.Reply(reply.clone()))}"),
+                other => log.push("a write on a closed session: ${heard_name(other)}"),
+            }
+            raw.close()
+        }
+
+        if log.len() == 0 {
+            // Admin: status, snapshot, moving the leadership.
+            match r.call(.Status { digest: true }) {
+                .Done(reply) => match reply.body {
+                    .Status(i) => {
+                        expect(mut log, i.version == VERSION && i.leader == lead && i.voters.len() == 3 && i.applied > 0 && i.keys > 0 && i.digest != 0, "status: version ${i.version}, leader ${i.leader}, ${i.voters.len()} voters, ${i.keys} keys")
+                    },
+                    _ => log.push("status: another body"),
+                },
+                other => log.push("status: ${ending_name(other)}"),
+            }
+            match r.call(.Snapshot) {
+                .Done(reply) => match reply.body {
+                    .Snapshot { index } => expect(mut log, index > 0, "a snapshot at index ${index}"),
+                    _ => log.push("snapshot: another body"),
+                },
+                other => log.push("snapshot: ${ending_name(other)}"),
+            }
+            let target: u64 = lead % 3 + 1
+            match r.call(.Transfer { target }) {
+                .Done(_) => (),
+                other => log.push("transfer to ${target}: ${ending_name(other)}"),
+            }
+            let start: u64 = std.sys.Clock.now()
+            loop {
+                lead = live_lead(three, 30_000)
+                if lead == target || std.sys.Clock.now() - start > 30_000_000_000 { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            expect(mut log, lead == target, "the leader after the transfer is ${lead}, asked for ${target}")
+            match r.call(.Transfer { target: 99 }) {
+                .Failed(f) => expect(mut log, f.code == .Invalid, "a transfer to a stranger: ${f.code}"),
+                other => log.push("a transfer to a stranger: ${ending_name(other)}"),
+            }
+        }
+
+        // Membership: a fourth node joins as a learner, is promoted, and an
+        // old member is removed.
+        let n4 = fork { live_kv("${base}/n4", live_cfg(4, [pact.runtime.Member { id: 4, address: c4.clone() }]), .Join { peers: first.clone() }, p4, c4, k4) }
+        if log.len() == 0 {
+            match r.call(.MemberAdd { id: 4, peer: p4.clone(), client: c4.clone() }) {
+                .Done(reply) => match reply.body {
+                    .Members(ms) => {
+                        let found: bool = false
+                        for m in ms {
+                            if m.id == 4 { found = m.learner && m.peer == p4 && m.client == c4 }
+                        }
+                        expect(mut log, found && ms.len() == 4, "the new member is in the table as a learner")
+                    },
+                    _ => log.push("member add: another body"),
+                },
+                other => log.push("member add: ${ending_name(other)}"),
+            }
+            match r.call(.MemberAdd { id: 0, peer: p4.clone(), client: c4.clone() }) {
+                .Failed(f) => expect(mut log, f.code == .Invalid, "adding member 0: ${f.code}"),
+                other => log.push("adding member 0: ${ending_name(other)}"),
+            }
+            // Promotion waits for the learner to have caught up.
+            let start: u64 = std.sys.Clock.now()
+            let promoted: bool = false
+            let last: str = ""
+            while !promoted && std.sys.Clock.now() - start < 30_000_000_000 {
+                match r.call(.MemberPromote { id: 4 }) {
+                    .Done(_) => promoted = true,
+                    .Failed(f) => {
+                        last = "${f.code}"
+                        if f.code != .NotReady { break }
+                        std.sys.Clock.sleep(std.time.millis(50))
+                    },
+                    other => {
+                        last = ending_name(other)
+                        break
+                    },
+                }
+            }
+            expect(mut log, promoted, "the learner was not promoted: ${last}")
+            let four: Vec<str> = [c1.clone(), c2.clone(), c3.clone(), c4.clone()]
+            expect(mut log, live_same(four, 30_000) != 0, "four members did not reach the same state")
+            // The leader refuses to remove itself; anyone else it removes.
+            lead = live_lead(four, 30_000)
+            match r.call(.MemberRemove { id: lead }) {
+                .Failed(f) => expect(mut log, f.code == .Invalid, "the leader asked to remove itself: ${f.code}"),
+                other => log.push("the leader asked to remove itself: ${ending_name(other)}"),
+            }
+            let gone: u64 = if lead == 1 { 2 } else { 1 }
+            match r.call(.MemberRemove { id: gone }) {
+                .Done(reply) => match reply.body {
+                    .Members(ms) => expect(mut log, ms.len() == 3, "after the removal the table has ${ms.len()} members"),
+                    _ => log.push("member remove: another body"),
+                },
+                other => log.push("member remove of ${gone}: ${ending_name(other)}"),
+            }
+            // The cluster of three serves on, the new member included.
+            let rest: Vec<str> = []
+            for id in 1u64..5 {
+                if id == gone { continue }
+                rest.push(if id == 1 { c1.clone() } else if id == 2 { c2.clone() } else if id == 3 { c3.clone() } else { c4.clone() })
+            }
+            let after = remote(rest, 10_000)
+            expect(mut log, put(mut after, "after-removal", "x") == 1, "a write after the removal")
+            expect(mut log, live_same(rest, 30_000) != 0, "the three members left did not reach the same state")
+            match info_of(c4, false) {
+                .Some(i) => expect(mut log, i.voters.len() == 3 && i.voters.contains(4) && !i.voters.contains(gone) && i.keys > 20, "the new member: ${i.voters.len()} voters, ${i.keys} keys"),
+                .None => log.push("the new member gives no status"),
+            }
+            after.end_session()
+            after.close()
+        }
+
+        r.end_session()
+        r.close()
+        k1.stop()
+        k2.stop()
+        k3.stop()
+        k4.stop()
+        let e1: str = std.tasks.Task.join_ok(move n1)
+        let e2: str = std.tasks.Task.join_ok(move n2)
+        let e3: str = std.tasks.Task.join_ok(move n3)
+        let e4: str = std.tasks.Task.join_ok(move n4)
+        expect(mut log, e1 == "stopped" && e2 == "stopped" && e3 == "stopped" && e4 == "stopped", "the nodes ended: ${e1}, ${e2}, ${e3}, ${e4}")
+        log
+    }
+}
+
+priv fn told(lines: [str]) -> str {
+    let out = std.text.Builder.new()
+    for l in lines {
+        out.push_str(l)
+        out.push_str("\n")
+    }
+    out.to_str()
+}
+
+@timeout(ms: 300000)
+test "api: every operation over real sockets: reads and writes, ranges, sessions, redirects, limits, bad input, admin and membership" {
+    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("pact-kv-api")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.join("cluster")?
+        let wrong: Vec<str> = api_story(base)?
+        assert told(wrong) == ""
+    }
+}
+
+/// What one writer saw.
+struct Written {
+    wrong: Vec<str> = []
+    done: u64 = 0
+    attempts: u64 = 0
+    redirects: u64 = 0
+    retries_after_maybe: u64 = 0
+    sessions: u64 = 0
+}
+
+/// Writes `count` values to its own key, one after another, through the
+/// real client. A key written by one client only counts its writes in its
+/// version: the answer to write `i` must carry version `i`, whatever
+/// happened to the cluster in between. A write applied twice, or
+/// acknowledged and lost, shows as a version that is off.
+priv fn live_writer(endpoints: [str], key: str, count: u64) -> Written
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let w = Written {}
+    let r = remote(endpoints, 30_000)
+    for i in 1..(count + 1) {
+        match r.call(.Put { session: 0, seq: 0, key: bytes(key), value: bytes("$i") }) {
+            .Done(reply) => match reply.body {
+                .Put { version } => {
+                    if version == i { w.done += 1 } else { w.wrong.push("$key: write $i was answered with version $version") }
+                },
+                _ => w.wrong.push("$key: write $i: another body"),
+            },
+            other => {
+                w.wrong.push("$key: write $i ended ${ending_name(other)}")
+                break
+            },
+        }
+    }
+    w.attempts = r.client.stats.attempts
+    w.redirects = r.client.stats.redirects
+    w.retries_after_maybe = r.client.stats.retries_after_maybe
+    w.sessions = r.client.stats.sessions_opened
+    r.end_session()
+    r.close()
+    w
+}
+
+/// Three writers at once while the leader is stopped, comes back, and the
+/// leadership is moved once more.
+priv fn failover_story(base: str, mut numbers: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    fails { pact.net.ConfigError } {
+    let p1 = free_addr()?
+    let p2 = free_addr()?
+    let p3 = free_addr()?
+    let c1 = free_addr()?
+    let c2 = free_addr()?
+    let c3 = free_addr()?
+    let first: Vec<pact.runtime.Member> = [
+        pact.runtime.Member { id: 1, address: p1.clone() }, pact.runtime.Member { id: 2, address: p2.clone() }, pact.runtime.Member { id: 3, address: p3.clone() },
+    ]
+    let known: Vec<pact.runtime.Member> = [
+        pact.runtime.Member { id: 1, address: c1.clone() }, pact.runtime.Member { id: 2, address: c2.clone() }, pact.runtime.Member { id: 3, address: c3.clone() },
+    ]
+    let three: Vec<str> = [c1.clone(), c2.clone(), c3.clone()]
+    let k1 = Control.new()
+    let k2 = Control.new()
+    let k3 = Control.new()
+    // The stopped leader's second life.
+    let kb = Control.new()
+    let count: u64 = 150
+    scope {
+        let log: Vec<str> = []
+        let n1 = fork { live_kv("${base}/n1", live_cfg(1, known), .New { members: first.clone() }, p1, c1, k1) }
+        let n2 = fork { live_kv("${base}/n2", live_cfg(2, known), .New { members: first.clone() }, p2, c2, k2) }
+        let n3 = fork { live_kv("${base}/n3", live_cfg(3, known), .New { members: first.clone() }, p3, c3, k3) }
+        let r = remote(three, 10_000)
+        let lead: u64 = live_lead(three, 30_000)
+        expect(mut log, lead != 0, "no leader within 30 s")
+        expect(mut log, live_members(mut r, 3, 30_000), "the member table did not get its three client addresses")
+
+        let w1 = fork { live_writer(three, "w1", count) }
+        let w2 = fork { live_writer(three, "w2", count) }
+        let w3 = fork { live_writer(three, "w3", count) }
+
+        // Let them get going, then stop the leader under them.
+        let start: u64 = std.sys.Clock.now()
+        loop {
+            match get(mut r, "w1", true) {
+                .Some(p) => if p.version >= 20 { break },
+                .None => (),
+            }
+            if std.sys.Clock.now() - start > 30_000_000_000 { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let stopped: u64 = lead
+        if stopped == 1 { k1.stop() } else if stopped == 2 { k2.stop() } else { k3.stop() }
+        let start: u64 = std.sys.Clock.now()
+        loop {
+            let ended: bool = if stopped == 1 { k1.ended() } else if stopped == 2 { k2.ended() } else { k3.ended() }
+            if ended || std.sys.Clock.now() - start > 30_000_000_000 { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let rest: Vec<str> = []
+        for id in 1u64..4 {
+            if id != stopped { rest.push(if id == 1 { c1.clone() } else if id == 2 { c2.clone() } else { c3.clone() }) }
+        }
+        // The two that are left name the old leader until they have
+        // missed it for an election timeout.
+        let next: u64 = 0
+        let start: u64 = std.sys.Clock.now()
+        loop {
+            next = live_lead(rest, 30_000)
+            if (next != 0 && next != stopped) || std.sys.Clock.now() - start > 30_000_000_000 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        expect(mut log, next != 0 && next != stopped, "after the leader stopped, the others elected ${next}")
+
+        // It comes back on its directory and its addresses.
+        let dir: str = "${base}/n${stopped}"
+        let peer: str = if stopped == 1 { p1.clone() } else if stopped == 2 { p2.clone() } else { p3.clone() }
+        let client: str = if stopped == 1 { c1.clone() } else if stopped == 2 { c2.clone() } else { c3.clone() }
+        let nb = fork { live_kv(dir, live_cfg(stopped, known), .New { members: first.clone() }, peer, client, kb) }
+        expect(mut log, live_lead(three, 30_000) != 0, "the three do not agree on a leader after the restart")
+
+        // And once more with a transfer, to the member that was stopped
+        // if the writers are still at it.
+        let _ = r.call(.Transfer { target: stopped })
+
+        let a: Written = std.tasks.Task.join_ok(move w1)
+        let b: Written = std.tasks.Task.join_ok(move w2)
+        let c: Written = std.tasks.Task.join_ok(move w3)
+        for x in a.wrong { log.push(x.clone()) }
+        for x in b.wrong { log.push(x.clone()) }
+        for x in c.wrong { log.push(x.clone()) }
+        expect(mut log, a.done == count && b.done == count && c.done == count, "writes acknowledged: ${a.done}, ${b.done}, ${c.done} of ${count} each")
+        // What is there in the end: each key at its last value, written
+        // exactly as often as acknowledged, on every member.
+        for key in ["w1", "w2", "w3"] {
+            match get(mut r, key, false) {
+                .Some(p) => expect(mut log, p.version == count && p.value == bytes("$count"), "$key ends at version ${p.version}"),
+                .None => log.push("$key is not there"),
+            }
+        }
+        expect(mut log, live_same(three, 30_000) != 0, "the three members did not reach the same state")
+        let attempts: u64 = a.attempts + b.attempts + c.attempts
+        let redirects: u64 = a.redirects + b.redirects + c.redirects
+        let maybe: u64 = a.retries_after_maybe + b.retries_after_maybe + c.retries_after_maybe
+        // The stop was felt: the clients had to go elsewhere.
+        expect(mut log, attempts > 3 * count + 3, "the writers made ${attempts} attempts for ${3 * count} writes: they noticed nothing")
+        numbers = "writes=${3 * count} attempts=${attempts} redirects=${redirects} retries_after_maybe=${maybe} sessions=${a.sessions + b.sessions + c.sessions}"
+
+        r.end_session()
+        r.close()
+        k1.stop()
+        k2.stop()
+        k3.stop()
+        kb.stop()
+        let e1: str = std.tasks.Task.join_ok(move n1)
+        let e2: str = std.tasks.Task.join_ok(move n2)
+        let e3: str = std.tasks.Task.join_ok(move n3)
+        let eb: str = std.tasks.Task.join_ok(move nb)
+        expect(mut log, e1 == "stopped" && e2 == "stopped" && e3 == "stopped" && eb == "stopped", "the nodes ended: ${e1}, ${e2}, ${e3}, ${eb}")
+        log
+    }
+}
+
+@timeout(ms: 300000)
+test "api: three clients keep writing while the leader stops, comes back and the leadership moves: every write is acknowledged and applied exactly once" {
+    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("pact-kv-failover")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.join("cluster")?
+        let numbers: str = ""
+        let wrong: Vec<str> = failover_story(base, mut numbers)?
+        std.sys.Stdio.eprintln("kv failover: $numbers")
+        assert told(wrong) == ""
+    }
+}
+
+/// One node alone: what the socket itself refuses.
+priv fn socket_story(base: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    fails { pact.net.ConfigError } {
+    let p1 = free_addr()?
+    let c1 = free_addr()?
+    let first: Vec<pact.runtime.Member> = [pact.runtime.Member { id: 1, address: p1.clone() }]
+    let known: Vec<pact.runtime.Member> = [pact.runtime.Member { id: 1, address: c1.clone() }]
+    let k1 = Control.new()
+    let cfg: NodeConfig = live_cfg(1, known)
+    cfg.max_connections = 2
+    let hp: pact.net.HostPort = pact.net.HostPort.parse(c1)?
+    scope {
+        let log: Vec<str> = []
+        let n1 = fork { live_kv("${base}/n1", cfg, .New { members: first.clone() }, p1, c1, k1) }
+        expect(mut log, live_lead([c1.clone()], 30_000) == 1, "a single node did not elect itself")
+        let r = remote([c1.clone()], 5_000)
+        expect(mut log, put(mut r, "k", "v") == 1, "a write to a single node")
+
+        // Bytes that are not HTTP/2: the connection is dropped, the server
+        // lives.
+        match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(hp.port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))) {
+            .Ok(fd) => {
+                let junk: Vec<u8> = bytes("GET / HTTP/1.1\r\nHost: x\r\n\r\n\x00\x01\x02 this is not a gRPC client")
+                let _ = try std.sys.Net.send(fd, junk)
+                std.sys.Clock.sleep(std.time.millis(50))
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(_) => log.push("cannot connect to the client port"),
+        }
+        expect(mut log, get(mut r, "k", false) is .Some(_), "a read after garbage on another connection")
+
+        // A request the service cannot read as one of its own: a kind of
+        // comparison this version does not know. Refused by status, and
+        // nothing is done.
+        match (try grpc.ChannelConfig.cleartext(hp.host, hp.port)) {
+            .Ok(cc) => match move (try grpc.Channel.open(cc.with_private_ips().with_connect_timeout_ms(2_000).with_default_timeout_ms(2_000))) {
+                .Ok(ch) => {
+                    let c = pact.v1.KVClient.new(move ch)
+                    let bad = pact.v1.CompareAndSwapRequest { key: bytes("k"), compare: .Unknown(9), value: bytes("no") }
+                    match (try c.compare_and_swap(bad)) {
+                        .Ok(_) => log.push("an unknown kind of comparison was answered"),
+                        .Err(st) => expect(mut log, st.code == .InvalidArgument, "an unknown kind of comparison: ${st.wire_code()}"),
+                    }
+                    c.close()
+                },
+                .Err(st) => log.push("cannot open a channel: ${st.message}"),
+            },
+            .Err(st) => log.push("cannot make a channel: ${st.message}"),
+        }
+        match get(mut r, "k", false) {
+            .Some(p) => expect(mut log, p.version == 1 && p.value == bytes("v"), "the refused request changed the key"),
+            .None => log.push("the key is gone"),
+        }
+
+        // Two connections are served; the third is closed at once, and a
+        // client that has only this member to go to gives up in time.
+        let second = remote([c1.clone()], 5_000)
+        expect(mut log, get(mut second, "k", false) is .Some(_), "a read on the second connection")
+        let third = remote([c1.clone()], 1_000)
+        match third.call(.Get { key: bytes("k"), serializable: false }) {
+            .Failed(f) => expect(mut log, f.code == .Unavailable, "a read on a refused connection: ${f.code}"),
+            other => log.push("a read on a third connection: ${ending_name(other)}"),
+        }
+        match r.call(.Status { digest: false }) {
+            .Done(reply) => expect(mut log, reply.body is .Status(_), "status"),
+            other => log.push("status: ${ending_name(other)}"),
+        }
+        // One hangs up, and there is room again.
+        second.close()
+        let start: u64 = std.sys.Clock.now()
+        let served: bool = false
+        while !served && std.sys.Clock.now() - start < 10_000_000_000 {
+            served = third.call(.Get { key: bytes("k"), serializable: false }) is .Done(_)
+        }
+        expect(mut log, served, "after one connection closed, the next client is still refused")
+        third.close()
+
+        // A stop with a client connected: the node ends in order.
+        k1.stop()
+        let e1: str = std.tasks.Task.join_ok(move n1)
+        expect(mut log, e1 == "stopped", "the node ended: ${e1}")
+        // And a client of a node that is gone is told so in time.
+        match r.call(.Get { key: bytes("k"), serializable: false }) {
+            .Failed(f) => expect(mut log, f.code == .Unavailable, "a read at a stopped node: ${f.code}"),
+            other => log.push("a read at a stopped node: ${ending_name(other)}"),
+        }
+        r.close()
+        log
+    }
+}
+
+@timeout(ms: 120000)
+test "api: garbage on the socket, a request that is not ours, more connections than allowed, and a stop with clients connected" {
+    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("pact-kv-socket")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.join("cluster")?
+        let wrong: Vec<str> = socket_story(base)?
+        assert told(wrong) == ""
+    }
+}

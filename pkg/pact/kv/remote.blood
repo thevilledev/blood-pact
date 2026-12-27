@@ -1,0 +1,129 @@
+/// The client over real connections: [[Client]] decides, this carries.
+///
+/// A `Remote` keeps one connection, to the member it last talked to, and
+/// handles one operation at a time. It is what `pactctl` and the workload
+/// tool use; a program that wants operations to overlap makes one `Remote`
+/// per task.
+namespace pact.kv
+
+/// A client and its connection.
+pub struct Remote {
+    pub client: Client
+    priv link: Option<pact.v1.KVClient> = .None
+    /// The address `link` is connected to.
+    priv linked_to: str = ""
+    /// The largest message the client sends or takes.
+    priv max_message: u64 = 4_000_000
+    /// Connection attempts that failed and calls that broke, for the
+    /// curious.
+    pub unreached: u64 = 0
+    pub broken: u64 = 0
+}
+
+pub fn Remote.new(move options: ClientOptions) -> Remote { Remote { client: Client.new(move options) } }
+
+/// Closes the connection. The client's session, if any, stays open at the
+/// cluster until it is evicted; `Call.CloseSession` closes it sooner.
+pub fn Remote.close(move r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Remote { link, .. } = move r
+    if move link is .Some(c) { c.close() }
+}
+
+priv fn Remote.hang_up(mut r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let old: Option<pact.v1.KVClient> = std.mem.replace(mut r.link, .None)
+    if move old is .Some(c) { c.close() }
+    r.linked_to = ""
+}
+
+/// Makes sure the connection goes to `to`.
+priv fn Remote.connect(mut r: Remote, to: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    if r.link is .Some(_) && r.linked_to == to { return }
+    r.hang_up()
+    let hp: pact.net.HostPort = try { pact.net.HostPort.parse(to)? } catch {
+        pact.net.ConfigError { message } => fail grpc.Status.invalid_argument(message),
+    }
+    let cfg = grpc.ChannelConfig.cleartext(hp.host, hp.port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(timeout_ms)
+        .with_default_timeout_ms(timeout_ms)
+        .with_envelope_limits(grpc.EnvelopeLimits { max_recv_message_bytes: r.max_message, max_send_message_bytes: r.max_message })
+    let ch = grpc.Channel.open(move cfg)?
+    let none: Option<pact.v1.KVClient> = std.mem.replace(mut r.link, .Some(pact.v1.KVClient.new(move ch)))
+    if move none is .Some(c) { c.close() }
+    r.linked_to = to.clone()
+}
+
+/// A failure of the call itself as the client is to hear it. A status
+/// that says the server did not take the request is a definite refusal;
+/// anything else leaves the outcome open.
+priv fn heard_of(st: grpc.Status) -> Heard {
+    let none = Header { cluster: 0, member: 0, term: 0, revision: 0 }
+    match st.code {
+        .ResourceExhausted => .Reply(Reply { header: none, fault: .Some(Fault { code: .TooLarge, message: st.message.clone() }) }),
+        .InvalidArgument | .Unimplemented => .Reply(Reply { header: none, fault: .Some(Fault { code: .Invalid, message: st.message.clone() }) }),
+        _ => .Broken("${st.wire_code()}: ${st.message}"),
+    }
+}
+
+/// One attempt at the member at `to`, with no rules applied: connect if
+/// need be, send, wait. For tools and tests that want to see one member's
+/// own answer; [[Remote.call]] is the way to carry out an operation.
+pub fn Remote.attempt(mut r: Remote, to: str, call: Call, timeout_ms: u64) -> Heard
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    match (try r.connect(to, timeout_ms)) {
+        .Ok(_) => (),
+        .Err(st) => {
+            r.unreached += 1
+            return .Unreached("${st.wire_code()}: ${st.message}")
+        },
+    }
+    let taken: Option<pact.v1.KVClient> = std.mem.replace(mut r.link, .None)
+    let .Some(c) = move taken else { return .Unreached("no connection") }
+    let conn: pact.v1.KVClient = c
+    let got = try send_call(mut conn, call, timeout_ms)
+    match got {
+        .Ok(reply) => {
+            let none: Option<pact.v1.KVClient> = std.mem.replace(mut r.link, .Some(move conn))
+            if move none is .Some(x) { x.close() }
+            .Reply(reply)
+        },
+        .Err(st) => {
+            // What state the connection is in is anyone's guess: the next
+            // attempt gets a new one.
+            conn.close()
+            r.linked_to = ""
+            let h: Heard = heard_of(st)
+            if h is .Broken(_) { r.broken += 1 }
+            h
+        },
+    }
+}
+
+/// Carries out `call` and says how it ended: follows redirects, retries,
+/// and for a write uses the client's session so that a retry cannot apply
+/// it twice. Blocks for at most the client's `timeout_ms`, and a little.
+pub fn Remote.call(mut r: Remote, move call: Call) -> Ending
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let op: Operation = r.client.begin(move call, std.sys.Clock.now())
+    let step: Move = r.client.advance(mut op, std.sys.Clock.now(), .Nothing)
+    loop {
+        match move step {
+            .End(ending) => return ending,
+            .Send { to, call, after_ms, timeout_ms } => {
+                if after_ms > 0 { std.sys.Clock.sleep(std.time.nanos(after_ms * 1_000_000)) }
+                let heard: Heard = r.attempt(to, call, timeout_ms)
+                step = r.client.advance(mut op, std.sys.Clock.now(), move heard)
+            },
+        }
+    }
+}
+
+/// Closes the client's session at the cluster, if it has one. Best
+/// effort: a session that is not closed is evicted in time.
+pub fn Remote.end_session(mut r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let session: u64 = r.client.session()
+    if session == 0 { return }
+    let _ = r.call(.CloseSession { session })
+    r.client.forget_session()
+}
