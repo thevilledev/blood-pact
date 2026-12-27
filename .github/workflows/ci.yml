@@ -145,7 +145,7 @@ jobs:
   # in the blood job with everything else.
   models:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -192,6 +192,64 @@ jobs:
       - name: Cluster simulation, 16,384 more seeds
         run: blood test --release --tag slow pkg/pact/testkit/cluster/
 
+      # The key-value server under the nemesis, 20,000 more seeds: every
+      # client history must be linearizable and every write exactly-once
+      # (docs/kv.md). About five minutes on one core.
+      - name: KV server, 20,000 more seeds
+        run: blood test --release --tag slow --skip-tag planted pkg/pact/kv/
+
+      # Plants bugs in the server, one at a time: the sweep must fail.
+      - name: KV server, planted bugs are caught
+        run: scripts/planted_kv.sh
+
       # Plants bugs in the core, one at a time: the refinement must fail.
       - name: Core mutants are caught
         run: scripts/mutants.sh
+
+  # Real processes: three pactd nodes on localhost, a workload through the
+  # real client, and nodes killed under it with SIGKILL. The recorded
+  # history must be linearizable and the nodes must end in the same state
+  # (docs/kv.md, scripts/kill_test.sh).
+  kill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" \
+              -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood --frozen pkg fetch || blood pkg fetch
+
+      - name: Kill test, 5 rounds
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/kill_test.sh 5
+
+      # On failure the script leaves the nodes' logs, their data and the
+      # history in its work directory.
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kill-test
+          path: ${{ runner.temp }}/pact-kill.*
+          if-no-files-found: ignore
