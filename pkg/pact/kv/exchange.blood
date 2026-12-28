@@ -116,7 +116,7 @@ priv fn Exchange.refused(mut e: Exchange, a: pact.runtime.Answer) -> Step {
             .Removed => e.fail(.Removed, "this member has been removed from the cluster"),
             .Invalid => e.fail(.Invalid, "the request makes no sense to the cluster: a bad address, an id that is zero, unknown or was used before"),
             .TooLarge => e.fail(.TooLarge, "the command is larger than the server takes"),
-            .NotReady => e.fail(.NotReady, "the learner has not acknowledged replication"),
+            .NotReady => e.fail(.NotReady, "the learner has not caught up"),
             .ChangeRefused => e.fail(.Unavailable, "the leader would not take the membership change now: an earlier one is not applied yet, or it does not fit"),
         },
         _ => e.fail(.Unavailable, "the member gave an answer of the wrong kind: ${a.name()}"),
@@ -344,7 +344,7 @@ pub fn Exchange.next(mut e: Exchange, move a: pact.runtime.Answer) -> Step {
                     return e.fail(.NotReady, "learner $id has ${p.matched} of ${st.node.last} entries; it must acknowledge replication and be within ${e.set.promote_lag}")
                 }
                 e.stage = .Changed
-                return .Ask(.Change(.Promote { id }))
+                return .Ask(.Change(.PromoteWithin { id, max_lag: e.set.promote_lag }))
             }
             e.fail(.Invalid, "member $id is not a learner of this cluster")
         },

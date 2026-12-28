@@ -24,8 +24,9 @@ const Version = "0.1.0"
 // and still be promoted.
 const promoteLag = 64
 
-func readyToPromote(matched, last uint64) bool {
-	return matched > 0 && (matched >= last || last-matched <= promoteLag)
+func readyToPromote(matched, last, pending uint64) bool {
+	// Each proposal accepted earlier in this batch adds one entry.
+	return matched > 0 && pending <= promoteLag && (matched >= last || last-matched <= promoteLag-pending)
 }
 
 // API is the client API of proto/pact/v1/kv.proto on a Go node: every call
@@ -581,7 +582,7 @@ func (a *API) MemberPromote(ctx context.Context, req *kvpb.MemberPromoteRequest)
 		if !p.Learner {
 			break
 		}
-		if !readyToPromote(p.Matched, st.Last) {
+		if !readyToPromote(p.Matched, st.Last, 0) {
 			return failed(no(kvpb.ErrorCode_ERROR_NOT_READY, fmt.Sprintf("learner %d has %d of %d entries; it must acknowledge replication and be within %d", id, p.Matched, st.Last, promoteLag)))
 		}
 		h, e, ms := x.changed(x.ask(Request{Kind: Change, Change: Promote, ID: id}))

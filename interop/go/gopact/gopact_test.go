@@ -29,6 +29,12 @@ func hard(term, vote, commit uint64) *pb.HardState {
 	return &pb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(vote), Commit: proto.Uint64(commit)}
 }
 
+func TestPromotionCountsEarlierProposals(t *testing.T) {
+	if !readyToPromote(1, 65, 0) || readyToPromote(1, 65, 1) || readyToPromote(65, 65, 65) {
+		t.Fatal("promotion must include accepted writes awaiting persistence")
+	}
+}
+
 // The log survives a restart, a torn last record, an overwritten tail, a
 // snapshot and a compaction.
 func TestDiskRestart(t *testing.T) {

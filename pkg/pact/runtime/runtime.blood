@@ -698,12 +698,16 @@ priv fn Runtime.build_change<M: pact.node.StateMachine + Query>(rt: Runtime<M>, 
             if !book.contains(id) && book.members.len() >= rt.cfg.max_members { return .Err(.Invalid) }
             .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddLearnerNode), node_id: .Some(id), context: .Some(encode_context([Member { id, address: address.clone() }])) }))
         },
-        .Promote { id } => {
+        .Promote { id } | .PromoteWithin { id, .. } => {
+            let lag = match change {
+                .PromoteWithin { max_lag, .. } => max_lag,
+                _ => std.u64.MAX,
+            }
             if !has_id(conf.learners, id) { return .Err(.Invalid) }
             // A fresh progress record starts active, even for an offline peer.
             let acknowledged = false
             for p in status.progress {
-                if p.id == id { acknowledged = p.matched > 0 }
+                if p.id == id { acknowledged = p.matched > 0 && p.matched.saturating_add(lag) >= rt.node.last_index() }
             }
             if !acknowledged { return .Err(.NotReady) }
             .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(id) }))

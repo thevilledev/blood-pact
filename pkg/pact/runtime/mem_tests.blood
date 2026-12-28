@@ -853,6 +853,13 @@ test "mem: what makes no sense is refused, and nothing is done" (seed: u64) {
         // A learner is promoted without naming its address again.
         m.start(4, Start.Join { peers: members([1, 2, 3]) })?
         let _ = m.converge()
+        // Both calls enter one turn. The write is already in the log
+        // when the promotion arrives, even though it is not on disk yet.
+        let write = m.submit(lead, .Propose { data: command(9) }, 5000)
+        let promote = m.submit(lead, .Change(.PromoteWithin { id: 4, max_lag: 0 }), 5000)
+        assert m.settle(move write) is .Applied { .. }
+        assert m.settle(move promote) is .Refused(.NotReady)
+        let _ = m.converge()
         assert m.change(lead, .Promote { id: 4 }) is .Applied { .. }
         let _ = m.converge()
         assert m.status(4).node.conf.voters == [1, 2, 3, 4]

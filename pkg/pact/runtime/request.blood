@@ -16,6 +16,8 @@ pub enum Change {
     AddLearner { id: u64, address: str }
     /// Makes learner `id` a voter. Its address stays.
     Promote { id: u64 }
+    /// Recheck the caller's lag limit when the proposal reaches the leader.
+    PromoteWithin { id: u64, max_lag: u64 }
     /// Removes member `id`.
     Remove { id: u64 }
     /// Member `id` now listens at `address`.
@@ -70,7 +72,7 @@ pub enum Refusal {
     /// The leader would not take the membership change: an earlier change
     /// is not applied yet, or this one does not fit the configuration.
     ChangeRefused
-    /// The learner has yet to acknowledge replication.
+    /// The learner has yet to acknowledge replication or is too far behind.
     NotReady
 }
 

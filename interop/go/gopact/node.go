@@ -748,7 +748,7 @@ func (n *Node) onCall(c *call, now time.Time) {
 				ready := false
 				for _, p := range st.Progress {
 					if p.ID == r.ID {
-						ready = readyToPromote(p.Matched, st.Last)
+						ready = readyToPromote(p.Matched, st.Last, uint64(len(n.fresh)))
 						break
 					}
 				}
