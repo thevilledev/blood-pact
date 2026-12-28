@@ -68,8 +68,8 @@ reply".
 | `NOT_LEADER` | this member does not lead; `leader_id` and `leader_address` name the leader's **client** address if it knows one | no |
 | `UNAVAILABLE` | no leader, the member is stopping, or its queue is full | no |
 | `TIMED_OUT` | the member gave up waiting | **not known** for a write; nothing for a read |
-| `UNKNOWN_OUTCOME` | the write was proposed and the member cannot say what became of it (it lost the leadership, or stopped) | **not known** |
-| `INVALID` | an empty key, a range that makes no sense, an unknown member, a change the configuration does not allow | no |
+| `UNKNOWN_OUTCOME` | the write may have applied, or a membership change applied and a follow-up failed. Check the member list before retrying a change | **not known** |
+| `INVALID` | an empty key for a single-key operation, an unknown member, a change the configuration does not allow | no |
 | `TOO_LARGE` | key above 4,096 bytes, value above 1 MiB | no |
 | `STORE_FULL` | the write would take the store above 256 MiB of keys and values | no |
 | `SESSION_NOT_FOUND` | the session was never opened, was closed, or has been evicted | no, by this attempt |
@@ -96,6 +96,10 @@ reply".
   says how old the state is. They are never from the future and never show a
   state that did not exist: every answer is the store exactly as it was at
   that revision.
+- After a member applies its removal, both read modes return `REMOVED`.
+  Local `Status` remains available for diagnostics.
+- An interval with a nonempty end at or before its start returns an empty
+  page. An empty end leaves the upper bound open.
 
 No guarantee depends on a clock: there are no leases. A clock that jumps
 costs an election or a timeout.

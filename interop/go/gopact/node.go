@@ -59,6 +59,7 @@ const (
 	InvalidRequest
 	TooLargeRequest
 	ChangeRefused
+	LearnerNotReady
 )
 
 // AnswerKind is the kind of an Answer.
@@ -115,6 +116,7 @@ const (
 	ReadQuery
 	// Peek runs Query against the state as it is here.
 	Peek
+	LocalRead
 	Transfer
 	GetStatus
 	TakeSnapshot
@@ -252,8 +254,8 @@ func sortedMembers(ms []kvsm.Member) []kvsm.Member {
 
 func checkMembers(ms []kvsm.Member) error {
 	for i, m := range ms {
-		if m.ID == 0 {
-			return errors.New("a member has id zero")
+		if m.ID == 0 || raft.IsLocalMsgTarget(m.ID) {
+			return errors.New("a member has a zero or reserved id")
 		}
 		if !ValidAddress(m.Address) {
 			return fmt.Errorf("'%s' is not host:port", m.Address)
@@ -275,8 +277,8 @@ var ErrNoData = errors.New("the data directory holds no node")
 
 // Open opens the node in dir and makes its loop. Nothing runs yet.
 func Open(dir string, cfg Config, tr *Transport) (*Node, error) {
-	if cfg.ID == 0 {
-		return nil, &ConfigError{"id must not be zero"}
+	if cfg.ID == 0 || raft.IsLocalMsgTarget(cfg.ID) {
+		return nil, &ConfigError{"id must be nonzero and unreserved"}
 	}
 	if cfg.TickMs == 0 {
 		return nil, &ConfigError{"tick_ms must not be zero"}
@@ -672,7 +674,7 @@ func (n *Node) buildChange(r Request) (*pb.ConfChange, bool) {
 	switch r.Change {
 	case AddLearner:
 		// Adding a voter as a learner would demote it.
-		if r.ID == 0 || book.WasRemoved(r.ID) || !ValidAddress(r.Address) || hasID(n.conf.GetVoters(), r.ID) {
+		if r.ID == 0 || raft.IsLocalMsgTarget(r.ID) || book.WasRemoved(r.ID) || !ValidAddress(r.Address) || hasID(n.conf.GetVoters(), r.ID) {
 			return nil, false
 		}
 		if !book.Contains(r.ID) && len(book.Members) >= maxMembers {
@@ -705,7 +707,11 @@ func (n *Node) onCall(c *call, now time.Time) {
 	r := c.req
 	switch r.Kind {
 	case GetStatus:
-		reply(Answer{Kind: StatusAnswer, Status: n.status()})
+		ans := Answer{Kind: StatusAnswer, Status: n.status()}
+		if r.Query != nil {
+			ans.Value = r.Query(n.sm.Store)
+		}
+		reply(ans)
 	case TakeSnapshot:
 		if err := n.snapshotNow(); err != nil {
 			n.failed = err
@@ -737,6 +743,20 @@ func (n *Node) onCall(c *call, now time.Time) {
 				refuse(InvalidRequest)
 				return
 			}
+			if r.Change == Promote {
+				st := n.status()
+				ready := false
+				for _, p := range st.Progress {
+					if p.ID == r.ID {
+						ready = readyToPromote(p.Matched, st.Last, uint64(len(n.fresh)))
+						break
+					}
+				}
+				if !ready {
+					refuse(LearnerNotReady)
+					return
+				}
+			}
 			err = n.rn.ProposeConfChange(cc)
 		}
 		if err != nil {
@@ -763,7 +783,11 @@ func (n *Node) onCall(c *call, now time.Time) {
 			n.rn.ReadIndex(n.readCtx(n.readSeq))
 			n.waiting = append(n.waiting, &waiter{kind: waitRead, deadline: c.deadline, reply: c.reply, seq: n.readSeq, asked: n.ticks, query: r.Query})
 		}
-	case Peek:
+	case Peek, LocalRead:
+		if r.Kind == LocalRead && n.removed {
+			refuse(Removed)
+			return
+		}
 		// The state as it is here: no read index, no leader needed.
 		reply(Answer{Kind: Read, Index: n.applied, Value: r.Query(n.sm.Store)})
 	case Transfer:
@@ -1092,9 +1116,12 @@ func (n *Node) status() *Status {
 	bs := n.rn.BasicStatus()
 	first, _ := n.disk.Mem.FirstIndex()
 	last, _ := n.disk.Mem.LastIndex()
+	// Raft may have received new entries earlier in this turn. Report
+	// commit from the same storage view as last until advance saves them.
+	hard, _, _ := n.disk.Mem.InitialState()
 	st := &Status{
 		Role: roleName(bs.RaftState), IsLeader: bs.RaftState == raft.StateLeader, Leader: bs.Lead, LeaderAddress: n.sm.Book.Address(bs.Lead),
-		Term: bs.GetTerm(), Commit: bs.GetCommit(), Applied: n.applied, Snapshot: n.snapIndex, First: first, Last: last,
+		Term: bs.GetTerm(), Commit: hard.GetCommit(), Applied: n.applied, Snapshot: n.snapIndex, First: first, Last: last,
 		Removed: n.removed, Boots: n.boots, Waiting: uint64(len(n.waiting)),
 		Voters: append([]uint64{}, n.conf.GetVoters()...), Learners: append([]uint64{}, n.conf.GetLearners()...),
 		Members: append([]kvsm.Member{}, n.sm.Book.Members...), Peers: append([]kvsm.Member{}, n.peers...),

@@ -3,6 +3,9 @@
 /// on stderr. `pactd` is this function and a command line.
 namespace pact.kv
 
+/// Default transfer limit for KV snapshots, including per-key overhead.
+pub const MAX_KV_SNAPSHOT_BYTES: u64 = 3_221_225_472
+
 /// The settings of a node.
 pub struct NodeConfig {
     /// The runtime's settings: cluster id, node id, ticks, snapshot policy,
@@ -249,7 +252,13 @@ pub fn run_node(dir: str, cfg: NodeConfig, start: pact.runtime.Start, peers: pac
     if rc.max_command_bytes < need { rc.max_command_bytes = need }
     if cfg.log && rc.log_level is .Silent { rc.log_level = cfg.log_level }
     let log = Log { node: rc.id, on: cfg.log, level: cfg.log_level }
-    let transport = try { pact.net.GrpcTransport.new(rc.transport())? } catch {
+    let net = rc.transport()
+    // At most 256 + 65536 + 2^24 keys are shorter than four bytes.
+    // Each remaining key costs at least four of the 256 MiB, and each
+    // row adds 32 bytes. Even this loose bound leaves over 250 MiB for
+    // the sessions, members and runtime book. Match gopact's receiver.
+    if rc.net is .None { net.max_snapshot_bytes = MAX_KV_SNAPSHOT_BYTES }
+    let transport = try { pact.net.GrpcTransport.new(net)? } catch {
         pact.net.ConfigError { message } => {
             control.reach(2)
             fail pact.runtime.Error.Config { what: message.clone() }

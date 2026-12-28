@@ -71,6 +71,7 @@ priv fn heard_of(st: grpc.Status) -> Heard {
 /// own answer; [[Remote.call]] is the way to carry out an operation.
 pub fn Remote.attempt(mut r: Remote, to: str, call: Call, timeout_ms: u64) -> Heard
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
     match (try r.connect(to, timeout_ms)) {
         .Ok(_) => (),
         .Err(st) => {
@@ -78,10 +79,12 @@ pub fn Remote.attempt(mut r: Remote, to: str, call: Call, timeout_ms: u64) -> He
             return .Unreached("${st.wire_code()}: ${st.message}")
         },
     }
+    let left = deadline.saturating_sub(std.sys.Clock.now()).saturating_add(999_999) / 1_000_000
+    if left == 0 { return .Unreached("deadline reached while connecting") }
     let taken: Option<pact.v1.KVClient> = std.mem.replace(mut r.link, .None)
     let .Some(c) = move taken else { return .Unreached("no connection") }
     let conn: pact.v1.KVClient = c
-    let got = try send_call(mut conn, call, timeout_ms)
+    let got = try send_call(mut conn, call, left)
     match got {
         .Ok(reply) => {
             let none: Option<pact.v1.KVClient> = std.mem.replace(mut r.link, .Some(move conn))

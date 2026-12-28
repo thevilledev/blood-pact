@@ -28,7 +28,7 @@ const (
 	maxMessageBytes    = 4_194_304
 	envelopeSlack      = 1024
 	snapshotChunkBytes = 65_536
-	maxSnapshotBytes   = 1_073_741_824
+	maxSnapshotBytes   = 3 << 30 // includes 32 bytes per KV row, as in pact.kv.run_node
 	callTimeout        = 2 * time.Second
 	streamMaxAge       = 2 * time.Second
 	snapshotTimeout    = 600 * time.Second

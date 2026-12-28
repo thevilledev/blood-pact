@@ -36,7 +36,7 @@ BUGS = [
     ("none", []),
     ("local-read", [
         (exchange,
-         "    if local { .Ask(.Peek { query: q.encode() }) } else { .Ask(.Read { query: q.encode() }) }\n",
+         "    if local { .Ask(.LocalRead { query: q.encode() }) } else { .Ask(.Read { query: q.encode() }) }\n",
          "    let _ = local\n    .Ask(.Peek { query: q.encode() })\n"),
     ]),
     ("double-apply", [

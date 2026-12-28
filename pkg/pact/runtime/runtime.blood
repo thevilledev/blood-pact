@@ -178,6 +178,8 @@ pub struct Stats {
 
 /// A node as its runtime sees it.
 pub struct Status {
+    /// Results of Inspect, in query order, at node.applied.
+    pub results: Vec<Vec<u8>> = []
     pub node: pact.node.Status
     /// The members and their addresses, as of the applied index.
     pub members: Vec<Member>
@@ -198,6 +200,7 @@ pub struct Status {
 }
 
 pub fn Config.validate(c: Config) fails { Error } {
+    if pact.is_local_msg_target(c.id) { fail Error.Config { what: "reserved node id" } }
     if c.id == 0 { fail Error.Config { what: "id must not be zero" } }
     if c.tick_ms == 0 { fail Error.Config { what: "tick_ms must not be zero" } }
     if c.heartbeat_ticks == 0 || c.election_ticks <= c.heartbeat_ticks {
@@ -357,6 +360,7 @@ priv fn sorted_members(members: [Member]) -> Vec<Member> {
 
 priv fn check_members(members: [Member], what: str) fails { Error } {
     for i in 0..members.len() {
+        if pact.is_local_msg_target(members[i].id) { fail Error.Config { what: "$what: reserved member id" } }
         if members[i].id == 0 { fail Error.Config { what: "$what: a member has id zero" } }
         if !valid_address(members[i].address) { fail Error.Config { what: "$what: '${members[i].address}' is not host:port" } }
         if i > 0 && members[i - 1].id == members[i].id { fail Error.Config { what: "$what: id ${members[i].id} is named twice" } }
@@ -680,21 +684,32 @@ priv fn Runtime.reap<M: pact.node.StateMachine + Query, T: ?Discard + pact.net.T
 /// The configuration change a request asks for, or why it is refused.
 priv fn Runtime.build_change<M: pact.node.StateMachine + Query>(rt: Runtime<M>, change: Change) -> Result<pact.pb.ConfChangeI, Refusal> {
     let book: view Book = rt.book()
-    let conf: pact.pb.ConfState = rt.node.status().conf
+    let status = rt.node.status()
+    let conf: view pact.pb.ConfState = status.conf
     match change {
         .AddVoter { id, address } => {
-            if id == 0 || book.was_removed(id) || !valid_address(address) { return .Err(.Invalid) }
+            if id == 0 || pact.is_local_msg_target(id) || book.was_removed(id) || !valid_address(address) { return .Err(.Invalid) }
             if !book.contains(id) && book.members.len() >= rt.cfg.max_members { return .Err(.Invalid) }
             .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(id), context: .Some(encode_context([Member { id, address: address.clone() }])) }))
         },
         .AddLearner { id, address } => {
             // Adding a voter as a learner would demote it.
-            if id == 0 || book.was_removed(id) || !valid_address(address) || has_id(conf.voters, id) { return .Err(.Invalid) }
+            if id == 0 || pact.is_local_msg_target(id) || book.was_removed(id) || !valid_address(address) || has_id(conf.voters, id) { return .Err(.Invalid) }
             if !book.contains(id) && book.members.len() >= rt.cfg.max_members { return .Err(.Invalid) }
             .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddLearnerNode), node_id: .Some(id), context: .Some(encode_context([Member { id, address: address.clone() }])) }))
         },
-        .Promote { id } => {
+        .Promote { id } | .PromoteWithin { id, .. } => {
+            let lag = match change {
+                .PromoteWithin { max_lag, .. } => max_lag,
+                _ => std.u64.MAX,
+            }
             if !has_id(conf.learners, id) { return .Err(.Invalid) }
+            // A fresh progress record starts active, even for an offline peer.
+            let acknowledged = false
+            for p in status.progress {
+                if p.id == id { acknowledged = p.matched > 0 && p.matched.saturating_add(lag) >= rt.node.last_index() }
+            }
+            if !acknowledged { return .Err(.NotReady) }
             .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeAddNode), node_id: .Some(id) }))
         },
         .Remove { id } => {
@@ -706,7 +721,7 @@ priv fn Runtime.build_change<M: pact.node.StateMachine + Query>(rt: Runtime<M>, 
             .Ok(.V1(pact.pb.ConfChange { kind: .Some(.ConfChangeUpdateNode), node_id: .Some(id), context: .Some(encode_context([Member { id, address: address.clone() }])) }))
         },
         .Replace { old, id, address } => {
-            if id == 0 || id == old || book.contains(id) || book.was_removed(id) || !valid_address(address) || !has_id(conf.voters, old) { return .Err(.Invalid) }
+            if id == 0 || pact.is_local_msg_target(id) || id == old || book.contains(id) || book.was_removed(id) || !valid_address(address) || !has_id(conf.voters, old) { return .Err(.Invalid) }
             .Ok(.V2(pact.pb.ConfChangeV2 {
                 changes: [
                     pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeAddNode), node_id: .Some(id) },
@@ -751,6 +766,11 @@ priv fn Runtime.on_call<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, m
     }
     let started: Result<Waiting, Answer> = match request {
         .Status => .Err(Answer.Status(rt.status())),
+        .Inspect { queries } => {
+            let st = rt.status()
+            for q in queries { st.results.push(rt.node.state_machine().app.query(q)) }
+            .Err(Answer.Status(move st))
+        },
         .Stop => {
             rt.exit = .Some(Exit.Stopped)
             .Err(Answer.Done)
@@ -811,6 +831,10 @@ priv fn Runtime.on_call<M: pact.node.StateMachine + Query>(mut rt: Runtime<M>, m
             }
         },
         // The state as it is here: no read index, no leader needed.
+        .LocalRead { query } => {
+            if rt.removed { .Err(Answer.Refused(.Removed)) }
+            else { .Err(Answer.Read { index: rt.node.applied(), result: rt.node.state_machine().app.query(query) }) }
+        },
         .Peek { query } => .Err(Answer.Read { index: rt.node.applied(), result: rt.node.state_machine().app.query(query) }),
         .Transfer { to } => {
             if rt.removed {

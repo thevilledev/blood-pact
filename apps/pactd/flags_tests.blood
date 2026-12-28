@@ -27,6 +27,7 @@ test "flags: a first member: its addresses come from the list" {
     assert c.len() == 3
     assert c[0].id == 2 && c[0].address == "10.0.0.2:2379"
     let cfg = f.config(7)
+    assert cfg.runtime.transport().max_snapshot_bytes == pact.kv.MAX_KV_SNAPSHOT_BYTES
     assert cfg.runtime.id == 2 && cfg.runtime.cluster_id == 1 && cfg.runtime.pre_vote && cfg.runtime.check_quorum
     assert cfg.runtime.tick_ms == 100 && cfg.runtime.election_ticks == 10 && cfg.runtime.heartbeat_ticks == 1
 }

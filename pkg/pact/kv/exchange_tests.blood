@@ -1,0 +1,65 @@
+namespace pact.kv
+
+priv fn learner_status(matched: u64) -> pact.runtime.Status {
+    pact.runtime.Status {
+        node: pact.node.Status {
+            id: 1, term: 1, vote: 1, role: .Leader, leader: 1, commit: 5, applied: 5,
+            conf: pact.pb.ConfState { voters: [1], learners: [2] },
+            snapshot: 0, first: 1, last: 5, pending: 0,
+            progress: [pact.node.Peer { id: 2, matched, next: 6, state: .StateProbe, learner: true, active: true }],
+        },
+        members: [], peers: [], removed: false, leader_address: "", waiting: 0, boots: 1,
+        driver: pact.node.Stats {}, stats: pact.runtime.Stats {},
+    }
+}
+
+test "membership: a failed follow-up cannot turn an applied change into a definite refusal" {
+    let set = Settings { cluster: 1, id: 1 }
+    let calls: Vec<Call> = [.MemberAdd { id: 2, peer: "p:1", client: "c:1" }, .MemberPromote { id: 2 }, .MemberRemove { id: 2 }]
+    for call in calls {
+        let e = Exchange.new(set, call.clone())
+        let first = e.start()
+        match call {
+            .MemberAdd { .. } => {
+                assert first is .Ask(.Read { .. })
+                let list = Reading { index: 5, term: 1, found: .Members([]) }
+                assert e.next(.Read { index: 5, result: list.encode() }) is .Ask(.Change(_))
+            },
+            .MemberPromote { .. } => {
+                assert first is .Ask(.Status)
+                assert e.next(.Status(learner_status(5))) is .Ask(.Change(_))
+            },
+            _ => assert first is .Ask(.Change(_)),
+        }
+        assert e.next(.Applied { index: 6, term: 1, result: [] }) is .Ask(_)
+        assert e.next(.NotLeader { leader: 3, address: "" }) is .Ask(.Peek { .. })
+        let .Reply(reply) = e.next(.TimedOut) else {
+            assert false
+            continue
+        }
+        let .Some(f) = reply.fault else {
+            assert false
+            continue
+        }
+        assert f.code == .UnknownOutcome
+    }
+}
+
+test "status: a write between runtime turns cannot change the digest revision" {
+    let e = Exchange.new(Settings { cluster: 1, id: 1 }, .Status { digest: true })
+    assert e.start() is .Ask(.Inspect { .. })
+    let st = learner_status(5)
+    st.results.push(Reading { index: 5, term: 1, found: .Size { keys: 1, bytes: 2, sessions: 0 } }.encode())
+    st.results.push(Reading { index: 5, term: 1, found: .Digest(123) }.encode())
+    // Another turn could apply index 6. The exchange must already be done.
+    let .Reply(reply) = e.next(.Status(move st)) else {
+        assert false
+        return
+    }
+    let .Status(info) = reply.body else {
+        assert false
+        return
+    }
+    assert info.digest == 123 && info.applied == reply.header.revision
+    assert info.applied <= info.commit && info.commit <= info.last
+}

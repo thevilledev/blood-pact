@@ -390,6 +390,9 @@ pub fn Node.step<M: StateMachine>(mut n: Node<M>, move m: pact.pb.Message) fails
     let _ = try n.raw.step(move m)
 }
 
+/// The log tip, including proposals accepted since the last Ready.
+pub fn Node.last_index<M: StateMachine>(n: Node<M>) -> u64 { n.raw.raft.raft_log.last_index() }
+
 /// Proposes a command. On the leader it is appended and its position is
 /// returned; `advance_ready` later reports it applied (with the state
 /// machine's answer) or lost. Elsewhere it is forwarded to the leader, if
@@ -727,7 +730,9 @@ pub fn Node.status<M: StateMachine>(n: Node<M>) -> Status {
     let r = n.raw.raft
     let s = Status {
         id: r.id, term: r.term, vote: r.vote, role: r.state, leader: r.lead,
-        commit: r.raft_log.committed, applied: n.applied,
+        // Pending appends can advance Raft's commit before this turn
+        // saves them. Sample commit and last from the same mirror.
+        commit: r.raft_log.storage.hard_state().commit(), applied: n.applied,
         conf: r.trk.conf_state(),
         snapshot: n.snap_index,
         first: r.raft_log.storage.first_index(), last: r.raft_log.storage.last_index(),

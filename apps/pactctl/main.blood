@@ -157,13 +157,18 @@ priv fn ask(endpoint: str, call: pact.kv.Call, timeout_ms: u64) -> pact.kv.Heard
 /// itself. Done if every endpoint answered.
 priv fn each(a: Args, digest: bool, snapshot: bool) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
-    let per: u64 = if a.timeout_ms / a.endpoints.len() < 500 { 500 } else { a.timeout_ms / a.endpoints.len() }
+    let deadline = std.sys.Clock.now().saturating_add(a.timeout_ms.saturating_mul(1_000_000))
+    let remaining = a.endpoints.len()
     let lines: Vec<str> = []
     let json: Vec<str> = []
     let failed: u64 = 0
     for e in a.endpoints {
         let call: pact.kv.Call = if snapshot { .Snapshot } else { .Status { digest } }
-        let why: str = match ask(e, call, per) {
+        let left = deadline.saturating_sub(std.sys.Clock.now()).saturating_add(999_999) / 1_000_000
+        let per = left / remaining
+        remaining -= 1
+        let heard: pact.kv.Heard = if left == 0 { .Nothing } else { ask(e, call, if per == 0 { 1 } else { per }) }
+        let why: str = match heard {
             .Reply(reply) => match reply.fault {
                 .Some(f) => "${code_name(f.code)}: ${f.message}",
                 .None => match reply.body {
@@ -221,8 +226,10 @@ priv fn run(a: Args) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std
         _ => (),
     }
     let r = pact.kv.Remote.new(pact.kv.ClientOptions { endpoints: a.endpoints.clone(), timeout_ms: a.timeout_ms })
+    let deadline = std.sys.Clock.now().saturating_add(a.timeout_ms.saturating_mul(1_000_000))
     let code: u8 = operate(a, mut r)
-    r.end_session()
+    r.client.options.timeout_ms = deadline.saturating_sub(std.sys.Clock.now()).saturating_add(999_999) / 1_000_000
+    if r.client.options.timeout_ms > 0 { r.end_session() }
     r.close()
     code
 }
@@ -326,7 +333,10 @@ priv fn members(a: Args, mut r: pact.kv.Remote, what: str, move call: pact.kv.Ca
         .Done(reply) => match reply.body {
             .Members(ms) => {
                 if a.json { out("{\"ok\":true,${header_json(reply.header)},\"members\":${members_json(ms)}}") }
-                else { out(members_text(ms)) }
+                else {
+                    out(members_text(ms))
+                    if !(a.command is .MemberList) { out("revision=${reply.header.revision}") }
+                }
                 EXIT_DONE
             },
             _ => EXIT_REFUSED,
