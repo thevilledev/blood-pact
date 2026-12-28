@@ -32,7 +32,7 @@ the format of its commands are part of the replicated state machine.
 
 | Flag | Meaning |
 |---|---|
-| `--id N` | The node's id. Not 0. **Used once**: a node that was removed never comes back under its id, and a new node never takes an old id. |
+| `--id N` | The node's id, from 1 through 18446744073709551613. **Used once**: a node that was removed never comes back under its id, and a new node never takes an old id. |
 | `--data-dir DIR` | Where the node keeps its log and state. One node per directory; a second `pactd` on the same directory is refused. |
 | `--initial-cluster ID=PEER/CLIENT,...` | For the first members of a new cluster: every first member's id, the address its peers dial and the address its clients dial. The same list on every first member. |
 | `--join ID=PEER,...` | For a node that is being added to a running cluster: members to answer to. |
@@ -135,8 +135,8 @@ at or beyond the revision the change printed).
    ```
 
    Steps 2 and 3 can be done in either order.
-4. Promote it when it has caught up. Until it is within 64 entries of the
-   leader the promotion is refused (exit 3, "learner 4 has N of M entries");
+4. Promote it when it has caught up. Until it has acknowledged replication
+   and is within 64 entries of the leader the promotion is refused (exit 3, "learner 4 has N of M entries");
    try again.
 
    ```sh
@@ -144,8 +144,9 @@ at or beyond the revision the change printed).
    pactctl member list
    ```
 
-Running `member add` again with the same id corrects the addresses of a
-member that was added with wrong ones.
+Repeat `member add` with the same id and peer address to correct a client
+address. A different peer address returns `INVALID`. To correct a learner's
+peer address, remove it and add it with a fresh id.
 
 ## Removing a member
 
@@ -370,7 +371,7 @@ not.
 | | |
 |---|---|
 | Key, value | 4,096 bytes, 1 MiB |
-| Store | 256 MiB of keys and values; snapshots in memory |
+| Store | 256 MiB of keys and values. Snapshots include 32 extra bytes per key and are held in memory. The KV transport accepts up to 3 GiB |
 | Sessions | 10,000 |
 | Range answer | 1,000 pairs, 2 MiB; page with `--from` the `next` key |
 | Members | up to 12 (the runtime's `max_members`); tested with 3 to 5 |

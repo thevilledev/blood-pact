@@ -37,10 +37,8 @@ priv enum Stage {
     Proposed
     /// A question is asked; the reading is the reply.
     Asked
-    /// Status call: the node's status, then the store's size.
+    /// Raft status and store queries from one turn.
     StatusAsked
-    SizeAsked
-    DigestAsked
     /// Member add: the members, to see whether an earlier attempt got
     /// part of the way; the change; the client address.
     AddLooked
@@ -66,6 +64,7 @@ pub struct Exchange {
     /// The reply so far, while the header is fetched.
     priv fault: Option<Fault> = .None
     priv body: Body = .Empty
+    priv change_applied: bool = false
     priv info: Info = Info {}
 }
 
@@ -78,7 +77,7 @@ priv fn Exchange.propose(mut e: Exchange, c: Command, stage: Stage) -> Step {
 
 priv fn Exchange.ask(mut e: Exchange, q: Question, local: bool, stage: Stage) -> Step {
     e.stage = stage
-    if local { .Ask(.Peek { query: q.encode() }) } else { .Ask(.Read { query: q.encode() }) }
+    if local { .Ask(.LocalRead { query: q.encode() }) } else { .Ask(.Read { query: q.encode() }) }
 }
 
 /// Ends the exchange with `fault` or `body`, once the header is known: a
@@ -89,7 +88,13 @@ priv fn Exchange.close(mut e: Exchange, move fault: Option<Fault>, move body: Bo
         .Some(f) => f.leader,
         .None => 0,
     }
-    e.fault = move fault
+    // A later address proposal or member-list read can fail after commit.
+    // A definite refusal here would let the client retry a completed change.
+    if e.change_applied && fault is .Some(_) {
+        e.fault = .Some(Fault { code: .UnknownOutcome, message: "membership change applied but follow-up failed; check member list" })
+    } else {
+        e.fault = move fault
+    }
     e.body = move body
     e.stage = .Closing
     .Ask(.Peek { query: Question.ClientAddress { id: leader }.encode() })
@@ -111,6 +116,7 @@ priv fn Exchange.refused(mut e: Exchange, a: pact.runtime.Answer) -> Step {
             .Removed => e.fail(.Removed, "this member has been removed from the cluster"),
             .Invalid => e.fail(.Invalid, "the request makes no sense to the cluster: a bad address, an id that is zero, unknown or was used before"),
             .TooLarge => e.fail(.TooLarge, "the command is larger than the server takes"),
+            .NotReady => e.fail(.NotReady, "the learner has not acknowledged replication"),
             .ChangeRefused => e.fail(.Unavailable, "the leader would not take the membership change now: an earlier one is not applied yet, or it does not fit"),
         },
         _ => e.fail(.Unavailable, "the member gave an answer of the wrong kind: ${a.name()}"),
@@ -183,9 +189,13 @@ priv fn first_of(set: Settings, call: Call) -> First {
             .Question { q: .Range { start: start.clone(), end: end.clone(), prefix: prefix.clone(), limit, keys_only }, local: serializable, stage: .Asked }
         },
         .MemberList { serializable } => .Question { q: .Members, local: serializable, stage: .Asked },
-        .Status { .. } => .Request { request: .Status, stage: .StatusAsked },
+        .Status { digest } => {
+            let queries: Vec<Vec<u8>> = [Question.Size.encode()]
+            if digest { queries.push(Question.Digest.encode()) }
+            .Request { request: .Inspect { queries }, stage: .StatusAsked }
+        },
         .MemberAdd { id, peer, client } => {
-            if id == 0 { return no(.Invalid, "a member's id must not be zero") }
+            if id == 0 || pact.is_local_msg_target(id) { return no(.Invalid, "a member needs a nonzero, unreserved id") }
             if peer.len() == 0 || client.len() == 0 { return no(.Invalid, "a member needs a peer address and a client address") }
             if peer.len() > pact.runtime.MAX_ADDRESS_BYTES || client.len() > pact.runtime.MAX_ADDRESS_BYTES {
                 return no(.TooLarge, "an address is longer than ${pact.runtime.MAX_ADDRESS_BYTES} bytes")
@@ -281,27 +291,18 @@ pub fn Exchange.next(mut e: Exchange, move a: pact.runtime.Answer) -> Step {
         .StatusAsked => {
             let .Status(st) = a else { return e.refused(a) }
             e.note_status(st)
-            e.ask(.Size, true, .SizeAsked)
-        },
-        .SizeAsked => {
-            let .Read { result, .. } = a else { return e.refused(a) }
-            let .Some(r) = (try Reading.decode(result)).ok() else { return e.fail(.Unavailable, "the state machine's answer could not be read") }
-            let .Size { keys, bytes, sessions } = r.found else { return e.fail(.Unavailable, "the state machine's answer was of the wrong kind") }
+            let .Some(size) = st.results.get_view(0) else { return e.fail(.Unavailable, "missing store size") }
+            let .Some(r) = (try Reading.decode(size.view_of())).ok() else { return e.fail(.Unavailable, "invalid store size") }
+            let .Size { keys, bytes, sessions } = r.found else { return e.fail(.Unavailable, "expected store size") }
             e.info.keys = keys
             e.info.bytes = bytes
             e.info.sessions = sessions
-            if e.call is .Status { digest: true } { return e.ask(.Digest, true, .DigestAsked) }
-            let info: Info = std.mem.replace(mut e.info, Info {})
-            .Reply(Reply { header: e.header(r.index, r.term), body: .Status(move info) })
-        },
-        .DigestAsked => {
-            let .Read { result, .. } = a else { return e.refused(a) }
-            let .Some(r) = (try Reading.decode(result)).ok() else { return e.fail(.Unavailable, "the state machine's answer could not be read") }
-            let .Digest(sum) = r.found else { return e.fail(.Unavailable, "the state machine's answer was of the wrong kind") }
-            e.info.digest = sum
-            // The digest is of the state at this index, which may be past
-            // the one the status was taken at.
-            e.info.applied = r.index
+            if e.call is .Status { digest: true } {
+                let .Some(data) = st.results.get_view(1) else { return e.fail(.Unavailable, "missing digest") }
+                let .Some(d) = (try Reading.decode(data.view_of())).ok() else { return e.fail(.Unavailable, "invalid digest") }
+                let .Digest(sum) = d.found else { return e.fail(.Unavailable, "expected digest") }
+                e.info.digest = sum
+            }
             let info: Info = std.mem.replace(mut e.info, Info {})
             .Reply(Reply { header: e.header(r.index, r.term), body: .Status(move info) })
         },
@@ -323,6 +324,7 @@ pub fn Exchange.next(mut e: Exchange, move a: pact.runtime.Answer) -> Step {
         },
         .AddChanged => {
             if !(a is .Applied { .. }) { return e.refused(a) }
+            e.change_applied = true
             let (id, _, client) = e.adding()
             e.propose(.SetClientAddress { id, address: client }, .Changed)
         },
@@ -338,8 +340,8 @@ pub fn Exchange.next(mut e: Exchange, move a: pact.runtime.Answer) -> Step {
             for p in st.node.progress {
                 if p.id != id { continue }
                 if !p.learner { break }
-                if p.matched + e.set.promote_lag < st.node.last {
-                    return e.fail(.NotReady, "learner $id has ${p.matched} of ${st.node.last} entries; it is promoted once it is within ${e.set.promote_lag}")
+                if p.matched == 0 || p.matched.saturating_add(e.set.promote_lag) < st.node.last {
+                    return e.fail(.NotReady, "learner $id has ${p.matched} of ${st.node.last} entries; it must acknowledge replication and be within ${e.set.promote_lag}")
                 }
                 e.stage = .Changed
                 return .Ask(.Change(.Promote { id }))
@@ -356,6 +358,7 @@ pub fn Exchange.next(mut e: Exchange, move a: pact.runtime.Answer) -> Step {
         },
         .Changed => {
             if !(a is .Applied { .. }) { return e.refused(a) }
+            e.change_applied = true
             e.ask(.Members, false, .Asked)
         },
         .Transferred => {

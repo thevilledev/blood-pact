@@ -380,6 +380,13 @@ priv fn api_story(base: str) -> Vec<str>
                 },
                 other => log.push("the last page: ${ending_name(other)}"),
             }
+            match r.call(.Range { start: bytes("z"), end: bytes("a"), prefix: [], limit: 0, serializable: false, keys_only: false }) {
+                .Done(reply) => match reply.body {
+                    .Range { pairs, more, next } => expect(mut log, pairs.len() == 0 && !more && next.len() == 0, "reversed interval"),
+                    _ => log.push("reversed interval: another body"),
+                },
+                other => log.push("reversed interval: ${ending_name(other)}"),
+            }
             match r.call(.Range { start: Vec.filled(5000, 'x'), end: [], prefix: [], limit: 0, serializable: false, keys_only: false }) {
                 .Failed(f) => expect(mut log, f.code == .TooLarge, "a range bound longer than a key may be: ${f.code}"),
                 other => log.push("a range bound longer than a key may be: ${ending_name(other)}"),
@@ -524,6 +531,7 @@ priv fn api_story(base: str) -> Vec<str>
             match r.call(.Status { digest: true }) {
                 .Done(reply) => match reply.body {
                     .Status(i) => {
+                        expect(mut log, reply.header.revision == i.applied && i.applied <= i.commit && i.commit <= i.last, "inconsistent status indexes")
                         expect(mut log, i.version == VERSION && i.leader == lead && i.voters.len() == 3 && i.applied > 0 && i.keys > 0 && i.digest != 0, "status: version ${i.version}, leader ${i.leader}, ${i.voters.len()} voters, ${i.keys} keys")
                     },
                     _ => log.push("status: another body"),
@@ -860,6 +868,18 @@ priv fn socket_story(base: str) -> Vec<str>
         expect(mut log, live_lead([c1.clone()], 30_000) == 1, "a single node did not elect itself")
         let r = remote([c1.clone()], 5_000)
         expect(mut log, put(mut r, "k", "v") == 1, "a write to a single node")
+
+        for id in [pact.LOCAL_APPEND_THREAD, pact.LOCAL_APPLY_THREAD] {
+            expect(mut log, r.call(.MemberAdd { id, peer: p1.clone(), client: c1.clone() }) is .Failed(Fault { code: .Invalid, .. }), "reserved member id $id")
+        }
+        match r.call(.MemberAdd { id: 2, peer: "127.0.0.1:1", client: "127.0.0.1:2" }) {
+            .Done(_) => {
+                expect(mut log, r.call(.MemberPromote { id: 2 }) is .Failed(Fault { code: .NotReady, .. }), "offline learner promotion")
+                expect(mut log, put(mut r, "after", "v") == 1, "write after refused promotion")
+                expect(mut log, r.call(.MemberRemove { id: 2 }) is .Done(_), "remove offline learner")
+            },
+            other => log.push("add offline learner: ${ending_name(other)}"),
+        }
 
         // Bytes that are not HTTP/2: the connection is dropped, the server
         // lives.

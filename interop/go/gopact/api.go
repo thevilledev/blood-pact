@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
@@ -22,6 +23,10 @@ const Version = "0.1.0"
 // promoteLag is how many entries a learner may be behind the leader's log
 // and still be promoted.
 const promoteLag = 64
+
+func readyToPromote(matched, last uint64) bool {
+	return matched > 0 && (matched >= last || last-matched <= promoteLag)
+}
 
 // API is the client API of proto/pact/v1/kv.proto on a Go node: every call
 // answers what pactd answers (pkg/pact/kv/exchange.blood), in the same
@@ -198,6 +203,8 @@ func refused(a Answer) *fault {
 			return no(kvpb.ErrorCode_ERROR_UNAVAILABLE, "the leader takes no proposals right now")
 		case Removed:
 			return no(kvpb.ErrorCode_ERROR_REMOVED, "this member has been removed from the cluster")
+		case LearnerNotReady:
+			return no(kvpb.ErrorCode_ERROR_NOT_READY, "the learner has not caught up")
 		case InvalidRequest:
 			return no(kvpb.ErrorCode_ERROR_INVALID, "the request makes no sense to the cluster: a bad address, an id that is zero, unknown or was used before")
 		case TooLargeRequest:
@@ -269,7 +276,7 @@ func (x *exchange) propose(c kvsm.Command) (kvsm.Outcome, *kvpb.ResponseHeader, 
 func (x *exchange) read(local bool, q func(*kvsm.Store) any) (any, *kvpb.ResponseHeader, *kvpb.Error) {
 	kind := ReadQuery
 	if local {
-		kind = Peek
+		kind = LocalRead
 	}
 	a := x.ask(Request{Kind: kind, Query: stamped(q)})
 	if a.Kind != Read {
@@ -439,22 +446,18 @@ func (a *API) Status(ctx context.Context, req *kvpb.StatusRequest) (*kvpb.Status
 		h, e := x.close(f)
 		return &kvpb.StatusResponse{Header: h, Error: e, Version: Version, Connections: connections}, nil
 	}
-	ans := x.ask(Request{Kind: GetStatus})
-	if ans.Kind != StatusAnswer {
-		return failed(refused(ans))
-	}
-	st := ans.Status
 	type size struct{ keys, bytes, sessions, digest uint64 }
-	ans = x.ask(Request{Kind: Peek, Query: stamped(func(s *kvsm.Store) any {
+	ans := x.ask(Request{Kind: GetStatus, Query: stamped(func(s *kvsm.Store) any {
 		out := size{keys: s.Len(), bytes: s.Bytes(), sessions: s.Sessions()}
 		if req.GetDigest() {
 			out.digest = s.Digest()
 		}
 		return out
 	})})
-	if ans.Kind != Read {
+	if ans.Kind != StatusAnswer {
 		return failed(refused(ans))
 	}
+	st := ans.Status
 	at := ans.Value.(stamp)
 	sz := at.value.(size)
 	out := &kvpb.StatusResponse{
@@ -463,11 +466,6 @@ func (a *API) Status(ctx context.Context, req *kvpb.StatusRequest) (*kvpb.Status
 		Removed: st.Removed, Boots: st.Boots, Keys: sz.keys, StoreBytes: sz.bytes, Sessions: sz.sessions, Pending: st.Waiting,
 		Voters: st.Voters, Learners: st.Learners, StoreWrites: st.Writes, Snapshots: st.Snapshots, Installs: st.Installs,
 		TicksSkipped: st.TicksSkipped, Connections: connections, StateDigest: sz.digest,
-	}
-	if req.GetDigest() {
-		// The digest is of the state at this index, which may be past the
-		// one the status was taken at.
-		out.AppliedIndex = at.index
 	}
 	for _, p := range st.Progress {
 		out.Progress = append(out.Progress, &kvpb.PeerProgress{Id: p.ID, Matched: p.Matched, Learner: p.Learner, Active: p.Active})
@@ -484,6 +482,10 @@ func (a *API) MemberList(ctx context.Context, req *kvpb.MemberListRequest) (*kvp
 	return &kvpb.MemberListResponse{Header: h, Members: membersOut(v.([]kvsm.MemberInfo))}, nil
 }
 
+func incompleteChange() *kvpb.Error {
+	return &kvpb.Error{Code: kvpb.ErrorCode_ERROR_UNKNOWN_OUTCOME, Message: "membership change applied but follow-up failed; check member list"}
+}
+
 // changed ends a membership call whose change is applied, or whose client
 // address is stored: the members are the reply.
 func (x *exchange) changed(ans Answer) (*kvpb.ResponseHeader, *kvpb.Error, []*kvpb.Member) {
@@ -493,7 +495,7 @@ func (x *exchange) changed(ans Answer) (*kvpb.ResponseHeader, *kvpb.Error, []*kv
 	}
 	v, h, e := x.read(false, members)
 	if e != nil {
-		return h, e, nil
+		return h, incompleteChange(), nil
 	}
 	return h, nil, membersOut(v.([]kvsm.MemberInfo))
 }
@@ -503,8 +505,8 @@ func (a *API) MemberAdd(ctx context.Context, req *kvpb.MemberAddRequest) (*kvpb.
 	id, peer, client := req.GetId(), req.GetPeerAddress(), req.GetClientAddress()
 	var f *fault
 	switch {
-	case id == 0:
-		f = no(kvpb.ErrorCode_ERROR_INVALID, "a member's id must not be zero")
+	case id == 0 || raft.IsLocalMsgTarget(id):
+		f = no(kvpb.ErrorCode_ERROR_INVALID, "a member needs a nonzero, unreserved id")
 	case len(peer) == 0 || len(client) == 0:
 		f = no(kvpb.ErrorCode_ERROR_INVALID, "a member needs a peer address and a client address")
 	case len(peer) > kvsm.MaxAddressBytes || len(client) > kvsm.MaxAddressBytes:
@@ -540,6 +542,9 @@ func (a *API) MemberAdd(ctx context.Context, req *kvpb.MemberAddRequest) (*kvpb.
 		return &kvpb.MemberAddResponse{Header: h, Error: e}, nil
 	}
 	h, e, ms := x.changed(x.ask(Request{Kind: Propose, Data: setClient.Encode()}))
+	if e != nil {
+		e = incompleteChange()
+	}
 	return &kvpb.MemberAddResponse{Header: h, Error: e, Members: ms}, nil
 }
 
@@ -576,8 +581,8 @@ func (a *API) MemberPromote(ctx context.Context, req *kvpb.MemberPromoteRequest)
 		if !p.Learner {
 			break
 		}
-		if p.Matched+promoteLag < st.Last {
-			return failed(no(kvpb.ErrorCode_ERROR_NOT_READY, fmt.Sprintf("learner %d has %d of %d entries; it is promoted once it is within %d", id, p.Matched, st.Last, promoteLag)))
+		if !readyToPromote(p.Matched, st.Last) {
+			return failed(no(kvpb.ErrorCode_ERROR_NOT_READY, fmt.Sprintf("learner %d has %d of %d entries; it must acknowledge replication and be within %d", id, p.Matched, st.Last, promoteLag)))
 		}
 		h, e, ms := x.changed(x.ask(Request{Kind: Change, Change: Promote, ID: id}))
 		return &kvpb.MemberPromoteResponse{Header: h, Error: e, Members: ms}, nil

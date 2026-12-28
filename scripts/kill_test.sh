@@ -110,6 +110,27 @@ pactd="$work/bin/pactd"
 pactctl="$work/bin/pactctl"
 pactload="$work/bin/pactload"
 
+# A listening socket with no accept loop lets TCP connect but never replies.
+# Allow scheduling slack while catching the old 500 ms per-endpoint floor.
+python3 - "$pactctl" <<'PYTHON' || fail "pactctl deadline"
+import socket
+import subprocess
+import sys
+import time
+
+with socket.socket() as silent:
+    silent.bind(("127.0.0.1", 0))
+    silent.listen()
+    endpoint = "127.0.0.1:%d" % silent.getsockname()[1]
+    for command in ("status", "snapshot"):
+        start = time.monotonic()
+        result = subprocess.run([sys.argv[1], "--endpoints", endpoint, "--timeout", "50", command],
+                                capture_output=True, timeout=2)
+        elapsed = time.monotonic() - start
+        if result.returncode != 4 or elapsed >= 0.4:
+            sys.exit(f"{command} took {elapsed:.3f}s and returned {result}")
+PYTHON
+
 # --- addresses --------------------------------------------------------------
 # Below the ports the kernel hands to outgoing connections (from 32768 on
 # Linux), or a client's connection could take a port a node is yet to bind.
@@ -194,13 +215,15 @@ say "SIGTERM of node $victim: stopped in order with exit code 0; restarted; node
 # --- 5. membership under load -----------------------------------------------
 check_load
 start_node 4
-"$pactctl" --endpoints "$(endpoints_of 1 2 3)" --timeout 20000 member add 4 "$(peer 4)" "$(client 4)" > /dev/null || fail "member add 4 failed"
+"$pactctl" --endpoints "$(endpoints_of 1 2 3)" --timeout 20000 member add 4 "$(peer 4)" "$(client 4)" > "$work/log/add.out" || fail "member add 4 failed"
+grep -Eq '^revision=[1-9][0-9]*$' "$work/log/add.out" || fail "missing member add revision"
 deadline=$(( $(date +%s) + 45 ))
-until "$pactctl" --endpoints "$(endpoints_of 1 2 3)" --timeout 10000 member promote 4 > /dev/null 2> "$work/log/promote.err"; do
+until "$pactctl" --endpoints "$(endpoints_of 1 2 3)" --timeout 10000 member promote 4 > "$work/log/promote.out" 2> "$work/log/promote.err"; do
     check_alive "the new member caught up"
     [ "$(date +%s)" -ge "$deadline" ] && { cat "$work/log/promote.err" >&2; fail "the learner was not promoted within 45 s"; }
     sleep 0.3
 done
+grep -Eq '^revision=[1-9][0-9]*$' "$work/log/promote.out" || fail "missing promotion revision"
 # Nothing more is changed before every member has applied the promotion.
 mark=$("$pactctl" --endpoints "$(endpoints_of 1 2 3 4)" --timeout 20000 put kill-test/promoted yes | field revision)
 [ -n "$mark" ] || fail "no write after the promotion"
@@ -208,7 +231,8 @@ wait_applied "$mark" 1 2 3 4
 lead=$(wait_leader "with four members" 1 2 3 4) || exit 1
 gone=1
 [ "$lead" = 1 ] && gone=2
-"$pactctl" --endpoints "$(endpoints_of 1 2 3 4)" --timeout 20000 member remove "$gone" > /dev/null || fail "member remove $gone failed"
+"$pactctl" --endpoints "$(endpoints_of 1 2 3 4)" --timeout 20000 member remove "$gone" > "$work/log/remove.out" || fail "member remove $gone failed"
+grep -Eq '^revision=[1-9][0-9]*$' "$work/log/remove.out" || fail "missing removal revision"
 members=$(echo "1 2 3 4" | tr ' ' '\n' | grep -v "^$gone\$" | tr '\n' ' ')
 # The removed node is stopped only once the others have applied a write
 # that came after its removal: until then they may still need it.

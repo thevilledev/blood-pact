@@ -727,7 +727,9 @@ pub fn Node.status<M: StateMachine>(n: Node<M>) -> Status {
     let r = n.raw.raft
     let s = Status {
         id: r.id, term: r.term, vote: r.vote, role: r.state, leader: r.lead,
-        commit: r.raft_log.committed, applied: n.applied,
+        // Pending appends can advance Raft's commit before this turn
+        // saves them. Sample commit and last from the same mirror.
+        commit: r.raft_log.storage.hard_state().commit(), applied: n.applied,
         conf: r.trk.conf_state(),
         snapshot: n.snap_index,
         first: r.raft_log.storage.first_index(), last: r.raft_log.storage.last_index(),

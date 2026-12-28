@@ -232,6 +232,25 @@ test "session: a write on a session that is unknown, closed or evicted fails and
     assert r.value("a") == "5"
 }
 
+test "snapshot: many short keys fit the KV transfer budget including row metadata" {
+    let limits = Limits { max_store_bytes: 4096 }
+    let r = Rig.new(limits)
+    for i in 0u64..1024 {
+        let key = b("abcd")
+        key[0] = (i / 256).to_u8()
+        key[1] = (i % 256).to_u8()
+        assert r.run(.Put { session: 0, seq: 0, key, value: [] }).verdict == .Done
+    }
+    assert r.put("extra", "").verdict == .Full
+    let data = r.store.dump()
+    let scale = Limits {}.max_store_bytes / limits.max_store_bytes
+    assert data.len() > 1_073_741_824 / scale
+    assert data.len() <= MAX_KV_SNAPSHOT_BYTES / scale
+    let restored = Store.new(limits)
+    assert pact.node.StateMachine.restore(mut restored, r.at, 1, data)
+    assert restored.digest() == r.store.digest()
+}
+
 test "snapshot: a restored store has the keys, the sessions and the members, and answers a repeat as the first did" {
     let r = Rig.new(Limits { max_sessions: 3 })
     r.at += 1

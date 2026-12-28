@@ -261,6 +261,7 @@ pub fn Flags.clients(f: Flags) -> Vec<pact.runtime.Member> {
 /// The node's settings. `seed` varies the election timeouts.
 pub fn Flags.config(f: Flags, seed: u64) -> pact.kv.NodeConfig {
     let net = pact.net.Config.new(f.cluster_id, f.id)
+    net.max_snapshot_bytes = pact.kv.MAX_KV_SNAPSHOT_BYTES
     pact.kv.NodeConfig {
         runtime: pact.runtime.Config {
             cluster_id: f.cluster_id, id: f.id, tick_ms: f.tick_ms, election_ticks: f.election_ticks, heartbeat_ticks: f.heartbeat_ticks,

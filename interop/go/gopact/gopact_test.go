@@ -220,6 +220,9 @@ func TestClusterInProcess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("status of %d: %v", n.id, err)
 		}
+		if r.GetHeader().GetRevision() != r.GetAppliedIndex() || r.GetAppliedIndex() > r.GetCommitIndex() || r.GetCommitIndex() > r.GetLastIndex() {
+			t.Fatalf("inconsistent status: %v", r)
+		}
 		return r
 	}
 	leader := func(among []*testNode) *testNode {
@@ -273,6 +276,30 @@ func TestClusterInProcess(t *testing.T) {
 		p.GetError().GetMessage() != fmt.Sprintf("this member does not lead; member %d does", lead.id) {
 		t.Fatalf("a put at a follower: %v, %v", p, err)
 	}
+	for _, id := range []uint64{^uint64(0), ^uint64(1)} {
+		add, err := lead.kv.MemberAdd(ctx(), &kvpb.MemberAddRequest{Id: id, PeerAddress: "127.0.0.1:1", ClientAddress: "127.0.0.1:2"})
+		if err != nil || add.GetError().GetCode() != kvpb.ErrorCode_ERROR_INVALID {
+			t.Fatalf("reserved member %d: %v, %v", id, add, err)
+		}
+	}
+	// An offline learner on a short log cannot become a voter.
+	joiner := nodes[3]
+	request := &kvpb.MemberAddRequest{Id: 4, PeerAddress: joiner.peer, ClientAddress: joiner.client}
+	for _, client := range []string{joiner.client, joiner.client, "127.0.0.1:1", joiner.client} {
+		request.ClientAddress = client
+		add, err := lead.kv.MemberAdd(ctx(), request)
+		if err != nil || add.GetError() != nil || len(add.GetMembers()) != 4 || add.GetMembers()[3].GetClientAddress() != client {
+			t.Fatalf("member add or retry: %v, %v", add, err)
+		}
+	}
+	bad, err := lead.kv.MemberAdd(ctx(), &kvpb.MemberAddRequest{Id: 4, PeerAddress: "127.0.0.1:1", ClientAddress: joiner.client})
+	if err != nil || bad.GetError().GetCode() != kvpb.ErrorCode_ERROR_INVALID {
+		t.Fatalf("different peer address: %v, %v", bad, err)
+	}
+	pr, err := lead.kv.MemberPromote(ctx(), &kvpb.MemberPromoteRequest{Id: 4})
+	if err != nil || pr.GetError().GetCode() != kvpb.ErrorCode_ERROR_NOT_READY || len(status(lead).GetVoters()) != 3 {
+		t.Fatalf("offline promotion: %v, %v", pr, err)
+	}
 	// Writes in a session: carried out once.
 	s, err := lead.kv.OpenSession(ctx(), &kvpb.OpenSessionRequest{})
 	if err != nil || s.GetError() != nil || s.GetSessionId() == 0 {
@@ -280,6 +307,8 @@ func TestClusterInProcess(t *testing.T) {
 	}
 	for i := uint64(1); i <= 120; i++ {
 		p, err := lead.kv.Put(ctx(), &kvpb.PutRequest{SessionId: s.GetSessionId(), Sequence: i, Key: []byte(fmt.Sprintf("key-%d", i%7)), Value: []byte(fmt.Sprintf("value-%d", i))})
+		// The follower can still be applying this write.
+		status(follower)
 		if err != nil || p.GetError() != nil || p.GetVersion() != (i-1)/7+1 {
 			t.Fatalf("put %d: %v, %v", i, p, err)
 		}
@@ -314,7 +343,6 @@ func TestClusterInProcess(t *testing.T) {
 	if st := status(lead); st.GetFirstIndex() <= 1 || st.GetSnapshots() == 0 {
 		t.Fatalf("no snapshot and compaction after 120 writes: %v", st)
 	}
-	joiner := nodes[3]
 	cfg := base
 	for _, n := range nodes[:3] {
 		cfg.Join = append(cfg.Join, kvsm.Member{ID: n.id, Address: n.peer})
@@ -349,9 +377,15 @@ func TestClusterInProcess(t *testing.T) {
 			t.Fatal("the removed member did not learn of its removal")
 		}
 	}
-	gone, _ := follower.kv.Get(ctx(), &kvpb.GetRequest{Key: []byte("key-1")})
-	if gone.GetError().GetCode() != kvpb.ErrorCode_ERROR_REMOVED {
-		t.Fatalf("a read at the removed member: %v", gone)
+	for _, local := range []bool{false, true} {
+		get, _ := follower.kv.Get(ctx(), &kvpb.GetRequest{Key: []byte("key-1"), Serializable: local})
+		page, _ := follower.kv.Range(ctx(), &kvpb.RangeRequest{Serializable: local})
+		list, _ := follower.kv.MemberList(ctx(), &kvpb.MemberListRequest{Serializable: local})
+		for _, fault := range []*kvpb.Error{get.GetError(), page.GetError(), list.GetError()} {
+			if fault.GetCode() != kvpb.ErrorCode_ERROR_REMOVED {
+				t.Fatalf("read after removal (serializable=%t): %v", local, fault)
+			}
+		}
 	}
 	follower.stop(t)
 	var members []*testNode

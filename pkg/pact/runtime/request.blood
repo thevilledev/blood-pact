@@ -38,6 +38,10 @@ pub enum Request {
     /// leader: `Query.query` at once, on any node, also one that has no
     /// leader or was removed. The answer may be stale.
     Peek { query: Vec<u8> }
+    /// Public local read. Unlike diagnostic Peek, refuses after removal.
+    LocalRead { query: Vec<u8> }
+    /// Sample status and application queries in one turn.
+    Inspect { queries: Vec<Vec<u8>> }
     /// Hand leadership to voter `to`.
     Transfer { to: u64 }
     Status
@@ -66,6 +70,8 @@ pub enum Refusal {
     /// The leader would not take the membership change: an earlier change
     /// is not applied yet, or this one does not fit the configuration.
     ChangeRefused
+    /// The learner has yet to acknowledge replication.
+    NotReady
 }
 
 /// The one answer to a request. See `docs/runtime.md`, "The request

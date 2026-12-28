@@ -377,6 +377,8 @@ test "mem: a removed follower notices, stops serving, and is forgotten by the ot
         assert m.status(gone).removed
         assert m.propose(gone, 900) is .Refused(.Removed)
         assert m.call(gone, read_of(1), 1000) is .Refused(.Removed)
+        assert m.call(gone, .LocalRead { query: command(1) }, 1000) is .Refused(.Removed)
+        assert m.call(gone, .Peek { query: command(1) }, 1000) is .Read { .. }
         assert m.call(gone, .Transfer { to: lead }, 1000) is .Refused(.Removed)
         // The others go on as three, and after a while no longer keep a
         // connection for it.
@@ -826,6 +828,11 @@ test "mem: what makes no sense is refused, and nothing is done" (seed: u64) {
         let last = m.status(lead).node.last
         assert m.call(lead, .Propose { data: [] }, 1000) is .Refused(.Invalid)
         assert m.call(lead, .Propose { data: padded(1, 1_048_576) }, 1000) is .Refused(.TooLarge)
+        for id in [pact.LOCAL_APPEND_THREAD, pact.LOCAL_APPLY_THREAD] {
+            assert m.change(lead, .AddLearner { id, address: address(9) }) is .Refused(.Invalid)
+            assert m.change(lead, .AddVoter { id, address: address(9) }) is .Refused(.Invalid)
+            assert m.change(lead, .Replace { old: 2, id, address: address(9) }) is .Refused(.Invalid)
+        }
         assert m.change(lead, .AddVoter { id: 0, address: address(9) }) is .Refused(.Invalid)
         assert m.change(lead, .AddVoter { id: 9, address: "no-port" }) is .Refused(.Invalid)
         assert m.change(lead, .AddLearner { id: 2, address: address(2) }) is .Refused(.Invalid)
@@ -840,8 +847,12 @@ test "mem: what makes no sense is refused, and nothing is done" (seed: u64) {
         assert m.settle(move one) is .Applied { .. }
         assert m.settle(move two) is .Refused(.ChangeRefused)
         assert m.status(lead).members == members([1, 2, 3, 4])
+        assert m.change(lead, .Promote { id: 4 }) is .Refused(.NotReady)
+        assert m.status(lead).node.conf.voters == [1, 2, 3]
+        assert m.propose(lead, 8) is .Applied { .. }
         // A learner is promoted without naming its address again.
         m.start(4, Start.Join { peers: members([1, 2, 3]) })?
+        let _ = m.converge()
         assert m.change(lead, .Promote { id: 4 }) is .Applied { .. }
         let _ = m.converge()
         assert m.status(4).node.conf.voters == [1, 2, 3, 4]
@@ -929,6 +940,12 @@ test "mem: a data directory belongs to one node of one cluster, and to one proce
         assert m.status(1).boots == 3
         let _ = m.converge()
         // Settings that make no sense.
+        for id in [pact.LOCAL_APPEND_THREAD, pact.LOCAL_APPLY_THREAD] {
+            let reserved = m.config(9)
+            reserved.id = id
+            assert open_error("/data/n9", reserved, Start.Join { peers: members([1]) }) is .Some(.Config { .. })
+            assert open_error("/data/n9", m.config(9), Start.New { members: members([9, id]) }) is .Some(.Config { .. })
+        }
         let zero = m.config(0)
         assert open_error("/data/n9", zero, Start.New { members: members([1]) }) is .Some(.Config { .. })
         assert open_error("/data/n9", m.config(9), Start.New { members: members([1, 2]) }) is .Some(.Config { .. })
