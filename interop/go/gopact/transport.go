@@ -662,8 +662,8 @@ func (t *Transport) Snapshot(s grpc.ClientStreamingServer[transportpb.SnapshotCh
 			if chunk.GetTotalSize() > maxSnapshotBytes {
 				return refuse(status.Error(codes.ResourceExhausted, "message too large"))
 			}
+			// Use the declared size only for validation. Grow data as chunks arrive.
 			head, total = m, chunk.GetTotalSize()
-			data = make([]byte, 0, total)
 		}
 		if chunk.GetOffset() != uint64(len(data)) || uint64(len(data)+len(chunk.GetData())) > total {
 			return refuse(status.Error(codes.InvalidArgument, "malformed message"))
