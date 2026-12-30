@@ -2,7 +2,7 @@
 /// Needs the file system and nothing else.
 Package {
     name: "pact.store"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: [.Fs]
     test_caps: [.Env, .Fs]

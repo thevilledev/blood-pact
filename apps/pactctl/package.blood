@@ -2,7 +2,7 @@
 /// `docs/operations.md` and `docs/kv.md`.
 Package {
     name: "pact.pactctl"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     entry: "pact.pactctl.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

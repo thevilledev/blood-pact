@@ -3,7 +3,7 @@
 /// check the core against output recorded by etcd's Go implementation.
 Package {
     name: "pact.replay"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     entry: "pact.replay.main"
     caps: [.Fs, .Env, .Stdio]

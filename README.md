@@ -9,7 +9,7 @@ Blood and Go nodes can share a cluster using Pact’s gRPC transport and
 the same `raftpb` messages. Pact has its own client API and does not
 implement etcd’s v3 API or `rafthttp`.
 
-**Experimental and unreleased.** Blood is pre-alpha. Anyone who can reach
+**Experimental.** Blood is pre-alpha. Anyone who can reach
 `pactd` can change data or cluster membership. Keep it on loopback, a
 trusted network or a secure tunnel. It has no TLS or authentication.
 

@@ -2,7 +2,7 @@
 /// Pure Blood: no capabilities, no FFI and no I/O.
 Package {
     name: "pact"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     test_caps: [.Fs]
     deps: [Dep { name: "pact.pb", caps: [] }]

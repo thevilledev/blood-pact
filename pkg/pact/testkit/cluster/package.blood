@@ -3,7 +3,7 @@
 /// in-memory network, driven from a seed.
 Package {
     name: "pact.testkit.cluster"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: [.Fs]
     test_caps: [.Fs, .Stdio]
