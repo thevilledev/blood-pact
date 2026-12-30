@@ -250,13 +250,13 @@ impl pact.v1.RaftTransportServer for Service {
 /// Serves one accepted connection until the peer closes it, it has been idle
 /// for too long, or the transport stops.
 priv fn serve(t: view GrpcTransport, handoff: std.sync.Channel<std.os.Fd>, slot: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     serve_socket(t, handoff, slot)
     t.core.with { mut c => c.inbound[slot].busy = false }
 }
 
 priv fn serve_socket(t: view GrpcTransport, handoff: std.sync.Channel<std.os.Fd>, slot: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Some(peer) = (try handoff.recv()).ok() else { return }
     // A socket that cannot be prepared is closed by `accept`; there is
     // nothing to serve.
@@ -315,7 +315,7 @@ priv fn listener_poller(listener: Listener) -> std.sys.Poller needs { std.sys.Po
 
 /// Accepts connections until the transport stops, each on a task of its own.
 priv fn accept_loop(t: GrpcTransport, listener: Listener)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     let _ = try std.sys.Net.set_nonblocking(listener.fd, true)
     // Without a poller the loop still works: it looks once per slice.
     let poller: Option<std.sys.Poller> = (try listener_poller(listener)).ok()

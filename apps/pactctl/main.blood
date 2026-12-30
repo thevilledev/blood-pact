@@ -146,7 +146,7 @@ priv fn info_json(endpoint: str, id: u64, i: pact.kv.Info) -> str {
 
 /// What one endpoint says for itself, with no rules applied.
 priv fn ask(endpoint: str, call: pact.kv.Call, timeout_ms: u64) -> pact.kv.Heard
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let r = pact.kv.Remote.new(pact.kv.ClientOptions { endpoints: [endpoint.clone()], timeout_ms })
     let h: pact.kv.Heard = r.attempt(endpoint, call, timeout_ms)
     r.close()
@@ -156,7 +156,7 @@ priv fn ask(endpoint: str, call: pact.kv.Call, timeout_ms: u64) -> pact.kv.Heard
 /// `status` and `snapshot` go to every endpoint: each member answers for
 /// itself. Done if every endpoint answered.
 priv fn each(a: Args, digest: bool, snapshot: bool) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio, tls.Tls } {
     let deadline = std.sys.Clock.now().saturating_add(a.timeout_ms.saturating_mul(1_000_000))
     let remaining = a.endpoints.len()
     let lines: Vec<str> = []
@@ -211,7 +211,7 @@ priv fn each(a: Args, digest: bool, snapshot: bool) -> u8
 }
 
 /// Carries out the command. The exit code.
-priv fn run(a: Args) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+priv fn run(a: Args) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio, tls.Tls } {
     match a.command {
         .Help => {
             out(USAGE)
@@ -234,7 +234,7 @@ priv fn run(a: Args) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std
     code
 }
 
-priv fn operate(a: Args, mut r: pact.kv.Remote) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+priv fn operate(a: Args, mut r: pact.kv.Remote) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio, tls.Tls } {
     match a.command {
         .Get { key, serializable } => match r.call(.Get { key: std.bytes.of_str(key), serializable }) {
             .Done(reply) => match reply.body {
@@ -328,7 +328,7 @@ priv fn operate(a: Args, mut r: pact.kv.Remote) -> u8 needs { std.sys.Net, std.s
 }
 
 priv fn members(a: Args, mut r: pact.kv.Remote, what: str, move call: pact.kv.Call) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio, tls.Tls } {
     match r.call(move call) {
         .Done(reply) => match reply.body {
             .Members(ms) => {
@@ -346,7 +346,7 @@ priv fn members(a: Args, mut r: pact.kv.Remote, what: str, move call: pact.kv.Ca
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, std.tasks.Tasks = std.tasks.PoolTasks } {
         let env: str = std.sys.Env.var("PACTCTL_ENDPOINTS") ?? ""
         match (try parse(std.os.args(), env)) {
             .Ok(a) => run(a),

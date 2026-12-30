@@ -205,7 +205,7 @@ priv fn keep(cfg: NodeConfig, port: pact.runtime.Port, control: Control, log: Lo
 }
 
 priv fn front(api: Api, listener: ApiListener, port: pact.runtime.Port, done: std.sync.Atomic<u32>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     api.serve(listener, port)
     done.store(1, .SeqCst)
 }
@@ -239,7 +239,7 @@ pub fn command_budget(l: Limits) -> u64 { 2 * l.max_value_bytes + l.max_key_byte
 /// driver fails, then stops accepting, answers what it is handling, stops
 /// the transport and closes the store. Both listeners stay the caller's.
 pub fn run_node(dir: str, cfg: NodeConfig, start: pact.runtime.Start, peers: pact.net.Listener, clients: ApiListener, control: Control) -> pact.runtime.Exit
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio, tls.Tls }
     fails { pact.runtime.Error } {
     let rc: pact.runtime.Config = cfg.runtime.clone()
     rc.pumped = true

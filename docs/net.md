@@ -265,12 +265,10 @@ cluster id and node id checks catch misconfiguration, not an attacker. Run it
 on a trusted network or inside a tunnel (WireGuard, IPsec, an SSH or mTLS
 proxy).
 
-The task asked for optional mutual TLS if Blood's `grpc` supports it. It does
-not: `pkg/tls` in 0.0.24 is TLS 1.3 with server authentication only (a client
-answers a certificate request with an empty certificate, and a server
-validates none), and it describes itself as unaudited. Server-only TLS would
-encrypt the link without telling a receiver who is sending, so it was left out
-rather than offered as security.
+Blood 0.0.28 requires a `tls.Tls` provider even for cleartext gRPC calls.
+The binaries and network tests provide `tls.Disabled`, which rejects any
+attempt to negotiate TLS. Code that calls the transport or the remote KV
+client directly needs to provide this layer too.
 
 ## The in-process transport
 
@@ -359,11 +357,17 @@ has no socket open except the listeners the test still holds.
 
 | Test | What it shows |
 |---|---|
-| three endpoints | 200 messages on each of 6 links in order; a message of 4 MiB less 64 bytes; a 3 MiB snapshot that arrives whole while 50 heartbeats behind it flow; `stop` to `run` returning in under 2 s; afterwards the process has as many file descriptors as before and nothing answers on the three ports |
-| late peer | a port that refuses: 20 messages dropped, one report; the peer is reached once it listens there; no descriptor left |
+| three endpoints | 200 messages on each of 6 links in order; a message of 4 MiB less 64 bytes; a 3 MiB snapshot that arrives whole while 50 heartbeats behind it flow; `stop` to `run` returning in under 2 s; afterwards the transport descriptor count returns to baseline and nothing answers on the three ports |
+| late peer | a port that refuses: 20 messages dropped, one report; the peer is reached once it listens there and releases its sockets on shutdown |
 | large messages | ten messages of exactly 4 MiB with small ones between and two 3 MiB snapshots, on one connection without a failure; 4 MiB + 1 byte is refused by `send` |
 
-The three live tests were run 30 times in a row after the last change to the
+The descriptor checks exclude Linux eventfds and macOS kqueues. Blood
+caches one of these per worker for cancelling blocking socket waits, and
+pool threads outlive the transport. The checks still count sockets and
+files. A separate live test checks that opening a listener raises the
+count by one and closing it restores the baseline.
+
+The three transport scenarios were run 30 times in a row after the last change to the
 sending order, and 15 times more on the final code: 135 passes, no failure.
 
 **grpc-go** (`interop/transport.sh`, `docs/interop.md`): this transport as one process and

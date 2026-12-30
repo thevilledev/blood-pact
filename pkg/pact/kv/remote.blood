@@ -24,12 +24,12 @@ pub fn Remote.new(move options: ClientOptions) -> Remote { Remote { client: Clie
 
 /// Closes the connection. The client's session, if any, stays open at the
 /// cluster until it is evicted; `Call.CloseSession` closes it sooner.
-pub fn Remote.close(move r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Remote.close(move r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Remote { link, .. } = move r
     if move link is .Some(c) { c.close() }
 }
 
-priv fn Remote.hang_up(mut r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Remote.hang_up(mut r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let old: Option<pact.v1.KVClient> = std.mem.replace(mut r.link, .None)
     if move old is .Some(c) { c.close() }
     r.linked_to = ""
@@ -37,7 +37,7 @@ priv fn Remote.hang_up(mut r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys
 
 /// Makes sure the connection goes to `to`.
 priv fn Remote.connect(mut r: Remote, to: str, timeout_ms: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
     if r.link is .Some(_) && r.linked_to == to { return }
     r.hang_up()
     let hp: pact.net.HostPort = try { pact.net.HostPort.parse(to)? } catch {
@@ -70,7 +70,7 @@ priv fn heard_of(st: grpc.Status) -> Heard {
 /// need be, send, wait. For tools and tests that want to see one member's
 /// own answer; [[Remote.call]] is the way to carry out an operation.
 pub fn Remote.attempt(mut r: Remote, to: str, call: Call, timeout_ms: u64) -> Heard
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
     match (try r.connect(to, timeout_ms)) {
         .Ok(_) => (),
@@ -107,7 +107,7 @@ pub fn Remote.attempt(mut r: Remote, to: str, call: Call, timeout_ms: u64) -> He
 /// and for a write uses the client's session so that a retry cannot apply
 /// it twice. Blocks for at most the client's `timeout_ms`, and a little.
 pub fn Remote.call(mut r: Remote, move call: Call) -> Ending
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let op: Operation = r.client.begin(move call, std.sys.Clock.now())
     let step: Move = r.client.advance(mut op, std.sys.Clock.now(), .Nothing)
     loop {
@@ -124,7 +124,7 @@ pub fn Remote.call(mut r: Remote, move call: Call) -> Ending
 
 /// Closes the client's session at the cluster, if it has one. Best
 /// effort: a session that is not closed is evicted in time.
-pub fn Remote.end_session(mut r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+pub fn Remote.end_session(mut r: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let session: u64 = r.client.session()
     if session == 0 { return }
     let _ = r.call(.CloseSession { session })

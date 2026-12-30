@@ -13,7 +13,7 @@ released; Blood is pre-alpha.
 
 ## Building
 
-Blood 0.0.25 on `PATH` ([installation](../README.md#try-it-locally)). From the repository
+Blood 0.0.28 on `PATH` ([installation](../README.md#try-it-locally)). From the repository
 root:
 
 ```sh
@@ -25,6 +25,19 @@ bin/pactd --version                               # pactd 0.1.0
 
 Every member of a cluster must run the same build: the store's limits and
 the format of its commands are part of the replicated state machine.
+
+### Upgrading from Blood 0.0.25
+
+Use fresh data directories for a new cluster. Blood changed the `kv`
+table format in 0.0.26. Opening a directory containing v3 SSTables with
+the v4 reader fails with `kv.Error.Corrupt`. WAL repair cannot convert
+those files. There is no supported rolling upgrade or snapshot import
+across this change.
+
+Keep existing clusters on the previous build with their original data
+directories until you can rebuild the data from an independent source.
+Keep the matching binary with [offline backups](#backup). Never roll
+one member back to an old copy in a live cluster.
 
 ## A node's settings
 

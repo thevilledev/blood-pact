@@ -2211,18 +2211,7 @@ pub fn SnapshotResponse.merge_reader(move msg: SnapshotResponse, mut r: proto.Re
 
 pub const KV_SERVICE: str = "pact.v1.KV"
 
-pub struct KVMethodDesc {
-    pub name: str,
-    pub path: str,
-    pub input_proto: str,
-    pub output_proto: str,
-    pub input_blood: str,
-    pub output_blood: str,
-    pub client_streaming: bool,
-    pub server_streaming: bool,
-}
-
-pub const KV_OPEN_SESSION: KVMethodDesc = KVMethodDesc {
+pub const KV_OPEN_SESSION: proto.MethodDesc = proto.MethodDesc {
     name: "OpenSession",
     path: "/pact.v1.KV/OpenSession",
     input_proto: "pact.v1.OpenSessionRequest",
@@ -2233,7 +2222,7 @@ pub const KV_OPEN_SESSION: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_CLOSE_SESSION: KVMethodDesc = KVMethodDesc {
+pub const KV_CLOSE_SESSION: proto.MethodDesc = proto.MethodDesc {
     name: "CloseSession",
     path: "/pact.v1.KV/CloseSession",
     input_proto: "pact.v1.CloseSessionRequest",
@@ -2244,7 +2233,7 @@ pub const KV_CLOSE_SESSION: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_GET: KVMethodDesc = KVMethodDesc {
+pub const KV_GET: proto.MethodDesc = proto.MethodDesc {
     name: "Get",
     path: "/pact.v1.KV/Get",
     input_proto: "pact.v1.GetRequest",
@@ -2255,7 +2244,7 @@ pub const KV_GET: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_PUT: KVMethodDesc = KVMethodDesc {
+pub const KV_PUT: proto.MethodDesc = proto.MethodDesc {
     name: "Put",
     path: "/pact.v1.KV/Put",
     input_proto: "pact.v1.PutRequest",
@@ -2266,7 +2255,7 @@ pub const KV_PUT: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_DELETE: KVMethodDesc = KVMethodDesc {
+pub const KV_DELETE: proto.MethodDesc = proto.MethodDesc {
     name: "Delete",
     path: "/pact.v1.KV/Delete",
     input_proto: "pact.v1.DeleteRequest",
@@ -2277,7 +2266,7 @@ pub const KV_DELETE: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_COMPARE_AND_SWAP: KVMethodDesc = KVMethodDesc {
+pub const KV_COMPARE_AND_SWAP: proto.MethodDesc = proto.MethodDesc {
     name: "CompareAndSwap",
     path: "/pact.v1.KV/CompareAndSwap",
     input_proto: "pact.v1.CompareAndSwapRequest",
@@ -2288,7 +2277,7 @@ pub const KV_COMPARE_AND_SWAP: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_RANGE: KVMethodDesc = KVMethodDesc {
+pub const KV_RANGE: proto.MethodDesc = proto.MethodDesc {
     name: "Range",
     path: "/pact.v1.KV/Range",
     input_proto: "pact.v1.RangeRequest",
@@ -2299,7 +2288,7 @@ pub const KV_RANGE: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_STATUS: KVMethodDesc = KVMethodDesc {
+pub const KV_STATUS: proto.MethodDesc = proto.MethodDesc {
     name: "Status",
     path: "/pact.v1.KV/Status",
     input_proto: "pact.v1.StatusRequest",
@@ -2310,7 +2299,7 @@ pub const KV_STATUS: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_MEMBER_LIST: KVMethodDesc = KVMethodDesc {
+pub const KV_MEMBER_LIST: proto.MethodDesc = proto.MethodDesc {
     name: "MemberList",
     path: "/pact.v1.KV/MemberList",
     input_proto: "pact.v1.MemberListRequest",
@@ -2321,7 +2310,7 @@ pub const KV_MEMBER_LIST: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_MEMBER_ADD: KVMethodDesc = KVMethodDesc {
+pub const KV_MEMBER_ADD: proto.MethodDesc = proto.MethodDesc {
     name: "MemberAdd",
     path: "/pact.v1.KV/MemberAdd",
     input_proto: "pact.v1.MemberAddRequest",
@@ -2332,7 +2321,7 @@ pub const KV_MEMBER_ADD: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_MEMBER_PROMOTE: KVMethodDesc = KVMethodDesc {
+pub const KV_MEMBER_PROMOTE: proto.MethodDesc = proto.MethodDesc {
     name: "MemberPromote",
     path: "/pact.v1.KV/MemberPromote",
     input_proto: "pact.v1.MemberPromoteRequest",
@@ -2343,7 +2332,7 @@ pub const KV_MEMBER_PROMOTE: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_MEMBER_REMOVE: KVMethodDesc = KVMethodDesc {
+pub const KV_MEMBER_REMOVE: proto.MethodDesc = proto.MethodDesc {
     name: "MemberRemove",
     path: "/pact.v1.KV/MemberRemove",
     input_proto: "pact.v1.MemberRemoveRequest",
@@ -2354,7 +2343,7 @@ pub const KV_MEMBER_REMOVE: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_TRANSFER_LEADERSHIP: KVMethodDesc = KVMethodDesc {
+pub const KV_TRANSFER_LEADERSHIP: proto.MethodDesc = proto.MethodDesc {
     name: "TransferLeadership",
     path: "/pact.v1.KV/TransferLeadership",
     input_proto: "pact.v1.TransferLeadershipRequest",
@@ -2365,7 +2354,7 @@ pub const KV_TRANSFER_LEADERSHIP: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_SNAPSHOT: KVMethodDesc = KVMethodDesc {
+pub const KV_SNAPSHOT: proto.MethodDesc = proto.MethodDesc {
     name: "Snapshot",
     path: "/pact.v1.KV/Snapshot",
     input_proto: "pact.v1.SnapshotRequest",
@@ -2376,7 +2365,7 @@ pub const KV_SNAPSHOT: KVMethodDesc = KVMethodDesc {
     server_streaming: false,
 }
 
-pub const KV_METHODS: [KVMethodDesc; 14] = [
+pub const KV_METHODS: [proto.MethodDesc; 14] = [
     KV_OPEN_SESSION,
     KV_CLOSE_SESSION,
     KV_GET,

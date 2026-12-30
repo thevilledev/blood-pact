@@ -15,7 +15,7 @@ trusted network or a secure tunnel. It has no TLS or authentication.
 
 ## Try it locally
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/blob/v0.0.25/tools/install/install.sh).
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/blob/v0.0.28/tools/install/install.sh).
 Native builds require Clang 16 or newer. If your default compiler is older,
 set `BLOOD_CC` to the path of a newer Clang executable.
 From the repository root, build both programs and start one node.

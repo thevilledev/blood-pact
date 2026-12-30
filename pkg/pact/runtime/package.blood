@@ -14,5 +14,8 @@ Package {
         Dep { name: "pact.store", caps: [.Fs] }
         Dep { name: "pact.node", caps: [.Fs] }
         Dep { name: "pact.net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
+    test_deps: [Dep { name: "pact.testkit.live", caps: [.Fs] }]
 }

@@ -76,7 +76,7 @@ priv fn unreachable(events: Vec<pact.net.Event>, id: u64) -> u64 {
 
 /// Two transports; node 2's events go through a pump to a port.
 priv fn sim_pump(seed: u64) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl, std.sim.ClockCtrl }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls }
     fails { pact.net.ConfigError } {
     let a = pact.net.GrpcTransport.new(sim_net_config(1, seed))?
     defer a.close()
@@ -152,7 +152,7 @@ priv fn sim_pump(seed: u64) -> Vec<str>
 }
 
 test "sim: the pump carries the network transport's events to the port, wakes the loop, and ends with it" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, pact.net.CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, pact.net.CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_pump(seed)?
         assert told(wrong) == ""
     }

@@ -15,12 +15,14 @@ priv fn live_await(t: GrpcTransport, mut got: Vec<Event>, budget_ms: u64, done: 
     }
 }
 
-/// How many file descriptors this process has open: `/dev/fd` lists them on
-/// Linux and macOS. 0 when the list cannot be read.
-priv fn open_fds() -> u64 needs { std.sys.Fs } {
-    match (try std.sys.Fs.list("/dev/fd")) {
-        .Ok(entries) => entries.len(),
-        .Err(_) => 0,
+test "live: the descriptor check detects an open listener" {
+    provide { std.sys.SystemFs, std.sys.Net.Live } {
+        let before = pact.testkit.live.open_fds()?
+        let listener = listen("127.0.0.1:0")?
+        let during = pact.testkit.live.open_fds() ?? 0
+        listener.close()
+        assert during == before + 1
+        assert pact.testkit.live.open_fds()? == before
     }
 }
 
@@ -112,7 +114,7 @@ priv fn live_script(a: GrpcTransport, b: GrpcTransport, c: GrpcTransport) -> Vec
 /// Runs [[live_script]] on three transports bound to free ports. Answers
 /// what went wrong, how long stopping took, and the ports that were used.
 priv fn live_three() -> (Vec<str>, u64, Vec<u16>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { ConfigError } {
     let a = GrpcTransport.new(Config.new(LIVE_CLUSTER, 1))?
     defer a.close()
@@ -152,16 +154,16 @@ priv fn live_three() -> (Vec<str>, u64, Vec<u16>)
 
 @timeout(ms: 120000)
 test "live: three endpoints on localhost exchange messages and a 3 MiB snapshot, then stop clean" {
-    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let fds_before: u64 = open_fds()
+    provide { http.LiteralLookup, tls.Disabled, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fds_before: u64 = pact.testkit.live.open_fds()?
         let (wrong, stop_ms, ports): (Vec<str>, u64, Vec<u16>) = live_three()?
         assert told(wrong) == ""
         // Every task has ended (the scope joined them); it took at most a few
         // poll slices.
         assert stop_ms < 2_000
-        // Nothing is left open: no descriptor, and nobody answers on the ports.
+        // The transport released its descriptors and nobody answers on the ports.
         assert fds_before > 0
-        assert open_fds() == fds_before
+        assert pact.testkit.live.open_fds()? == fds_before
         assert !port_open(ports[0]) && !port_open(ports[1]) && !port_open(ports[2])
     }
 }
@@ -184,7 +186,7 @@ priv fn quiet_port() -> u16 needs { std.sys.Net, std.sys.Clock } fails { ConfigE
 
 /// Node 1 sends to a port that refuses, then node 2 starts there.
 priv fn live_down_then_up() -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { ConfigError } {
     let a = GrpcTransport.new(Config.new(LIVE_CLUSTER, 1))?
     defer a.close()
@@ -220,18 +222,18 @@ priv fn live_down_then_up() -> Vec<str>
 
 @timeout(ms: 60000)
 test "live: a peer nobody listens for is reported once, reached when it appears, and stop is prompt" {
-    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let fds_before: u64 = open_fds()
+    provide { http.LiteralLookup, tls.Disabled, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fds_before: u64 = pact.testkit.live.open_fds()?
         let wrong: Vec<str> = live_down_then_up()?
         assert told(wrong) == ""
-        assert open_fds() == fds_before
+        assert pact.testkit.live.open_fds()? == fds_before
     }
 }
 
 /// Starts node 2 on `port`, sends it messages from node 1 until one arrives,
 /// and stops it again.
 priv fn live_late_start(a: GrpcTransport, b: GrpcTransport, port: u16, mut log: Vec<str>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls } {
     let lb = match (try listen("127.0.0.1:$port")) {
         .Ok(l) => l,
         .Err(e) => {
@@ -264,7 +266,7 @@ priv fn live_late_start(a: GrpcTransport, b: GrpcTransport, port: u16, mut log: 
 /// between and two snapshots: the load that leaves the most unread on a
 /// connection.
 priv fn live_large() -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { ConfigError } {
     let a = GrpcTransport.new(Config.new(LIVE_CLUSTER, 1))?
     defer a.close()
@@ -322,10 +324,10 @@ priv fn live_large() -> Vec<str>
 
 @timeout(ms: 300000)
 test "live: ten messages of exactly 4 MiB and two snapshots in a row arrive on one connection" {
-    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let fds_before: u64 = open_fds()
+    provide { http.LiteralLookup, tls.Disabled, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fds_before: u64 = pact.testkit.live.open_fds()?
         let wrong: Vec<str> = live_large()?
         assert told(wrong) == ""
-        assert open_fds() == fds_before
+        assert pact.testkit.live.open_fds()? == fds_before
     }
 }
