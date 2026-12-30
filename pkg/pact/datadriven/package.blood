@@ -3,7 +3,7 @@
 /// Pure Blood: no capabilities; the caller reads the file.
 Package {
     name: "pact.datadriven"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

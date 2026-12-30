@@ -2,7 +2,7 @@
 /// and writes, or checks, the generated Blood code. See `scripts/gen_proto.sh`.
 Package {
     name: "pact.protogen"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     entry: "pact.protogen.main"
     caps: [.Fs, .Env, .Stdio]

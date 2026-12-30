@@ -3,7 +3,7 @@
 /// from here. Pure Blood: no capabilities, no FFI and no I/O.
 Package {
     name: "pact.confmodel"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     deps: [

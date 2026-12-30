@@ -18,7 +18,7 @@ import (
 )
 
 // Version is what a status call answers as the server's version: pactd's.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // promoteLag is how many entries a learner may be behind the leader's log
 // and still be promoted.

@@ -3,7 +3,7 @@
 /// sockets, reads the clock and forks tasks, and touches nothing else.
 Package {
     name: "pact.net"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]

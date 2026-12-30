@@ -8,8 +8,8 @@ authorisation. Anyone who can reach a node's client port can read, write and
 change the membership; anyone who can reach its peer port can disturb the
 cluster. By default, both ports bind to the addresses in the initial cluster list. To run nodes on
 several machines, put them on a network you trust or inside a tunnel
-(WireGuard, an SSH forward), and bind the ports to that. Nothing here is
-released; Blood is pre-alpha.
+(WireGuard, an SSH forward), and bind the ports to that. Pact is experimental and
+Blood is pre-alpha.
 
 ## Building
 
@@ -20,7 +20,7 @@ root:
 blood build pact.pactd.main    -o bin/pactd
 blood build pact.pactctl.main  -o bin/pactctl
 blood build pact.pactload.main -o bin/pactload    # only for load tests
-bin/pactd --version                               # pactd 0.1.0
+bin/pactd --version                               # pactd 0.2.0
 ```
 
 Every member of a cluster must run the same build: the store's limits and
