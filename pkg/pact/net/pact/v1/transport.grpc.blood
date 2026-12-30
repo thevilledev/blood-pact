@@ -95,7 +95,7 @@ pub fn RaftTransportClient.new(move channel: grpc.Channel) -> RaftTransportClien
     RaftTransportClient { channel }
 }
 
-pub fn RaftTransportClient.close(move c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn RaftTransportClient.close(move c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.close(move c.channel)
 }
 
@@ -108,31 +108,31 @@ pub struct RaftTransportStreamCall {
     priv rx: grpc.CallReceiver
 }
 
-pub fn RaftTransportClient.stream(mut c: RaftTransportClient) -> RaftTransportStreamCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportClient.stream(mut c: RaftTransportClient) -> RaftTransportStreamCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     RaftTransportClient.stream_with(mut c, move opts)?
 }
 
-pub fn RaftTransportClient.stream_with(mut c: RaftTransportClient, move opts: grpc.CallOptions) -> RaftTransportStreamCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportClient.stream_with(mut c: RaftTransportClient, move opts: grpc.CallOptions) -> RaftTransportStreamCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let (tx, rx) = grpc.Channel.client_stream(mut c.channel, RAFT_TRANSPORT_STREAM.path, move opts)?
     RaftTransportStreamCall { tx, rx }
 }
 
-pub fn RaftTransportStreamCall.send(mut call: RaftTransportStreamCall, mut c: RaftTransportClient, msg: Envelope) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportStreamCall.send(mut call: RaftTransportStreamCall, mut c: RaftTransportClient, msg: Envelope) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = Envelope.encode(msg)
     grpc.Channel.send(mut c.channel, call.tx, wire.view_of())?
 }
 
-pub fn RaftTransportStreamCall.finish(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportStreamCall.finish(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.Channel.half_close(mut c.channel, call.tx)?
 }
 
-pub fn RaftTransportStreamCall.recv(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) -> StreamAck needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportStreamCall.recv(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) -> StreamAck needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<StreamAck> = RaftTransportStreamCall.recv_reply(mut call, mut c)?
     reply.value
 }
 
-pub fn RaftTransportStreamCall.recv_reply(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) -> grpc.TypedUnary<StreamAck> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportStreamCall.recv_reply(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) -> grpc.TypedUnary<StreamAck> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.internal.typed_recv_one(mut c.channel, call.rx,
         |data: [u8], max_bytes: u64| -> std.Result<StreamAck, grpc.Status> {
             try {
@@ -159,11 +159,11 @@ pub fn RaftTransportStreamCall.trailers(call: RaftTransportStreamCall, c: RaftTr
     grpc.Channel.trailers(c.channel, call.rx)
 }
 
-pub fn RaftTransportStreamCall.cancel(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn RaftTransportStreamCall.cancel(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.cancel(mut c.channel, call.rx)
 }
 
-pub fn RaftTransportStreamCall.close(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn RaftTransportStreamCall.close(mut call: RaftTransportStreamCall, mut c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.release(mut c.channel, call.rx)
 }
 
@@ -172,31 +172,31 @@ pub struct RaftTransportSnapshotCall {
     priv rx: grpc.CallReceiver
 }
 
-pub fn RaftTransportClient.snapshot(mut c: RaftTransportClient) -> RaftTransportSnapshotCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportClient.snapshot(mut c: RaftTransportClient) -> RaftTransportSnapshotCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     RaftTransportClient.snapshot_with(mut c, move opts)?
 }
 
-pub fn RaftTransportClient.snapshot_with(mut c: RaftTransportClient, move opts: grpc.CallOptions) -> RaftTransportSnapshotCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportClient.snapshot_with(mut c: RaftTransportClient, move opts: grpc.CallOptions) -> RaftTransportSnapshotCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let (tx, rx) = grpc.Channel.client_stream(mut c.channel, RAFT_TRANSPORT_SNAPSHOT.path, move opts)?
     RaftTransportSnapshotCall { tx, rx }
 }
 
-pub fn RaftTransportSnapshotCall.send(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient, msg: SnapshotChunk) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportSnapshotCall.send(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient, msg: SnapshotChunk) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = SnapshotChunk.encode(msg)
     grpc.Channel.send(mut c.channel, call.tx, wire.view_of())?
 }
 
-pub fn RaftTransportSnapshotCall.finish(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportSnapshotCall.finish(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.Channel.half_close(mut c.channel, call.tx)?
 }
 
-pub fn RaftTransportSnapshotCall.recv(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) -> SnapshotAck needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportSnapshotCall.recv(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) -> SnapshotAck needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<SnapshotAck> = RaftTransportSnapshotCall.recv_reply(mut call, mut c)?
     reply.value
 }
 
-pub fn RaftTransportSnapshotCall.recv_reply(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) -> grpc.TypedUnary<SnapshotAck> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportSnapshotCall.recv_reply(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) -> grpc.TypedUnary<SnapshotAck> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.internal.typed_recv_one(mut c.channel, call.rx,
         |data: [u8], max_bytes: u64| -> std.Result<SnapshotAck, grpc.Status> {
             try {
@@ -223,30 +223,30 @@ pub fn RaftTransportSnapshotCall.trailers(call: RaftTransportSnapshotCall, c: Ra
     grpc.Channel.trailers(c.channel, call.rx)
 }
 
-pub fn RaftTransportSnapshotCall.cancel(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn RaftTransportSnapshotCall.cancel(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.cancel(mut c.channel, call.rx)
 }
 
-pub fn RaftTransportSnapshotCall.close(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn RaftTransportSnapshotCall.close(mut call: RaftTransportSnapshotCall, mut c: RaftTransportClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.release(mut c.channel, call.rx)
 }
 
-pub fn RaftTransportClient.probe(mut c: RaftTransportClient, req: ProbeRequest) -> ProbeResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportClient.probe(mut c: RaftTransportClient, req: ProbeRequest) -> ProbeResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     RaftTransportClient.probe_with(mut c, req, move opts)?
 }
 
-pub fn RaftTransportClient.probe_with(mut c: RaftTransportClient, req: ProbeRequest, move opts: grpc.CallOptions) -> ProbeResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportClient.probe_with(mut c: RaftTransportClient, req: ProbeRequest, move opts: grpc.CallOptions) -> ProbeResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<ProbeResponse> = RaftTransportClient.probe_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn RaftTransportClient.probe_reply(mut c: RaftTransportClient, req: ProbeRequest) -> grpc.TypedUnary<ProbeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportClient.probe_reply(mut c: RaftTransportClient, req: ProbeRequest) -> grpc.TypedUnary<ProbeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     RaftTransportClient.probe_reply_with(mut c, req, move opts)?
 }
 
-pub fn RaftTransportClient.probe_reply_with(mut c: RaftTransportClient, req: ProbeRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<ProbeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn RaftTransportClient.probe_reply_with(mut c: RaftTransportClient, req: ProbeRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<ProbeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = ProbeRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, RAFT_TRANSPORT_PROBE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<ProbeResponse, grpc.Status> {

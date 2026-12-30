@@ -540,7 +540,7 @@ fn describe(e: Error) -> str {
 /// The whole life of a node on the network transport, as a task: says how
 /// it ended.
 fn node_task(dir: str, config: Config, start: Start, listener: pact.net.Listener, port: Port) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls } {
     match (try serve(dir, config, start, Ledger {}, listener, port)) {
         .Ok(.Stopped) => "stopped",
         .Ok(.Failed(_)) => "failed",

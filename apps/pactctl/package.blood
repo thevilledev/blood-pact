@@ -9,5 +9,7 @@ Package {
     deps: [
         Dep { name: "pact.net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "pact.kv", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

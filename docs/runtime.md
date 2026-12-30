@@ -598,8 +598,8 @@ story:
    once, an unacknowledged one at most once; node 4 installed a snapshot and
    knows four members and three peers.
 7. All four are stopped. Every `serve` returns `Stopped`, nothing listens on
-   the four ports, and the process has as many open file descriptors as
-   before the test. A fifth node's whole life afterwards does not raise the
+   the four ports, and the [descriptor count](net.md) returns to its
+   previous value after excluding the pool's wake handles. A fifth node's whole life afterwards does not raise the
    number of threads (the pool's workers stay; see above).
 
 One run: 500 acknowledged, none open, 507 attempts, 5 redirects, 170 synced

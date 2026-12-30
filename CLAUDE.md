@@ -8,12 +8,12 @@ for test commands and `docs/design.md` for design decisions.
 Blood is a pre-alpha language you have probably not seen. Read its skill before
 writing any `.blood`:
 
-- `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md`, then
+- `~/.blood/toolchains/v0.0.28/share/skill/SKILL.md`, then
   `references/language.md` and `references/traps.md` beside it.
 - `blood guide list` for topic guides; `blood map --sig 'pact.*'` for
   signatures; `blood show --docs NAME` for one definition.
 
-The workspace pins toolchain `0.0.25`. Do not bump it as a side effect.
+The workspace pins toolchain `0.0.28`. Do not bump it as a side effect.
 
 ## Commands
 

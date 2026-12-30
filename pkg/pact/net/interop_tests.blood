@@ -53,7 +53,7 @@ priv fn interop_received(events: Vec<Event>, mut log: Vec<str>) -> bool {
 /// A transport with a wrong idea of the Go node (`cluster`, or the id
 /// `peer` for the node at `address`) tries to reach it. Its last error.
 priv fn interop_refused(cluster: u64, peer: u64, address: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { ConfigError } {
     let w = GrpcTransport.new(Config.new(cluster, 1))?
     defer w.close()
@@ -73,7 +73,7 @@ priv fn interop_refused(cluster: u64, peer: u64, address: str) -> str
 }
 
 priv fn interop_run(own: str, go: str) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { ConfigError } {
     let a = GrpcTransport.new(Config.new(INTEROP_CLUSTER, 1))?
     defer a.close()
@@ -126,7 +126,7 @@ priv fn interop_run(own: str, go: str) -> Vec<str>
 /// if this test did not write the file that says it exchanged everything.
 @timeout(ms: 300000)
 test "interop: this transport and grpc-go exchange a probe, heartbeats, an append at the size limit and a snapshot; grpc-go refuses a wrong cluster and a wrong node" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled, std.tasks.Tasks = std.tasks.PoolTasks } {
         // The bytes both sides send as snapshot data: the Go program has
         // the same formula.
         assert interop_pattern(4, 1) == [1u8, 132, 7, 138] && interop_pattern(257, 1)[256] == 8

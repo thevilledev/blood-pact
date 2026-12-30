@@ -77,7 +77,7 @@ priv fn told(log: Vec<str>) -> str {
 /// then stops them. Answers what the script found wrong, plus a line if a
 /// socket was left open.
 priv fn sim_two(seed: u64, tune: (mut Config) -> (), script: (GrpcTransport, GrpcTransport) -> Vec<str>) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl, tls.Tls }
     fails { ConfigError } {
     let ca = sim_config(1, seed)
     let cb = sim_config(2, seed)
@@ -111,7 +111,7 @@ priv fn sim_two(seed: u64, tune: (mut Config) -> (), script: (GrpcTransport, Grp
 
 /// Like [[sim_two]] with a third node, 3; all three know each other.
 priv fn sim_three(seed: u64, tune: (mut Config) -> (), script: (GrpcTransport, GrpcTransport, GrpcTransport) -> Vec<str>) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.NetCtrl, tls.Tls }
     fails { ConfigError } {
     let ca = sim_config(1, seed)
     let cb = sim_config(2, seed)
@@ -177,7 +177,7 @@ priv fn has_received(events: Vec<Event>, n: u64) -> bool {
 /// A connection to node `id` made by the test itself, to say things a
 /// transport never would.
 priv fn raw_channel(id: u64) -> grpc.Channel
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
     let cfg = grpc.ChannelConfig.cleartext("127.0.0.1", sim_port(id))?
         .with_private_ips()
         .with_connect_timeout_ms(200)
@@ -190,7 +190,7 @@ priv fn status_line(st: grpc.Status) -> str { "${st.code}: ${st.message}" }
 /// Sends `envelopes` to node `id` on one stream and answers what came back:
 /// `accepted/rejected/dropped`, or the status that ended the stream.
 priv fn raw_stream(id: u64, envelopes: Vec<pact.v1.Envelope>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let ch = match (try raw_channel(id)) {
         .Ok(c) => c,
         .Err(st) => return status_line(st),
@@ -218,7 +218,7 @@ priv fn raw_stream(id: u64, envelopes: Vec<pact.v1.Envelope>) -> str
 
 /// Sends one probe to node `id` and answers `ok <id>` or the status.
 priv fn raw_probe(id: u64, req: pact.v1.ProbeRequest) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let ch = match (try raw_channel(id)) {
         .Ok(c) => c,
         .Err(st) => return status_line(st),
@@ -237,7 +237,7 @@ priv fn raw_probe(id: u64, req: pact.v1.ProbeRequest) -> str
 /// Sends `chunks` to node `id` on one snapshot call and answers the bytes the
 /// receiver acknowledged, or the status.
 priv fn raw_snapshot(id: u64, chunks: Vec<pact.v1.SnapshotChunk>, finish: bool) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let ch = match (try raw_channel(id)) {
         .Ok(c) => c,
         .Err(st) => return status_line(st),
@@ -265,7 +265,7 @@ priv fn raw_snapshot(id: u64, chunks: Vec<pact.v1.SnapshotChunk>, finish: bool) 
 }
 
 test "sim: two endpoints exchange messages both ways, in order" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { a, b =>
             let log: Vec<str> = []
             let n: u64 = 20
@@ -298,7 +298,7 @@ test "sim: two endpoints exchange messages both ways, in order" (seed: u64) {
 }
 
 test "sim: three endpoints exchange messages every way, each stream in order" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_three(seed, { mut _c => () }) { a, b, c =>
             let log: Vec<str> = []
             let n: u64 = 8
@@ -331,7 +331,7 @@ test "sim: three endpoints exchange messages every way, each stream in order" (s
 }
 
 test "sim: a partition loses messages, is reported once, and heals onto a new connection" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { a, b =>
             let log: Vec<str> = []
             let at_a: Vec<Event> = []
@@ -381,7 +381,7 @@ test "sim: a partition loses messages, is reported once, and heals onto a new co
 }
 
 test "sim: a connection reset is reported and the next messages use a new connection" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { a, b =>
             let log: Vec<str> = []
             let at_a: Vec<Event> = []
@@ -411,7 +411,7 @@ test "sim: a connection reset is reported and the next messages use a new connec
 }
 
 test "sim: added delay slows delivery and keeps the order" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { a, b =>
             let log: Vec<str> = []
             let at_b: Vec<Event> = []
@@ -443,7 +443,7 @@ test "sim: added delay slows delivery and keeps the order" (seed: u64) {
 
 /// Starts node 2 late, sends it five messages from node 1 and stops it again.
 priv fn sim_late_start(a: GrpcTransport, b: GrpcTransport, mut log: Vec<str>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.ClockCtrl } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sim.ClockCtrl, tls.Tls } {
     let lb = match (try listen(sim_address(2))) {
         .Ok(l) => l,
         .Err(_) => {
@@ -471,7 +471,7 @@ priv fn sim_late_start(a: GrpcTransport, b: GrpcTransport, mut log: Vec<str>)
 }
 
 test "sim: a peer that is down when first dialled is reached once it comes up" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let a = GrpcTransport.new(sim_config(1, seed))?
         defer a.close()
         let b = GrpcTransport.new(sim_config(2, seed))?
@@ -505,7 +505,7 @@ test "sim: a peer that is down when first dialled is reached once it comes up" (
 }
 
 test "sim: a snapshot travels in chunks while ordinary messages keep flowing" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut c =>
             c.snapshot_chunk_bytes = 8_192
             c.stream_max_bytes = 32_768
@@ -551,7 +551,7 @@ test "sim: a snapshot travels in chunks while ordinary messages keep flowing" (s
 }
 
 test "sim: a snapshot cut off by a partition is reported failed, and the retry succeeds" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut c =>
             c.snapshot_chunk_bytes = 4_096
             c.stream_max_bytes = 8_192
@@ -597,7 +597,7 @@ test "sim: a snapshot cut off by a partition is reported failed, and the retry s
 }
 
 test "sim: a full queue drops the newest, counts it and stays bounded" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut c =>
             c.queue_capacity = 8
             c.queue_max_bytes = 4_000
@@ -643,7 +643,7 @@ test "sim: a full queue drops the newest, counts it and stays bounded" (seed: u6
 }
 
 test "sim: a full inbox drops what arrives and says so in the stream's answer" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut c => c.inbox_capacity = 4 }) { _a, b =>
             let log: Vec<str> = []
             let envelopes: Vec<pact.v1.Envelope> = [seal(SIM_CLUSTER, beat(1, 2, 100 + i)) for i in 0..10]
@@ -663,7 +663,7 @@ test "sim: a full inbox drops what arrives and says so in the stream's answer" (
 }
 
 test "sim: envelopes for another cluster or another node end the stream and are counted" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut _c => () }) { _a, b =>
             let log: Vec<str> = []
             let good = seal(SIM_CLUSTER, beat(1, 2, 100))
@@ -696,7 +696,7 @@ test "sim: envelopes for another cluster or another node end the stream and are 
 }
 
 test "sim: a transport refuses to talk to a node of another cluster or with another id" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         // Node 2 believes it is in another cluster; node 1 also thinks node 3
         // lives at node 2's address.
         let a = GrpcTransport.new(sim_config(1, seed))?
@@ -742,7 +742,7 @@ test "sim: a transport refuses to talk to a node of another cluster or with anot
 }
 
 test "sim: malformed and oversized payloads are refused one by one and the stream goes on" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut c =>
             c.max_message_bytes = 2_000
             c.snapshot_chunk_bytes = 1_000
@@ -780,7 +780,7 @@ test "sim: malformed and oversized payloads are refused one by one and the strea
 }
 
 test "sim: a snapshot with a bad checksum, a gap or a missing end is refused" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut c => c.max_snapshot_bytes = 50_000 }) { a, b =>
             let log: Vec<str> = []
             let data: Vec<u8> = snapshot_bytes(10_000, seed)
@@ -830,7 +830,7 @@ test "sim: a snapshot with a bad checksum, a gap or a missing end is refused" (s
 
 /// Sends one probe to node `id` that says the sender listens at `address`.
 priv fn raw_probe_from(id: u64, req: pact.v1.ProbeRequest, address: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let asked = pact.v1.ProbeRequest { cluster_id: req.cluster_id, r#from: req.r#from, to: req.to, from_address: address.clone() }
     let ch = match (try raw_channel(id)) {
         .Ok(c) => c,
@@ -854,7 +854,7 @@ priv fn introductions(events: Vec<Event>) -> Vec<str> {
 }
 
 test "sim: a node that is not in the peer table says who it is and where it listens, and can then be answered" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_three(seed, { mut _c => () }) { a, b, c =>
             let log: Vec<str> = []
             // Node 3 knows nobody. Node 1 tells its address; node 2 does not.
@@ -908,7 +908,7 @@ test "sim: a node that is not in the peer table says who it is and where it list
 }
 
 test "sim: peers are added, removed and re-addressed while running" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         // Node 2 exists twice: at its first address, and where it "moves" to.
         let a = GrpcTransport.new(sim_config(1, seed))?
         defer a.close()
@@ -986,7 +986,7 @@ test "sim: peers are added, removed and re-addressed while running" (seed: u64) 
 }
 
 test "sim: a quiet link is no outage: its stream is renewed, and an idle connection is closed and reopened" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(seed, { mut c => c.idle_close_ms = 1_500 }) { a, b =>
             let log: Vec<str> = []
             let at_a: Vec<Event> = []
@@ -1032,7 +1032,7 @@ test "sim: a quiet link is no outage: its stream is renewed, and an idle connect
 priv fn ksteps(since: u64) -> u64 { (std.perf.steps() - since) / 1_000 }
 
 test "sim: cost: VM steps for a dial, a message, a stream renewal, a snapshot and an idle second" {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CoopEnv, std.sim.SimRandom, http.LiteralLookup, tls.Disabled } {
         let wrong: Vec<str> = sim_two(1, { mut c =>
             c.snapshot_chunk_bytes = 8_192
             c.stream_max_bytes = 32_768

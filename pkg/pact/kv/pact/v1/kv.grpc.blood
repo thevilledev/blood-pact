@@ -437,7 +437,7 @@ pub fn KVClient.new(move channel: grpc.Channel) -> KVClient {
     KVClient { channel }
 }
 
-pub fn KVClient.close(move c: KVClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn KVClient.close(move c: KVClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.close(move c.channel)
 }
 
@@ -445,22 +445,22 @@ pub fn KVClient.into_channel(move c: KVClient) -> grpc.Channel {
     c.channel
 }
 
-pub fn KVClient.open_session(mut c: KVClient, req: OpenSessionRequest) -> OpenSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.open_session(mut c: KVClient, req: OpenSessionRequest) -> OpenSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.open_session_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.open_session_with(mut c: KVClient, req: OpenSessionRequest, move opts: grpc.CallOptions) -> OpenSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.open_session_with(mut c: KVClient, req: OpenSessionRequest, move opts: grpc.CallOptions) -> OpenSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<OpenSessionResponse> = KVClient.open_session_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.open_session_reply(mut c: KVClient, req: OpenSessionRequest) -> grpc.TypedUnary<OpenSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.open_session_reply(mut c: KVClient, req: OpenSessionRequest) -> grpc.TypedUnary<OpenSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.open_session_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.open_session_reply_with(mut c: KVClient, req: OpenSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<OpenSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.open_session_reply_with(mut c: KVClient, req: OpenSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<OpenSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = OpenSessionRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_OPEN_SESSION.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<OpenSessionResponse, grpc.Status> {
@@ -472,22 +472,22 @@ pub fn KVClient.open_session_reply_with(mut c: KVClient, req: OpenSessionRequest
     )?
 }
 
-pub fn KVClient.close_session(mut c: KVClient, req: CloseSessionRequest) -> CloseSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.close_session(mut c: KVClient, req: CloseSessionRequest) -> CloseSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.close_session_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.close_session_with(mut c: KVClient, req: CloseSessionRequest, move opts: grpc.CallOptions) -> CloseSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.close_session_with(mut c: KVClient, req: CloseSessionRequest, move opts: grpc.CallOptions) -> CloseSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<CloseSessionResponse> = KVClient.close_session_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.close_session_reply(mut c: KVClient, req: CloseSessionRequest) -> grpc.TypedUnary<CloseSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.close_session_reply(mut c: KVClient, req: CloseSessionRequest) -> grpc.TypedUnary<CloseSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.close_session_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.close_session_reply_with(mut c: KVClient, req: CloseSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<CloseSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.close_session_reply_with(mut c: KVClient, req: CloseSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<CloseSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = CloseSessionRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_CLOSE_SESSION.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<CloseSessionResponse, grpc.Status> {
@@ -499,22 +499,22 @@ pub fn KVClient.close_session_reply_with(mut c: KVClient, req: CloseSessionReque
     )?
 }
 
-pub fn KVClient.get(mut c: KVClient, req: GetRequest) -> GetResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.get(mut c: KVClient, req: GetRequest) -> GetResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.get_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.get_with(mut c: KVClient, req: GetRequest, move opts: grpc.CallOptions) -> GetResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.get_with(mut c: KVClient, req: GetRequest, move opts: grpc.CallOptions) -> GetResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<GetResponse> = KVClient.get_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.get_reply(mut c: KVClient, req: GetRequest) -> grpc.TypedUnary<GetResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.get_reply(mut c: KVClient, req: GetRequest) -> grpc.TypedUnary<GetResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.get_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.get_reply_with(mut c: KVClient, req: GetRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<GetResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.get_reply_with(mut c: KVClient, req: GetRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<GetResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = GetRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_GET.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<GetResponse, grpc.Status> {
@@ -526,22 +526,22 @@ pub fn KVClient.get_reply_with(mut c: KVClient, req: GetRequest, move opts: grpc
     )?
 }
 
-pub fn KVClient.put(mut c: KVClient, req: PutRequest) -> PutResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.put(mut c: KVClient, req: PutRequest) -> PutResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.put_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.put_with(mut c: KVClient, req: PutRequest, move opts: grpc.CallOptions) -> PutResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.put_with(mut c: KVClient, req: PutRequest, move opts: grpc.CallOptions) -> PutResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<PutResponse> = KVClient.put_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.put_reply(mut c: KVClient, req: PutRequest) -> grpc.TypedUnary<PutResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.put_reply(mut c: KVClient, req: PutRequest) -> grpc.TypedUnary<PutResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.put_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.put_reply_with(mut c: KVClient, req: PutRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<PutResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.put_reply_with(mut c: KVClient, req: PutRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<PutResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = PutRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_PUT.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<PutResponse, grpc.Status> {
@@ -553,22 +553,22 @@ pub fn KVClient.put_reply_with(mut c: KVClient, req: PutRequest, move opts: grpc
     )?
 }
 
-pub fn KVClient.delete(mut c: KVClient, req: DeleteRequest) -> DeleteResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.delete(mut c: KVClient, req: DeleteRequest) -> DeleteResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.delete_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.delete_with(mut c: KVClient, req: DeleteRequest, move opts: grpc.CallOptions) -> DeleteResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.delete_with(mut c: KVClient, req: DeleteRequest, move opts: grpc.CallOptions) -> DeleteResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<DeleteResponse> = KVClient.delete_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.delete_reply(mut c: KVClient, req: DeleteRequest) -> grpc.TypedUnary<DeleteResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.delete_reply(mut c: KVClient, req: DeleteRequest) -> grpc.TypedUnary<DeleteResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.delete_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.delete_reply_with(mut c: KVClient, req: DeleteRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<DeleteResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.delete_reply_with(mut c: KVClient, req: DeleteRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<DeleteResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = DeleteRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_DELETE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<DeleteResponse, grpc.Status> {
@@ -580,22 +580,22 @@ pub fn KVClient.delete_reply_with(mut c: KVClient, req: DeleteRequest, move opts
     )?
 }
 
-pub fn KVClient.compare_and_swap(mut c: KVClient, req: CompareAndSwapRequest) -> CompareAndSwapResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.compare_and_swap(mut c: KVClient, req: CompareAndSwapRequest) -> CompareAndSwapResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.compare_and_swap_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.compare_and_swap_with(mut c: KVClient, req: CompareAndSwapRequest, move opts: grpc.CallOptions) -> CompareAndSwapResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.compare_and_swap_with(mut c: KVClient, req: CompareAndSwapRequest, move opts: grpc.CallOptions) -> CompareAndSwapResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<CompareAndSwapResponse> = KVClient.compare_and_swap_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.compare_and_swap_reply(mut c: KVClient, req: CompareAndSwapRequest) -> grpc.TypedUnary<CompareAndSwapResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.compare_and_swap_reply(mut c: KVClient, req: CompareAndSwapRequest) -> grpc.TypedUnary<CompareAndSwapResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.compare_and_swap_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.compare_and_swap_reply_with(mut c: KVClient, req: CompareAndSwapRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<CompareAndSwapResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.compare_and_swap_reply_with(mut c: KVClient, req: CompareAndSwapRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<CompareAndSwapResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = CompareAndSwapRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_COMPARE_AND_SWAP.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<CompareAndSwapResponse, grpc.Status> {
@@ -607,22 +607,22 @@ pub fn KVClient.compare_and_swap_reply_with(mut c: KVClient, req: CompareAndSwap
     )?
 }
 
-pub fn KVClient.range(mut c: KVClient, req: RangeRequest) -> RangeResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.range(mut c: KVClient, req: RangeRequest) -> RangeResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.range_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.range_with(mut c: KVClient, req: RangeRequest, move opts: grpc.CallOptions) -> RangeResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.range_with(mut c: KVClient, req: RangeRequest, move opts: grpc.CallOptions) -> RangeResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<RangeResponse> = KVClient.range_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.range_reply(mut c: KVClient, req: RangeRequest) -> grpc.TypedUnary<RangeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.range_reply(mut c: KVClient, req: RangeRequest) -> grpc.TypedUnary<RangeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.range_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.range_reply_with(mut c: KVClient, req: RangeRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<RangeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.range_reply_with(mut c: KVClient, req: RangeRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<RangeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = RangeRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_RANGE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<RangeResponse, grpc.Status> {
@@ -634,22 +634,22 @@ pub fn KVClient.range_reply_with(mut c: KVClient, req: RangeRequest, move opts: 
     )?
 }
 
-pub fn KVClient.status(mut c: KVClient, req: StatusRequest) -> StatusResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.status(mut c: KVClient, req: StatusRequest) -> StatusResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.status_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.status_with(mut c: KVClient, req: StatusRequest, move opts: grpc.CallOptions) -> StatusResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.status_with(mut c: KVClient, req: StatusRequest, move opts: grpc.CallOptions) -> StatusResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<StatusResponse> = KVClient.status_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.status_reply(mut c: KVClient, req: StatusRequest) -> grpc.TypedUnary<StatusResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.status_reply(mut c: KVClient, req: StatusRequest) -> grpc.TypedUnary<StatusResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.status_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.status_reply_with(mut c: KVClient, req: StatusRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<StatusResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.status_reply_with(mut c: KVClient, req: StatusRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<StatusResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = StatusRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_STATUS.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<StatusResponse, grpc.Status> {
@@ -661,22 +661,22 @@ pub fn KVClient.status_reply_with(mut c: KVClient, req: StatusRequest, move opts
     )?
 }
 
-pub fn KVClient.member_list(mut c: KVClient, req: MemberListRequest) -> MemberListResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_list(mut c: KVClient, req: MemberListRequest) -> MemberListResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.member_list_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.member_list_with(mut c: KVClient, req: MemberListRequest, move opts: grpc.CallOptions) -> MemberListResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_list_with(mut c: KVClient, req: MemberListRequest, move opts: grpc.CallOptions) -> MemberListResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<MemberListResponse> = KVClient.member_list_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.member_list_reply(mut c: KVClient, req: MemberListRequest) -> grpc.TypedUnary<MemberListResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_list_reply(mut c: KVClient, req: MemberListRequest) -> grpc.TypedUnary<MemberListResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.member_list_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.member_list_reply_with(mut c: KVClient, req: MemberListRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<MemberListResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_list_reply_with(mut c: KVClient, req: MemberListRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<MemberListResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = MemberListRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_MEMBER_LIST.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<MemberListResponse, grpc.Status> {
@@ -688,22 +688,22 @@ pub fn KVClient.member_list_reply_with(mut c: KVClient, req: MemberListRequest, 
     )?
 }
 
-pub fn KVClient.member_add(mut c: KVClient, req: MemberAddRequest) -> MemberAddResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_add(mut c: KVClient, req: MemberAddRequest) -> MemberAddResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.member_add_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.member_add_with(mut c: KVClient, req: MemberAddRequest, move opts: grpc.CallOptions) -> MemberAddResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_add_with(mut c: KVClient, req: MemberAddRequest, move opts: grpc.CallOptions) -> MemberAddResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<MemberAddResponse> = KVClient.member_add_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.member_add_reply(mut c: KVClient, req: MemberAddRequest) -> grpc.TypedUnary<MemberAddResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_add_reply(mut c: KVClient, req: MemberAddRequest) -> grpc.TypedUnary<MemberAddResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.member_add_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.member_add_reply_with(mut c: KVClient, req: MemberAddRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<MemberAddResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_add_reply_with(mut c: KVClient, req: MemberAddRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<MemberAddResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = MemberAddRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_MEMBER_ADD.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<MemberAddResponse, grpc.Status> {
@@ -715,22 +715,22 @@ pub fn KVClient.member_add_reply_with(mut c: KVClient, req: MemberAddRequest, mo
     )?
 }
 
-pub fn KVClient.member_promote(mut c: KVClient, req: MemberPromoteRequest) -> MemberPromoteResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_promote(mut c: KVClient, req: MemberPromoteRequest) -> MemberPromoteResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.member_promote_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.member_promote_with(mut c: KVClient, req: MemberPromoteRequest, move opts: grpc.CallOptions) -> MemberPromoteResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_promote_with(mut c: KVClient, req: MemberPromoteRequest, move opts: grpc.CallOptions) -> MemberPromoteResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<MemberPromoteResponse> = KVClient.member_promote_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.member_promote_reply(mut c: KVClient, req: MemberPromoteRequest) -> grpc.TypedUnary<MemberPromoteResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_promote_reply(mut c: KVClient, req: MemberPromoteRequest) -> grpc.TypedUnary<MemberPromoteResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.member_promote_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.member_promote_reply_with(mut c: KVClient, req: MemberPromoteRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<MemberPromoteResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_promote_reply_with(mut c: KVClient, req: MemberPromoteRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<MemberPromoteResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = MemberPromoteRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_MEMBER_PROMOTE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<MemberPromoteResponse, grpc.Status> {
@@ -742,22 +742,22 @@ pub fn KVClient.member_promote_reply_with(mut c: KVClient, req: MemberPromoteReq
     )?
 }
 
-pub fn KVClient.member_remove(mut c: KVClient, req: MemberRemoveRequest) -> MemberRemoveResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_remove(mut c: KVClient, req: MemberRemoveRequest) -> MemberRemoveResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.member_remove_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.member_remove_with(mut c: KVClient, req: MemberRemoveRequest, move opts: grpc.CallOptions) -> MemberRemoveResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_remove_with(mut c: KVClient, req: MemberRemoveRequest, move opts: grpc.CallOptions) -> MemberRemoveResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<MemberRemoveResponse> = KVClient.member_remove_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.member_remove_reply(mut c: KVClient, req: MemberRemoveRequest) -> grpc.TypedUnary<MemberRemoveResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_remove_reply(mut c: KVClient, req: MemberRemoveRequest) -> grpc.TypedUnary<MemberRemoveResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.member_remove_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.member_remove_reply_with(mut c: KVClient, req: MemberRemoveRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<MemberRemoveResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.member_remove_reply_with(mut c: KVClient, req: MemberRemoveRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<MemberRemoveResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = MemberRemoveRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_MEMBER_REMOVE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<MemberRemoveResponse, grpc.Status> {
@@ -769,22 +769,22 @@ pub fn KVClient.member_remove_reply_with(mut c: KVClient, req: MemberRemoveReque
     )?
 }
 
-pub fn KVClient.transfer_leadership(mut c: KVClient, req: TransferLeadershipRequest) -> TransferLeadershipResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.transfer_leadership(mut c: KVClient, req: TransferLeadershipRequest) -> TransferLeadershipResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.transfer_leadership_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.transfer_leadership_with(mut c: KVClient, req: TransferLeadershipRequest, move opts: grpc.CallOptions) -> TransferLeadershipResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.transfer_leadership_with(mut c: KVClient, req: TransferLeadershipRequest, move opts: grpc.CallOptions) -> TransferLeadershipResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<TransferLeadershipResponse> = KVClient.transfer_leadership_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.transfer_leadership_reply(mut c: KVClient, req: TransferLeadershipRequest) -> grpc.TypedUnary<TransferLeadershipResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.transfer_leadership_reply(mut c: KVClient, req: TransferLeadershipRequest) -> grpc.TypedUnary<TransferLeadershipResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.transfer_leadership_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.transfer_leadership_reply_with(mut c: KVClient, req: TransferLeadershipRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<TransferLeadershipResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.transfer_leadership_reply_with(mut c: KVClient, req: TransferLeadershipRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<TransferLeadershipResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = TransferLeadershipRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_TRANSFER_LEADERSHIP.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<TransferLeadershipResponse, grpc.Status> {
@@ -796,22 +796,22 @@ pub fn KVClient.transfer_leadership_reply_with(mut c: KVClient, req: TransferLea
     )?
 }
 
-pub fn KVClient.snapshot(mut c: KVClient, req: SnapshotRequest) -> SnapshotResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.snapshot(mut c: KVClient, req: SnapshotRequest) -> SnapshotResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.snapshot_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.snapshot_with(mut c: KVClient, req: SnapshotRequest, move opts: grpc.CallOptions) -> SnapshotResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.snapshot_with(mut c: KVClient, req: SnapshotRequest, move opts: grpc.CallOptions) -> SnapshotResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<SnapshotResponse> = KVClient.snapshot_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn KVClient.snapshot_reply(mut c: KVClient, req: SnapshotRequest) -> grpc.TypedUnary<SnapshotResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.snapshot_reply(mut c: KVClient, req: SnapshotRequest) -> grpc.TypedUnary<SnapshotResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     KVClient.snapshot_reply_with(mut c, req, move opts)?
 }
 
-pub fn KVClient.snapshot_reply_with(mut c: KVClient, req: SnapshotRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<SnapshotResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn KVClient.snapshot_reply_with(mut c: KVClient, req: SnapshotRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<SnapshotResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = SnapshotRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, KV_SNAPSHOT.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<SnapshotResponse, grpc.Status> {

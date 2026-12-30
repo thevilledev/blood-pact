@@ -252,14 +252,14 @@ priv fn api_limits(l: Limits) -> grpc.EnvelopeLimits {
 /// Serves one accepted connection until the client closes it, it has been
 /// idle for too long, or the server stops.
 priv fn serve_connection(a: view Api, port: view pact.runtime.Port, handoff: std.sync.Channel<std.os.Fd>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let beat = Beat { now: std.sync.Atomic.new(std.sys.Clock.now()), activity: std.sync.Atomic.new(0u64) }
     serve_socket(a, port, beat, handoff)
     a.closed_one()
 }
 
 priv fn serve_socket(a: view Api, port: view pact.runtime.Port, beat: view Beat, handoff: std.sync.Channel<std.os.Fd>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Some(peer) = (try handoff.recv()).ok() else { return }
     let .Some(socket) = (try http.H2Socket.accept(move peer, http.H2Config.streaming())).ok() else { return }
     let service = Service { api: a, port, beat }
@@ -308,7 +308,7 @@ priv fn listener_poller(listener: ApiListener) -> std.sys.Poller needs { std.sys
 /// returns once every connection has closed. The listener stays the
 /// caller's: close it after this has returned.
 pub fn Api.serve(a: Api, listener: ApiListener, port: pact.runtime.Port)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     let _ = try std.sys.Net.set_nonblocking(listener.fd, true)
     let poller: Option<std.sys.Poller> = (try listener_poller(listener)).ok()
     let handoff = std.sync.Channel.unbounded<std.os.Fd>()

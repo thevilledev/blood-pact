@@ -1176,7 +1176,7 @@ priv fn abandon(port: Port) {
 /// transport and closes the store. The listener and the port stay the
 /// caller's: close both after this has returned.
 pub fn serve<M: pact.node.StateMachine + Query>(dir: str, config: Config, start: Start, move app: M, listener: pact.net.Listener, port: Port) -> Exit
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { Error } {
     let cfg: Config = config.clone()
     cfg.pumped = true

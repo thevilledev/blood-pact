@@ -211,7 +211,7 @@ fn status_in(s: pact.v1.StatusResponse) -> Reply {
 /// Sends `call` on an open connection and waits for the response, at most
 /// `timeout_ms`.
 fn send_call(mut c: pact.v1.KVClient, call: Call, timeout_ms: u64) -> Reply
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let o: grpc.CallOptions = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
     match call {
         .OpenSession => {

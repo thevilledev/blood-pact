@@ -13,5 +13,6 @@ Package {
         Dep { name: "pact.store", caps: [.Fs] }
         Dep { name: "pact.node", caps: [.Fs] }
         Dep { name: "verify", source: .Blood }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
     ]
 }

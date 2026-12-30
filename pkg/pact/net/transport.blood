@@ -364,7 +364,7 @@ impl Transport for GrpcTransport {
 /// every connection is closed. Call it once, on a task of its own; the
 /// listener stays the caller's, to close after `run` has returned.
 pub fn GrpcTransport.run(t: GrpcTransport, listener: Listener)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls } {
     scope {
         let acceptor = fork { accept_loop(t, listener) }
         let senders: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -455,7 +455,7 @@ priv fn GrpcTransport.took(t: GrpcTransport, slot: u64, it: Outgoing) -> PeerVie
 /// The request says where this node listens (`Transport.advertise`): the
 /// peer may have no address for it.
 priv fn GrpcTransport.probe(t: GrpcTransport, mut link: Link)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let own: str = t.core.with { mut c => c.advertise.clone() }
     let req = pact.v1.ProbeRequest { cluster_id: t.cfg.cluster_id, r#from: t.cfg.id, to: link.peer, from_address: own }
     let opts = grpc.CallOptions.default().with_timeout_ms(t.cfg.call_timeout_ms)
@@ -476,7 +476,7 @@ priv fn GrpcTransport.probe(t: GrpcTransport, mut link: Link)
 
 /// Opens a connection to the peer and checks who answers.
 priv fn GrpcTransport.dial(t: GrpcTransport, peer: PeerView) -> Link
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
     let cfg = grpc.ChannelConfig.cleartext(peer.host, peer.port)?
         .with_private_ips()
         .with_connect_timeout_ms(t.cfg.connect_timeout_ms)
@@ -495,14 +495,14 @@ priv fn GrpcTransport.dial(t: GrpcTransport, peer: PeerView) -> Link
 }
 
 /// Closes a connection at once. What was already written still arrives.
-priv fn hang_up(move link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn hang_up(move link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Link { ch, .. } = move link
     grpc.Channel.close(move ch)
 }
 
 /// Reads the single answer of a call whose request side has been closed.
 priv fn read_answer(mut ch: grpc.Channel, rx: grpc.CallReceiver) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let first: Option<Vec<u8>> = grpc.Channel.recv(mut ch, rx)?
     let .Some(payload) = move first else { fail grpc.Status.internal("call ended without an answer") }
     let second: Option<Vec<u8>> = grpc.Channel.recv(mut ch, rx)?
@@ -513,7 +513,7 @@ priv fn read_answer(mut ch: grpc.Channel, rx: grpc.CallReceiver) -> Vec<u8>
 
 /// Ends the open message stream in order and reads the peer's count.
 priv fn GrpcTransport.close_stream(t: GrpcTransport, mut link: Link)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let .Some(h) = link.stream else { return }
     link.stream = .None
     grpc.Channel.half_close(mut link.ch, h.tx)?
@@ -536,14 +536,14 @@ priv fn GrpcTransport.close_stream(t: GrpcTransport, mut link: Link)
 /// probe. Called before the unread backlog can grow past what HTTP/2 allows,
 /// and it doubles as the check that the peer is still there.
 priv fn GrpcTransport.settle(t: GrpcTransport, mut link: Link)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     if link.stream is .Some(_) { t.close_stream(mut link)? } else { t.probe(mut link)? }
 }
 
 /// Writes one ordinary message to the peer's stream, opening or renewing the
 /// stream first when that is due.
 priv fn GrpcTransport.send_message(t: GrpcTransport, mut link: Link, it: Outgoing)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let max_age: u64 = t.cfg.stream_max_age_ms * NS_PER_MS
     let env = seal_encoded(t.cfg.cluster_id, it.from, it.to, it.wire.clone())
     let bytes: Vec<u8> = env.encode()
@@ -576,7 +576,7 @@ priv fn GrpcTransport.send_message(t: GrpcTransport, mut link: Link, it: Outgoin
 /// heartbeats keep flowing. Fails when the peer has changed or the transport
 /// is stopping, which ends the snapshot.
 priv fn GrpcTransport.drain_during_snapshot(t: GrpcTransport, slot: u64, mut link: Link)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     loop {
         if t.stopping() { fail grpc.Status.cancelled("stopping") }
         let next: Option<Outgoing> = match move t.queues[slot].try_recv() {
@@ -604,7 +604,7 @@ priv fn GrpcTransport.drain_during_snapshot(t: GrpcTransport, slot: u64, mut lin
 /// Sends one snapshot on a call of its own: the message first, then the data
 /// in pieces, with ordinary messages in between.
 priv fn GrpcTransport.send_snapshot(t: GrpcTransport, slot: u64, mut link: Link, it: Outgoing)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let total: u64 = it.data.len()
     let chunk: u64 = t.cfg.snapshot_chunk_bytes
     let crc: u32 = std.hash.crc32c(it.data.view_of())
@@ -668,7 +668,7 @@ priv fn GrpcTransport.outage(t: GrpcTransport, mut s: Sender, peer: u64, what: s
 
 /// Handles one queued item. Takes the link and gives back the link to keep.
 priv fn GrpcTransport.handle(t: GrpcTransport, mut s: Sender, move link: Option<Link>, move it: Outgoing) -> Option<Link>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let item = move it
     let peer: PeerView = t.took(s.slot, item)
     let cur: Option<Link> = move link
@@ -733,7 +733,7 @@ priv fn GrpcTransport.handle(t: GrpcTransport, mut s: Sender, move link: Option<
 /// What a sending task does when it wakes with nothing to send: ends a stream
 /// that is old enough, and closes a connection that has been idle for long.
 priv fn GrpcTransport.upkeep(t: GrpcTransport, mut s: Sender, move link: Option<Link>) -> Option<Link>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Some(l) = move link else { return .None }
     let live = move l
     let now: u64 = std.sys.Clock.now()
@@ -773,7 +773,7 @@ priv fn GrpcTransport.nap(t: GrpcTransport, link: Option<Link>) -> u64 needs { s
 /// keeping one connection that it opens when first needed and reopens after a
 /// failure. Ends when the transport stops.
 priv fn GrpcTransport.sender_loop(t: GrpcTransport, slot: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let s = Sender { slot, jitter: Jitter.for_link(t.cfg.seed, t.cfg.id, slot) }
     let queue: view std.sync.Channel<Outgoing> = t.queues[slot]
     let link: Option<Link> = .None

@@ -312,18 +312,7 @@ pub fn ProbeResponse.merge_reader(move msg: ProbeResponse, mut r: proto.Reader, 
 
 pub const RAFT_TRANSPORT_SERVICE: str = "pact.v1.RaftTransport"
 
-pub struct RaftTransportMethodDesc {
-    pub name: str,
-    pub path: str,
-    pub input_proto: str,
-    pub output_proto: str,
-    pub input_blood: str,
-    pub output_blood: str,
-    pub client_streaming: bool,
-    pub server_streaming: bool,
-}
-
-pub const RAFT_TRANSPORT_STREAM: RaftTransportMethodDesc = RaftTransportMethodDesc {
+pub const RAFT_TRANSPORT_STREAM: proto.MethodDesc = proto.MethodDesc {
     name: "Stream",
     path: "/pact.v1.RaftTransport/Stream",
     input_proto: "pact.v1.Envelope",
@@ -334,7 +323,7 @@ pub const RAFT_TRANSPORT_STREAM: RaftTransportMethodDesc = RaftTransportMethodDe
     server_streaming: false,
 }
 
-pub const RAFT_TRANSPORT_SNAPSHOT: RaftTransportMethodDesc = RaftTransportMethodDesc {
+pub const RAFT_TRANSPORT_SNAPSHOT: proto.MethodDesc = proto.MethodDesc {
     name: "Snapshot",
     path: "/pact.v1.RaftTransport/Snapshot",
     input_proto: "pact.v1.SnapshotChunk",
@@ -345,7 +334,7 @@ pub const RAFT_TRANSPORT_SNAPSHOT: RaftTransportMethodDesc = RaftTransportMethod
     server_streaming: false,
 }
 
-pub const RAFT_TRANSPORT_PROBE: RaftTransportMethodDesc = RaftTransportMethodDesc {
+pub const RAFT_TRANSPORT_PROBE: proto.MethodDesc = proto.MethodDesc {
     name: "Probe",
     path: "/pact.v1.RaftTransport/Probe",
     input_proto: "pact.v1.ProbeRequest",
@@ -356,7 +345,7 @@ pub const RAFT_TRANSPORT_PROBE: RaftTransportMethodDesc = RaftTransportMethodDes
     server_streaming: false,
 }
 
-pub const RAFT_TRANSPORT_METHODS: [RaftTransportMethodDesc; 3] = [
+pub const RAFT_TRANSPORT_METHODS: [proto.MethodDesc; 3] = [
     RAFT_TRANSPORT_STREAM,
     RAFT_TRANSPORT_SNAPSHOT,
     RAFT_TRANSPORT_PROBE,

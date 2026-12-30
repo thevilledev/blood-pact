@@ -67,7 +67,7 @@ priv fn Ports.close(move p: Ports) needs { std.sys.Net } {
 
 /// One life of a node. Says how it ended.
 priv fn live_kv(dir: str, cfg: NodeConfig, start: pact.runtime.Start, peer: str, client: str, control: Control) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Stdio, tls.Tls } {
     let tries: u64 = 0
     loop {
         // The addresses may still be held by the node's earlier life.
@@ -103,7 +103,7 @@ priv fn remote(endpoints: [str], timeout_ms: u64) -> Remote {
 }
 
 /// The status of the member at `address`, if it answers.
-priv fn info_of(address: str, digest: bool) -> Option<Info> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn info_of(address: str, digest: bool) -> Option<Info> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let r = remote([address.clone()], 1_500)
     defer r.close()
     match r.call(.Status { digest }) {
@@ -117,7 +117,7 @@ priv fn info_of(address: str, digest: bool) -> Option<Info> needs { std.sys.Net,
 
 /// Waits until every member at `addresses` names the same leader. Zero
 /// after `budget_ms`.
-priv fn live_lead(addresses: [str], budget_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn live_lead(addresses: [str], budget_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let start: u64 = std.sys.Clock.now()
     loop {
         let lead: u64 = 0
@@ -139,7 +139,7 @@ priv fn live_lead(addresses: [str], budget_ms: u64) -> u64 needs { std.sys.Net, 
 
 /// Waits until the members at `addresses` have applied the same index and
 /// hold the same state. The digest, or zero after `budget_ms`.
-priv fn live_same(addresses: [str], budget_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn live_same(addresses: [str], budget_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let start: u64 = std.sys.Clock.now()
     loop {
         let digest: u64 = 0
@@ -161,7 +161,7 @@ priv fn live_same(addresses: [str], budget_ms: u64) -> u64 needs { std.sys.Net, 
     }
 }
 
-priv fn members_of(mut r: Remote) -> Vec<MemberInfo> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn members_of(mut r: Remote) -> Vec<MemberInfo> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     match r.call(.MemberList { serializable: false }) {
         .Done(reply) => match reply.body {
             .Members(ms) => ms.clone(),
@@ -173,7 +173,7 @@ priv fn members_of(mut r: Remote) -> Vec<MemberInfo> needs { std.sys.Net, std.sy
 
 /// Waits until the member table lists `n` members, each with a client
 /// address.
-priv fn live_members(mut r: Remote, n: u64, budget_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn live_members(mut r: Remote, n: u64, budget_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let start: u64 = std.sys.Clock.now()
     loop {
         let ms = members_of(mut r)
@@ -215,7 +215,7 @@ priv fn heard_name(h: Heard) -> str {
     }
 }
 
-priv fn put(mut r: Remote, key: str, value: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn put(mut r: Remote, key: str, value: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     match r.call(.Put { session: 0, seq: 0, key: bytes(key), value: bytes(value) }) {
         .Done(reply) => match reply.body {
             .Put { version } => version,
@@ -225,7 +225,7 @@ priv fn put(mut r: Remote, key: str, value: str) -> u64 needs { std.sys.Net, std
     }
 }
 
-priv fn get(mut r: Remote, key: str, serializable: bool) -> Option<Pair> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn get(mut r: Remote, key: str, serializable: bool) -> Option<Pair> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     match r.call(.Get { key: bytes(key), serializable }) {
         .Done(reply) => match reply.body {
             .Get(found) => found.clone(),
@@ -238,7 +238,7 @@ priv fn get(mut r: Remote, key: str, serializable: bool) -> Option<Pair> needs {
 /// Every operation, the limits and the refusals, against three nodes.
 /// Answers what went wrong.
 priv fn api_story(base: str) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { pact.net.ConfigError } {
     let ports = Ports.reserve()?
     defer ports.close()
@@ -662,7 +662,7 @@ priv fn told(lines: [str]) -> str {
 
 @timeout(ms: 300000)
 test "api: every operation over real sockets: reads and writes, ranges, sessions, redirects, limits, bad input, admin and membership" {
-    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.LiteralLookup, tls.Disabled, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("pact-kv-api")?
         defer std.test.TempDir.close_quiet(move tmp)
         let base: str = tmp.join("cluster")?
@@ -687,7 +687,7 @@ struct Written {
 /// happened to the cluster in between. A write applied twice, or
 /// acknowledged and lost, shows as a version that is off.
 priv fn live_writer(endpoints: [str], key: str, count: u64) -> Written
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let w = Written {}
     let r = remote(endpoints, 30_000)
     for i in 1..(count + 1) {
@@ -716,7 +716,7 @@ priv fn live_writer(endpoints: [str], key: str, count: u64) -> Written
 /// Three writers at once while the leader is stopped, comes back, and the
 /// leadership is moved once more.
 priv fn failover_story(base: str, mut numbers: str) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { pact.net.ConfigError } {
     let ports = Ports.reserve()?
     defer ports.close()
@@ -837,7 +837,7 @@ priv fn failover_story(base: str, mut numbers: str) -> Vec<str>
 
 @timeout(ms: 300000)
 test "api: three clients keep writing while the leader stops, comes back and the leadership moves: every write is acknowledged and applied exactly once" {
-    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.LiteralLookup, tls.Disabled, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("pact-kv-failover")?
         defer std.test.TempDir.close_quiet(move tmp)
         let base: str = tmp.join("cluster")?
@@ -850,7 +850,7 @@ test "api: three clients keep writing while the leader stops, comes back and the
 
 /// One node alone: what the socket itself refuses.
 priv fn socket_story(base: str) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { pact.net.ConfigError } {
     let ports = Ports.reserve()?
     defer ports.close()
@@ -958,7 +958,7 @@ priv fn socket_story(base: str) -> Vec<str>
 
 @timeout(ms: 120000)
 test "api: garbage on the socket, a request that is not ours, more connections than allowed, and a stop with clients connected" {
-    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.LiteralLookup, tls.Disabled, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("pact-kv-socket")?
         defer std.test.TempDir.close_quiet(move tmp)
         let base: str = tmp.join("cluster")?

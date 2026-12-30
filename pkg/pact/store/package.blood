@@ -10,5 +10,6 @@ Package {
         Dep { name: "pact", caps: [] }
         Dep { name: "pact.pb", caps: [] }
         Dep { name: "kv", source: .Blood, caps: [.Fs] }
+        Dep { name: "proto", source: .Blood, caps: [] }
     ]
 }

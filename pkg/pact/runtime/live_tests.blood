@@ -84,10 +84,9 @@ priv fn port_open(port: u16) -> bool needs { std.sys.Net } {
     }
 }
 
-/// How many entries `dir` has: `/dev/fd` lists this process's descriptors,
-/// `/proc/self/task` its threads. Zero when it cannot be read.
-priv fn entries(dir: str) -> u64 needs { std.sys.Fs } {
-    match (try std.sys.Fs.list(dir)) {
+/// Linux thread count, or zero when procfs is unavailable.
+priv fn thread_count() -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.list("/proc/self/task")) {
         .Ok(list) => list.len(),
         .Err(_) => 0,
     }
@@ -96,7 +95,7 @@ priv fn entries(dir: str) -> u64 needs { std.sys.Fs } {
 /// One life of a node: listens on `address`, serves until stopped, closes
 /// the listener. Says how it ended.
 priv fn live_node(dir: str, config: Config, start: Start, address: str, port: Port) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls } {
     let tries: u64 = 0
     loop {
         match move (try pact.net.listen(address)) {
@@ -290,7 +289,7 @@ priv fn live_change(p1: Port, p2: Port, p3: Port, p4: Port, ids: [u64], change: 
 
 /// The whole story. Answers what went wrong, and a line of numbers.
 priv fn live_story(base: str, mut numbers: str) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { pact.net.ConfigError } {
     let ports = Ports.reserve()?
     defer ports.close()
@@ -482,7 +481,7 @@ priv fn live_story(base: str, mut numbers: str) -> Vec<str>
 /// One more node's whole life, alone: a cluster of one that elects itself,
 /// takes five commands and stops.
 priv fn live_solo(dir: str) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { pact.net.ConfigError } {
     let ports = Ports.reserve()?
     defer ports.close()
@@ -510,25 +509,25 @@ priv fn live_solo(dir: str) -> Vec<str>
 
 @timeout(ms: 300000)
 test "live: three nodes on localhost: clients, a stop and a restart, a fourth node, a clean end" {
-    provide { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.LiteralLookup, tls.Disabled, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("pact-runtime")?
         defer std.test.TempDir.close_quiet(move tmp)
         let base: str = tmp.join("cluster")?
-        let fds_before: u64 = entries("/dev/fd")
+        let fds_before: u64 = pact.testkit.live.open_fds()?
         let numbers: str = ""
         let wrong: Vec<str> = live_story(base, mut numbers)?
         assert told(wrong) == ""
-        // Nothing is left: no descriptor (sockets, files, the stores'
-        // locks), and every task was joined by its scope.
+        // Every task has joined. Sockets, files and store locks are gone.
+        // Pool workers retain their cancellation handles.
         assert fds_before > 0
-        assert entries("/dev/fd") == fds_before
+        assert pact.testkit.live.open_fds()? == fds_before
         // The task pool keeps its threads. One more node's life must not
         // add any: a thread left behind per node would.
-        let threads: u64 = entries("/proc/self/task")
+        let threads: u64 = thread_count()
         let again: Vec<str> = live_solo(tmp.join("solo")?)?
         assert told(again) == ""
-        assert entries("/proc/self/task") <= threads
-        assert entries("/dev/fd") == fds_before
+        assert thread_count() <= threads
+        assert pact.testkit.live.open_fds()? == fds_before
         assert numbers.len() > 0
     }
 }
